@@ -1194,6 +1194,7 @@ class Exl3HookConfig:
     enable_sign_search: bool = True
     sign_search_trials: int = 6
     enable_cholesky_cache: bool = True
+    cache_scaled_ldl: bool = True
     traits: ArchTrait = ArchTrait.NONE
     refit_rounds: int = 2
     overflow_limit: float = FP16_OVERFLOW_LIMIT
@@ -1929,6 +1930,8 @@ def install_exl3_hooks(
             hooked["quantize_tiles"] = True
 
         for chol_name in ("cholesky_H", "prepare_H", "scaled_ldl"):
+            if chol_name == "scaled_ldl" and not entry["config"].cache_scaled_ldl:
+                continue
             if chol_name in originals:
                 orig_chol = originals[chol_name]
                 chol_cache: CholeskyCache = entry["cholesky_cache"]
@@ -1939,6 +1942,7 @@ def install_exl3_hooks(
                         h_arg = args[0] if args else kwargs.get("H", kwargs.get("H_orig"))
                         if (
                             active_cfg.enable_cholesky_cache
+                            and (fn_name != "scaled_ldl" or active_cfg.cache_scaled_ldl)
                             and isinstance(h_arg, torch.Tensor)
                             and h_arg.ndim == 2
                             and h_arg.shape[0] == h_arg.shape[1]

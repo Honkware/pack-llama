@@ -596,6 +596,74 @@ def moe_eb_shared_hessian(
     return h_eb, float(n_eff)
 
 
+def moe_eb_shared_hessian_fast(
+    x_act: torch.Tensor,
+    rw_act: torch.Tensor,
+    H_shared: torch.Tensor,
+    *,
+    tau: float = 128.0,
+    role: str = "gate_proj",
+    winsor_q: float = 0.99,
+) -> torch.Tensor:
+    """Zero-sync EB_Shared MoE expert Hessian for pre-filtered routed tokens (x_act, rw_act).
+
+    Matches moe_eb_shared_hessian role validation and shrinkage formula without any
+    .item() host-device syncs, keeping GPU accumulation fully asynchronous.
+    """
+    role_norm = role.strip().lower()
+    if "down" in role_norm or role_norm == "w2" or role_norm not in _EB_SHARED_ALLOWED_ROLES:
+        raise ValueError(
+            f"EB_Shared is strictly restricted to MoE gate_proj/up_proj (got role={role!r}); "
+            "use shrink_lw_qis for down_proj."
+        )
+    if H_shared.ndim != 2 or H_shared.shape[0] != H_shared.shape[1]:
+        raise ValueError(f"H_shared must be a square 2D matrix, got shape {tuple(H_shared.shape)}")
+    x_2d = x_act.detach().reshape(-1, x_act.shape[-1])
+    rw_1d = rw_act.detach().reshape(-1)
+    if x_2d.shape[0] != rw_1d.numel():
+        raise ValueError(f"x_act rows ({x_2d.shape[0]}) must match rw_act length ({rw_1d.numel()})")
+    if x_2d.shape[1] != H_shared.shape[0]:
+        raise ValueError(f"x_act dim ({x_2d.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}")
+    if x_2d.shape[0] == 0:
+        return H_shared.detach().clone()
+
+    work_dt = torch.float32 if x_2d.is_cuda else torch.float64
+    x_w_src = x_2d.to(dtype=work_dt)
+    w_pos = rw_1d.to(device=x_w_src.device, dtype=work_dt).abs()
+
+    q_val = min(max(float(winsor_q), 0.5), 1.0)
+    if q_val < 1.0 and w_pos.numel() >= 8:
+        sorted_w = torch.sort(w_pos).values
+        n_tot = sorted_w.numel()
+        n_nz = (w_pos > 0.0).sum()
+        n_zero = n_tot - n_nz
+        pos = (n_nz - 1).clamp(min=0).to(torch.float32) * float(q_val)
+        lo_off = torch.floor(pos).to(torch.long)
+        hi_off = torch.ceil(pos).to(torch.long)
+        frac = (pos - lo_off.to(torch.float32)).to(work_dt)
+        idx_lo = (n_zero + lo_off).clamp(0, n_tot - 1)
+        idx_hi = (n_zero + hi_off).clamp(0, n_tot - 1)
+        cap_q = sorted_w[idx_lo] * (1.0 - frac) + sorted_w[idx_hi] * frac
+        cap = torch.where(n_nz >= 8, cap_q.clamp(min=1e-12), sorted_w[-1].clamp(min=1e-12))
+        w_pos = torch.minimum(w_pos, cap)
+
+    w2 = w_pos * w_pos
+    w_sum = w2.sum()
+    w_sq_sum = (w2 * w2).sum().clamp(min=1e-24)
+    n_eff = (w_sum * w_sum) / w_sq_sum
+    tau_val = max(1e-12, float(tau))
+    lam = torch.where(w_sum > 1e-12, n_eff / (n_eff + tau_val), torch.zeros_like(n_eff))
+
+    weights = (w2 / w_sum.clamp(min=1e-12)).unsqueeze(1)
+    h_exp = x_w_src.T @ (x_w_src * weights)
+    h_exp = 0.5 * (h_exp + h_exp.T)
+    h_sh = H_shared.detach().to(device=h_exp.device, dtype=work_dt)
+    h_sh = 0.5 * (h_sh + h_sh.T)
+    h_eb = lam * h_exp + (1.0 - lam) * h_sh
+    h_eb = 0.5 * (h_eb + h_eb.T)
+    return h_eb.to(H_shared.dtype)
+
+
 __all__ = [
     "accumulate_moe_hessians_with_cold_supplement",
     "apply_gdn_diag_damping",
@@ -603,6 +671,7 @@ __all__ = [
     "compute_kronecker_coreq",
     "concisequant_stage2_target",
     "moe_eb_shared_hessian",
+    "moe_eb_shared_hessian_fast",
     "pack_upper_tri",
     "shrink_eb_shared",
     "shrink_lw_qis",

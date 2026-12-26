@@ -15,7 +15,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -188,12 +188,24 @@ def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tens
 
 
 def _winsorized_quadratic_weights(rw: torch.Tensor, winsor_q: float = 0.99) -> torch.Tensor:
-    """Clip extreme router weights at p99 before squaring so stock sqrt() yields exact p_{t,e}^2."""
+    """Clip extreme router weights at p99 before squaring with zero host-device syncs."""
     rw32 = rw.detach().to(torch.float32).clamp(min=0.0)
-    nz = rw32 > 0.0
-    if int(nz.sum().item()) >= 8 and 0.0 < winsor_q < 1.0:
-        cap = float(torch.quantile(rw32[nz], winsor_q).item())
-        rw32 = rw32.clamp(max=max(cap, 1e-12))
+    if rw32.numel() >= 8 and 0.0 < winsor_q < 1.0:
+        flat = rw32.reshape(-1)
+        n_tot = flat.numel()
+        sorted_w = torch.sort(flat).values
+        n_nz = (flat > 0.0).sum()
+        n_zero = n_tot - n_nz
+        pos = (n_nz - 1).clamp(min=0).to(torch.float32) * float(winsor_q)
+        lo_off = torch.floor(pos).to(torch.long)
+        hi_off = torch.ceil(pos).to(torch.long)
+        frac = pos - lo_off.to(torch.float32)
+        idx_lo = (n_zero + lo_off).clamp(0, n_tot - 1)
+        idx_hi = (n_zero + hi_off).clamp(0, n_tot - 1)
+        q_val = sorted_w[idx_lo] * (1.0 - frac) + sorted_w[idx_hi] * frac
+        max_val = sorted_w[-1].clamp(min=1e-12)
+        cap = torch.where(n_nz >= 8, q_val.clamp(min=1e-12), max_val)
+        rw32 = torch.minimum(rw32, cap)
     return (rw32 * rw32).to(rw.dtype)
 
 
@@ -389,6 +401,7 @@ def install_pack_llama_hooks(
         or getattr(encode_mod, "moe_eb_affinity_hessian", None)
         or _fallback_moe_eb_shared_hessian
     )
+    eb_shared_fast_fn = getattr(hessian_mod, "moe_eb_shared_hessian_fast", None)
 
     stats: dict[str, int] = {
         "salience_suh_calls": 0,
@@ -618,6 +631,7 @@ def install_pack_llama_hooks(
             done: set[int] = set()
             exp_batch = int(getattr(exl3_moe_aff_mod, "EXPERT_BATCH", 16))
             no_swap = bool(getattr(exl3_quant_mod, "NO_SWAP", True))
+            moe_batch_mod = _optional_import("moe_batch")
 
             for m in module:
                 m_key = getattr(m, "key", None)
@@ -647,6 +661,18 @@ def install_pack_llama_hooks(
                 if shared.get("packed") and hasattr(exl3_moe_aff_mod, "unpack"):
                     h_shared = exl3_moe_aff_mod.unpack(h_shared, shared["n"])
                 h_shared = h_shared / max(float(shared["count"]), 1.0)
+                k_dim = int(h_shared.shape[0])
+                eff_batch = exp_batch
+                keep_h_on_dev = no_swap
+                if moe_batch_mod is not None and hasattr(moe_batch_mod, "_cuda_free_bytes"):
+                    free_vram = int(moe_batch_mod._cuda_free_bytes(device))
+                    if free_vram > 0:
+                        h_bytes_each = max(1, k_dim * k_dim * 4)
+                        budget = min(512 << 20, max(64 << 20, free_vram // 8))
+                        fit = budget // h_bytes_each
+                        if fit >= exp_batch:
+                            eff_batch = int(min(64, (fit // 16) * 16))
+                            keep_h_on_dev = True
 
                 x_cat = torch.cat(st["x"]).to(device)
                 s_cat = torch.cat(st["sel"]).to(device)
@@ -686,8 +712,8 @@ def install_pack_llama_hooks(
                 for ei in range(max_eid + 1):
                     offsets[ei + 1] = offsets[ei] + counts[ei]
 
-                for b0 in range(0, len(experts), exp_batch):
-                    batch = experts[b0 : b0 + exp_batch]
+                for b0 in range(0, len(experts), eff_batch):
+                    batch = experts[b0 : b0 + eff_batch]
                     local: dict[str, Any] = {}
                     sub: list[Any] = []
                     saved_q: list[tuple[Any, Any]] = []
@@ -706,13 +732,16 @@ def install_pack_llama_hooks(
                                     w_acc.index_add_(0, inv_t, w_e)
                                     t_e, w_e = uniq_t, w_acc
                             x_e = x_cat.index_select(0, t_e)
-                        res_eb = eb_shared_fn(x_e, w_e, h_shared)
+                        if eb_shared_fast_fn is not None:
+                            h_eb = eb_shared_fast_fn(x_e, w_e, h_shared)
+                        else:
+                            res_eb = eb_shared_fn(x_e, w_e, h_shared)
+                            h_eb = res_eb[0] if isinstance(res_eb, tuple) else res_eb
                         stats["eb_shared_hessian_calls"] += 1
-                        h_eb = res_eb[0] if isinstance(res_eb, tuple) else res_eb
                         h_eb32 = h_eb.to(device=device, dtype=torch.float32)
                         qmap = f"{shared_qmap}.aff{e_id}"
                         local[qmap] = {
-                            "H": h_eb32 if no_swap else h_eb32.cpu(),
+                            "H": h_eb32 if keep_h_on_dev else h_eb32.cpu(),
                             "H_swap_device": device,
                             "first_key": proj_list[0].key,
                             "count": 1,
@@ -2775,6 +2804,7 @@ def run_quant_job(
                 enable_sign_search=cfg.enable_sign_search,
                 sign_search_trials=cfg.sign_search_trials,
                 enable_cholesky_cache=cfg.enable_cholesky_cache,
+                cache_scaled_ldl=False,
                 refit_rounds=cfg.kron_refit_rounds,
                 traits=topo.traits,
             )
@@ -2795,26 +2825,38 @@ def run_quant_job(
     # Avoid double-wrapping regularize or refit_scales when encode hooks already handle them.
     runner_enable_salience = cfg.enable_salience_suh and not bool(encode_hook_status.get("regularize"))
     runner_enable_two_sided = cfg.enable_two_sided_refit and not bool(encode_hook_status.get("refit_scales"))
+    moe_batch_mod = _optional_import("moe_batch")
+    moe_batch_ctx = (
+        moe_batch_mod.install_moe_batch_hooks(
+            exl3_quant_mod=resolved_quant_mod,
+            convert_mod=convert_mod,
+        )
+        if moe_batch_mod is not None and hasattr(moe_batch_mod, "install_moe_batch_hooks")
+        else nullcontext()
+    )
 
     encode_calls: dict[str, Any] = {}
     cholesky_cache_stats: dict[str, Any] = {}
     vo_applied = 0
     convert_ok = False
     try:
-        with install_pack_llama_hooks(
-            exl3_quant_mod=resolved_quant_mod,
-            exl3_linear_mod=exl3_linear_mod,
-            exl3_moe_aff_mod=exl3_moe_aff_mod,
-            enable_salience_suh=runner_enable_salience,
-            enable_slab_out_scales=cfg.enable_slab_out_scales,
-            enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
-            enable_hot_first=cfg.enable_hot_first,
-            enable_two_sided_refit=runner_enable_two_sided,
-            enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
-            enable_viterbi_v2=cfg.enable_viterbi_v2,
-            enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
-            sigma_reg_out_floor=cfg.sigma_reg_out_floor,
-        ) as hook_stats:
+        with (
+            moe_batch_ctx,
+            install_pack_llama_hooks(
+                exl3_quant_mod=resolved_quant_mod,
+                exl3_linear_mod=exl3_linear_mod,
+                exl3_moe_aff_mod=exl3_moe_aff_mod,
+                enable_salience_suh=runner_enable_salience,
+                enable_slab_out_scales=cfg.enable_slab_out_scales,
+                enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
+                enable_hot_first=cfg.enable_hot_first,
+                enable_two_sided_refit=runner_enable_two_sided,
+                enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
+                enable_viterbi_v2=cfg.enable_viterbi_v2,
+                enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
+                sigma_reg_out_floor=cfg.sigma_reg_out_floor,
+            ) as hook_stats,
+        ):
             parsed = convert_mod.parser.parse_args(argv)
             in_args, job_state, ok, err = convert_mod.prepare(parsed)
             if not ok:

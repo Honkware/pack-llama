@@ -590,7 +590,7 @@ def install_fast_2sided_hooks(
         originals["original_H"] = exl3_quant_mod.original_H
         orig_original_H = exl3_quant_mod.original_H
 
-        def _fast_original_H(H_data, device, cache=True):
+        def _fast_original_H(H_data, device, cache=False):
             return orig_original_H(H_data, device, cache=cache)
 
         exl3_quant_mod.original_H = _fast_original_H
