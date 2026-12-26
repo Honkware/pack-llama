@@ -2951,6 +2951,7 @@ def run_quant_job(
                     cfg.in_dir,
                     batches=tr_b + va_b,
                     num_train=len(tr_b),
+                    align_routers=topo.is_moe,
                     device=primary_dev,
                 )
                 res.setdefault("mode", mode_label)
@@ -2982,6 +2983,7 @@ def run_quant_job(
             try:
                 tr_b, va_b = _load_polish_split()
                 steps = 64 if mode_label == "fast" else (256 if mode_label == "deep" else 128)
+                want_stream = not bool(plan["gpu_only_fits"])
                 res = polish_mod.run_exl3_torch_polish(
                     cfg.out_dir,
                     cfg.in_dir,
@@ -3005,6 +3007,8 @@ def run_quant_job(
                     huber_delta=cfg.polish_huber_delta,
                     conf_gamma=cfg.polish_conf_gamma,
                     ulp_snap=cfg.polish_ulp_snap,
+                    use_compressed_exl3=True,
+                    stream_layers=want_stream,
                     device=primary_dev,
                 )
                 res.setdefault("mode", mode_label)

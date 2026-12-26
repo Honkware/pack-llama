@@ -1410,6 +1410,194 @@ class _ScaledFrozenLinear(torch.nn.Module):
         return y.to(x.dtype)
 
 
+class _CompressedEXL3Linear(torch.nn.Module):
+    """Low-VRAM EXL3 linear surrogate backed by EXL3BilateralAutograd.
+
+    Keeps the frozen trellis tensor compressed (int16 [K/16, N/16, words]) instead of
+    materializing a 4-5x larger FP16 weight matrix. Also accepts a 2D rotated weight
+    tensor [K, N] for pure-PyTorch CPU testing.
+    """
+
+    def __init__(
+        self,
+        w_or_trellis: torch.Tensor,
+        svh_init: torch.Tensor,
+        suh_init: torch.Tensor | None = None,
+        bias_init: torch.Tensor | None = None,
+        *,
+        k_bits: float = 0.0,
+        mcg: bool = False,
+        mul1: bool = True,
+        slice_cols: int = 2048,
+        train_suh: bool = True,
+        train_bias: bool = True,
+    ) -> None:
+        super().__init__()
+        from types import SimpleNamespace
+
+        is_packed = w_or_trellis.ndim == 3 and w_or_trellis.dtype == torch.int16
+        store_t = w_or_trellis.detach() if is_packed else w_or_trellis.detach().to(torch.float32)
+        self.register_buffer("trellis", store_t, persistent=False)
+        self.register_buffer("svh_base", svh_init.detach().to(torch.float32).clone(), persistent=False)
+        self.svh_delta = torch.nn.Parameter(torch.zeros_like(self.svh_base))
+        in_features = int(w_or_trellis.shape[0]) * 16 if is_packed else int(w_or_trellis.shape[0])
+        if suh_init is not None:
+            self.register_buffer("suh_base", suh_init.detach().to(torch.float32).clone(), persistent=False)
+            self.suh_delta: torch.nn.Parameter | None = (
+                torch.nn.Parameter(torch.zeros_like(self.suh_base)) if train_suh else None
+            )
+        else:
+            self.register_buffer("suh_base", torch.ones((in_features,), dtype=torch.float32), persistent=False)
+            self.suh_delta = None
+        if bias_init is not None:
+            if train_bias:
+                self.bias: torch.nn.Parameter | torch.Tensor | None = torch.nn.Parameter(
+                    bias_init.detach().to(torch.float32).clone()
+                )
+            else:
+                self.register_buffer("bias", bias_init.detach().to(torch.float16), persistent=False)
+        else:
+            self.bias = None
+        self.k_bits = float(k_bits) if k_bits else (float(w_or_trellis.shape[2]) / 16.0 if is_packed else 0.0)
+        self.mcg = bool(mcg)
+        self.mul1 = bool(mul1)
+        self.slice_cols = int(slice_cols)
+        self._meta = SimpleNamespace(mcg=self.mcg, mul1=self.mul1)
+
+    def effective_svh(self) -> torch.Tensor:
+        return self.svh_base * (1.0 + self.svh_delta)
+
+    def effective_suh(self) -> torch.Tensor:
+        if self.suh_delta is None:
+            return self.suh_base
+        return self.suh_base * (1.0 + self.suh_delta)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        su_eff = self.effective_suh()
+        su = ste_fp16(su_eff) if self.suh_delta is not None else su_eff
+        sv = ste_fp16(self.effective_svh())
+        b = (
+            ste_fp16(self.bias)
+            if isinstance(self.bias, torch.nn.Parameter)
+            else self.bias
+        )
+        return EXL3BilateralAutograd.apply(
+            x,
+            su,
+            sv,
+            self.trellis,
+            b,
+            self.slice_cols,
+            self.k_bits,
+            self._meta,
+        )
+
+
+def _find_decoder_layers(model: torch.nn.Module) -> list[torch.nn.Module] | None:
+    """Locate the primary transformer block ModuleList across common HF layouts."""
+    for path in (
+        ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("language_model", "model", "layers"),
+        ("transformer", "h"),
+        ("gpt_neox", "layers"),
+    ):
+        cur: Any = model
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if isinstance(cur, torch.nn.ModuleList) and len(cur) >= 2:
+            return list(cur)
+    best: torch.nn.ModuleList | None = None
+    for mod in model.modules():
+        if isinstance(mod, torch.nn.ModuleList) and len(mod) >= 2 and (best is None or len(mod) > len(best)):
+            best = mod
+    return list(best) if best is not None else None
+
+
+def _collect_streamed_teacher_pre_head(
+    ref_dir: Path,
+    train_batches: Sequence[torch.Tensor],
+    val_batches: Sequence[torch.Tensor],
+    device: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor, float, float]:
+    """Stream unquantized teacher via exllamav3 (1 block in VRAM) to cache pre-lm_head hidden states."""
+    import json
+
+    from exllamav3 import Config, Model  # type: ignore[import-not-found]
+    from safetensors import safe_open
+
+    all_seqs = [
+        (b if b.ndim == 2 else b.unsqueeze(0)).detach().to(dtype=torch.long, device="cpu")
+        for b in (*train_batches, *val_batches)
+    ]
+    n_tr = len(train_batches)
+    ref_cfg = Config.from_directory(str(ref_dir))
+    ref_model = Model.from_config(ref_cfg)
+    ref_steps = ref_model.fwd_modules
+    params_rows: list[dict[str, Any]] = [{} for _ in all_seqs]
+    states = [ref_model.prepare_inputs(r, p) for r, p in zip(all_seqs, params_rows, strict=True)]
+    lm_head_w: torch.Tensor | None = None
+
+    try:
+        with torch.inference_mode():
+            for idx, (mod, inst, _m_idx) in enumerate(ref_steps):
+                is_last = idx == len(ref_steps) - 1
+                ref_cfg.stc.begin_deferred_load()
+                mod.load(device if not mod.caps.get("prefer_cpu") else "cpu")
+                ref_cfg.stc.end_deferred_load()
+                if is_last:
+                    inner = getattr(mod, "inner", mod)
+                    w_attr = getattr(inner, "weight", None)
+                    if isinstance(w_attr, torch.Tensor):
+                        lm_head_w = w_attr.detach().cpu().contiguous()
+                    mod.unload()
+                    ref_cfg.stc.close()
+                    break
+                next_states: list[Any] = []
+                for r in range(len(states)):
+                    p = params_rows[r]
+                    p.setdefault("input_ids", all_seqs[r])
+                    p["layer_instance"] = inst
+                    x = mod.prepare_for_device(states[r], p)
+                    y = mod.forward(x, p)
+                    if torch.is_tensor(y):
+                        y = y.detach().to(torch.float16).cpu()
+                    next_states.append(y)
+                    del x
+                states = next_states
+                mod.unload()
+                ref_cfg.stc.close()
+    finally:
+        with suppress(Exception):
+            ref_model.unload()
+        with suppress(Exception):
+            ref_cfg.stc.close()
+
+    if lm_head_w is None:
+        rmap = load_shard_map(ref_dir)
+        for cand_k in ("lm_head.weight", "model.embed_tokens.weight", "model.language_model.embed_tokens.weight"):
+            if cand_k in rmap:
+                with safe_open(str(ref_dir / rmap[cand_k]), framework="pt", device="cpu") as sf:
+                    lm_head_w = sf.get_tensor(cand_k).detach().cpu()
+                break
+    if lm_head_w is None:
+        raise RuntimeError(f"Could not extract lm_head weight from {ref_dir}")
+
+    cfg_path = ref_dir / "config.json"
+    out_mult, softcap = 1.0, 0.0
+    if cfg_path.is_file():
+        cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        sub = cfg_raw.get("text_config") if isinstance(cfg_raw.get("text_config"), dict) else {}
+        out_mult = float(cfg_raw.get("output_multiplier", sub.get("output_multiplier", 1.0)))
+        softcap = float(cfg_raw.get("final_logit_softcapping", sub.get("final_logit_softcapping", 0.0)))
+
+    teacher_train = [t.to(torch.float16).cpu() for t in states[:n_tr]]
+    teacher_val = [t.to(torch.float16).cpu() for t in states[n_tr:]]
+    return teacher_train, teacher_val, lm_head_w, out_mult, softcap
+
+
 def _extract_logit_scaling(config: Any) -> tuple[float, float]:
     """Read (output_multiplier, final_logit_softcapping) from HF config or nested text_config."""
     if config is None:
@@ -1563,16 +1751,21 @@ def run_exl3_torch_polish(
     damp_eps: float = 1e-4,
     ulp_snap: bool = True,
     ulp_snap_use_ema: bool = True,
+    use_compressed_exl3: bool = True,
+    stream_layers: bool = False,
+    slice_cols: int | None = None,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
     """Differentiable PyTorch-autograd skewed-FKL scale polish for stock EXL3 checkpoints.
 
-    Reconstructs exact frozen Hadamard trellis weights via stock exllamav3_ext.reconstruct_had_slice,
-    jointly optimizes relative FP16 suh + svh (+ optional RMSNorm weights & biases) with STE FP16 rounding
-    against exact softcap-aware log-Huber confidence-weighted ChunkedSkewedFKL to BF16 teacher hidden states,
-    and patches safetensors in-place only if held-out per-token Mean/Med/p99 KLD improves.
+    Uses compressed _CompressedEXL3Linear (EXL3BilateralAutograd) when CUDA + exllamav3_ext are
+    available (4-5x lower VRAM than FP16 reconstruction), optionally streams 1 decoder block at
+    a time via StreamedBlockOffloader when stream_layers=True, jointly optimizes relative FP16
+    suh + svh (+ optional RMSNorm weights & biases) against exact softcap-aware log-Huber
+    confidence-weighted ChunkedSkewedFKL, and patches safetensors in-place only if held-out
+    per-token Mean/Med/p99 KLD improves.
     """
     if mode == "off" or not should_run_polish(bits, force=force):
         return {
@@ -1601,43 +1794,41 @@ def run_exl3_torch_polish(
         if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
         else torch.float16
     )
+    eff_slice_cols = (
+        int(slice_cols)
+        if slice_cols is not None
+        else int(recommend_stage5_tuning()["slice_cols"])
+    )
     root = Path(out_dir)
+    ref_path = Path(ref_dir)
     shard_map = load_shard_map(root)
+    use_stream = bool(stream_layers)
 
-    # Pass 1: Load teacher in BF16 (when supported), cache pre-lm_head hidden states, and grab lm_head weight.
-    try:
-        teacher = AutoModelForCausalLM.from_pretrained(
-            str(ref_dir),
-            torch_dtype=load_dt,
-            device_map={"": dev},
-            trust_remote_code=True,
-        )
-    except ValueError:
-        import transformers as _tf  # type: ignore[import-not-found]
+    def _load_hf_model(on_cpu: bool) -> Any:
+        dmap = None if on_cpu else {"": dev}
+        kw: dict[str, Any] = {
+            "torch_dtype": load_dt,
+            "trust_remote_code": True,
+        }
+        if on_cpu:
+            kw["low_cpu_mem_usage"] = True
+        else:
+            kw["device_map"] = dmap
+        try:
+            return AutoModelForCausalLM.from_pretrained(str(ref_dir), **kw)
+        except ValueError:
+            import transformers as _tf  # type: ignore[import-not-found]
 
-        teacher = None
-        last_exc: Exception | None = None
-        for cls_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
-            cls_obj = getattr(_tf, cls_name, None)
-            if cls_obj is None:
-                continue
-            try:
-                teacher = cls_obj.from_pretrained(
-                    str(ref_dir),
-                    torch_dtype=load_dt,
-                    device_map={"": dev},
-                    trust_remote_code=True,
-                )
-                break
-            except ValueError as exc:
-                last_exc = exc
-        if teacher is None:
-            raise (last_exc or ValueError(f"Could not load teacher model from {ref_dir}")) from last_exc
-    teacher.eval()
-    cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
-    eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
-    eff_softcap = cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
-    lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=load_dt)
+            last_exc: Exception | None = None
+            for cls_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
+                cls_obj = getattr(_tf, cls_name, None)
+                if cls_obj is None:
+                    continue
+                try:
+                    return cls_obj.from_pretrained(str(ref_dir), **kw)
+                except ValueError as exc:
+                    last_exc = exc
+            raise (last_exc or ValueError(f"Could not load model from {ref_dir}")) from last_exc
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)
@@ -1649,11 +1840,97 @@ def run_exl3_torch_polish(
         out = mdl(input_ids=ids, output_hidden_states=True, use_cache=False)
         return out.hidden_states[-1]
 
-    with torch.no_grad():
-        teacher_train = [_get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in train_batches]
-        teacher_val = [_get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in val_batches]
+    # Pass 1: Collect teacher pre-lm_head hidden states and lm_head weight.
+    teacher_train: list[torch.Tensor] | None = None
+    teacher_val: list[torch.Tensor] | None = None
+    lm_head_w: torch.Tensor | None = None
+    eff_out_mult = 1.0 if output_multiplier is None else float(output_multiplier)
+    eff_softcap = 0.0 if final_logit_softcapping is None else float(final_logit_softcapping)
+    teacher: Any = None
 
-    # Pass 2: Replace every quantized decoder nn.Linear in-place with _ScaledFrozenLinear loaded from EXL3 shards!
+    if use_stream:
+        with suppress(Exception):
+            (
+                teacher_train,
+                teacher_val,
+                lm_head_cpu,
+                s_mult,
+                s_cap,
+            ) = _collect_streamed_teacher_pre_head(ref_path, train_batches, val_batches, dev)
+            lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
+            if output_multiplier is None:
+                eff_out_mult = s_mult
+            if final_logit_softcapping is None:
+                eff_softcap = s_cap
+        if teacher_train is None or teacher_val is None or lm_head_w is None:
+            # Fallback to CPU-resident HF teacher so VRAM never blows up when exllamav3 streaming is unavailable.
+            t_hf = _load_hf_model(on_cpu=True)
+            t_hf.eval()
+            cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(t_hf, "config", None))
+            eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
+            eff_softcap = cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
+            lm_head_w = t_hf.get_output_embeddings().weight.detach().to(dtype=load_dt).cpu()
+            with torch.no_grad():
+                old_dev = dev
+                try:
+                    t_hf_layers = _find_decoder_layers(t_hf)
+                    if t_hf_layers is None:
+                        raise RuntimeError("Could not locate decoder layers for streamed teacher fallback")
+                    base_m = getattr(t_hf, "model", getattr(t_hf, "transformer", None))
+                    base_m = getattr(base_m, "language_model", base_m) if base_m is not None else t_hf
+                    emb = t_hf.get_input_embeddings()
+                    final_norm = getattr(base_m, "norm", getattr(base_m, "ln_f", None))
+                    rot_fn = getattr(base_m, "rotary_emb", None)
+                    t_off = StreamedBlockOffloader(t_hf_layers, old_dev)
+
+                    def _stream_teacher_one(batch: torch.Tensor) -> torch.Tensor:
+                        ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to("cpu")
+                        h = emb(ids).to(old_dev)
+                        seq_len = int(ids.shape[1])
+                        pos_ids = torch.arange(seq_len, device=old_dev).unsqueeze(0).expand(ids.shape[0], -1)
+                        pos_emb = rot_fn(h, pos_ids) if rot_fn is not None else None
+                        for li in range(len(t_hf_layers)):
+                            t_off.activate(li)
+                            blk = t_hf_layers[li]
+                            if pos_emb is not None:
+                                b_out = blk(h, position_embeddings=pos_emb, use_cache=False)
+                            else:
+                                b_out = blk(h, use_cache=False)
+                            h = b_out[0] if isinstance(b_out, tuple) else b_out
+                            t_off.evict(li)
+                        if final_norm is not None:
+                            final_norm.to(old_dev)
+                            h = final_norm(h)
+                            final_norm.to("cpu")
+                        return h.detach().to(torch.float16).cpu()
+
+                    teacher_train = [_stream_teacher_one(b) for b in train_batches]
+                    teacher_val = [_stream_teacher_one(b) for b in val_batches]
+                    t_off.evict_all()
+                except Exception as exc:
+                    del t_hf
+                    gc.collect()
+                    return {
+                        "applied": False,
+                        "accepted": False,
+                        "reason": f"stream_layers_unsupported: {exc}",
+                    }
+            del t_hf
+            gc.collect()
+        teacher = _load_hf_model(on_cpu=True)
+        teacher.eval()
+    else:
+        teacher = _load_hf_model(on_cpu=False)
+        teacher.eval()
+        cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
+        eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
+        eff_softcap = cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
+        lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=load_dt)
+        with torch.no_grad():
+            teacher_train = [_get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in train_batches]
+            teacher_val = [_get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in val_batches]
+
+    # Pass 2: Replace every quantized decoder nn.Linear in-place with _CompressedEXL3Linear or _ScaledFrozenLinear!
     shard_tensors: dict[str, dict[str, torch.Tensor]] = {}
 
     def _load_key(key: str) -> torch.Tensor | None:
@@ -1668,8 +1945,10 @@ def run_exl3_torch_polish(
     for p in teacher.parameters():
         p.requires_grad_(False)
 
+    param_dev = dev
     # Each entry: (checkpoint_key, trainable_param, export_fn, orig_dtype, is_relative_delta, k_bits, base_tensor_or_none)
     trainable: list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]] = []
+    used_compressed = 0
     mod_items = list(teacher.named_modules())
     for name, mod in mod_items:
         if not name or "lm_head" in name or "embed_tokens" in name:
@@ -1682,24 +1961,53 @@ def run_exl3_torch_polish(
                 k_bits = float(trellis.shape[2]) / 16.0
                 mcg = _load_key(f"{name}.mcg") is not None
                 mul1 = (_load_key(f"{name}.mul1") is not None) or (not mcg)
-                w_unit = _reconstruct_exl3_unit_weight(
-                    trellis.to(dev),
-                    None if polish_suh else suh.to(dev),
-                    k_bits=k_bits,
-                    mcg=mcg,
-                    mul1=mul1,
-                )
                 bias_t = _load_key(f"{name}.bias")
                 if bias_t is None and mod.bias is not None:
                     bias_t = mod.bias.detach().cpu()
-                wrapped = _ScaledFrozenLinear(
-                    w_unit,
-                    svh.to(dev),
-                    suh.to(dev) if polish_suh else None,
-                    bias_t.to(dev) if bias_t is not None else None,
-                    train_suh=polish_suh,
-                    train_bias=polish_bias and (f"{name}.bias" in shard_map),
-                ).to(dev)
+                k_dim = int(trellis.shape[0]) * 16
+                n_dim = int(trellis.shape[1]) * 16
+                can_compress = (
+                    bool(use_compressed_exl3)
+                    and _HAS_EXLLAMAV3_EXT
+                    and dev.type == "cuda"
+                    and k_dim % 128 == 0
+                    and n_dim % 128 == 0
+                )
+                if can_compress:
+                    wrapped: Any = _CompressedEXL3Linear(
+                        trellis.cpu() if use_stream else trellis.to(dev),
+                        svh.to(param_dev),
+                        suh.to(param_dev) if polish_suh else suh.to(param_dev),
+                        bias_t.to(param_dev) if bias_t is not None else None,
+                        k_bits=k_bits,
+                        mcg=mcg,
+                        mul1=mul1,
+                        slice_cols=eff_slice_cols,
+                        train_suh=polish_suh,
+                        train_bias=polish_bias and (f"{name}.bias" in shard_map),
+                    )
+                    if not use_stream:
+                        wrapped = wrapped.to(dev)
+                    used_compressed += 1
+                else:
+                    w_rec_dev = dev if not use_stream else torch.device("cpu")
+                    w_unit = _reconstruct_exl3_unit_weight(
+                        trellis.to(dev),
+                        None if polish_suh else suh.to(dev),
+                        k_bits=k_bits,
+                        mcg=mcg,
+                        mul1=mul1,
+                    ).to(w_rec_dev)
+                    wrapped = _ScaledFrozenLinear(
+                        w_unit,
+                        svh.to(param_dev),
+                        suh.to(param_dev) if polish_suh else None,
+                        bias_t.to(param_dev) if bias_t is not None else None,
+                        train_suh=polish_suh,
+                        train_bias=polish_bias and (f"{name}.bias" in shard_map),
+                    )
+                    if not use_stream:
+                        wrapped = wrapped.to(dev)
                 parent_name, _, child_name = name.rpartition(".")
                 parent = teacher.get_submodule(parent_name) if parent_name else teacher
                 setattr(parent, child_name, wrapped)
@@ -1718,7 +2026,7 @@ def run_exl3_torch_polish(
             w_key = f"{name}.weight"
             w_disk = _load_key(w_key)
             if isinstance(w, torch.Tensor) and w.ndim == 1 and w_disk is not None:
-                w.data = w_disk.detach().to(device=dev, dtype=torch.float32).clone()
+                w.data = w_disk.detach().to(device=param_dev, dtype=torch.float32).clone()
                 w.requires_grad_(True)
                 trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None))
 
@@ -1732,23 +2040,105 @@ def run_exl3_torch_polish(
         gc.collect()
         return {"applied": False, "accepted": False, "reason": "skipped: no EXL3 svh tensors matched"}
 
-    if hasattr(teacher, "gradient_checkpointing_enable"):
+    # Configure optional double-buffered block streaming for large models.
+    stream_offloader: StreamedBlockOffloader | None = None
+    stream_blocks: list[torch.nn.Module] | None = None
+    stream_emb: Any = None
+    stream_norm: Any = None
+    stream_rot: Any = None
+    stream_pos_embs: list[Any] = []
+    if use_stream:
+        stream_blocks = _find_decoder_layers(teacher)
+        if not stream_blocks:
+            del teacher, lm_head_w
+            gc.collect()
+            return {
+                "applied": False,
+                "accepted": False,
+                "reason": "stream_layers_unsupported: could not locate decoder ModuleList",
+            }
+        base_m = getattr(teacher, "model", getattr(teacher, "transformer", None))
+        base_m = getattr(base_m, "language_model", base_m) if base_m is not None else teacher
+        stream_emb = teacher.get_input_embeddings()
+        stream_norm = getattr(base_m, "norm", getattr(base_m, "ln_f", None))
+        stream_rot = getattr(base_m, "rotary_emb", None)
+        if stream_norm is not None:
+            stream_norm.to(dev)
+        stream_offloader = StreamedBlockOffloader(
+            stream_blocks,
+            dev,
+            inner_tensor_attrs=("trellis", "w_unit", "weight", "q_weight"),
+        )
+        # Validate decoder block forward signature once on a tiny dummy pass.
+        try:
+            probe_ids = (train_batches[0] if train_batches[0].ndim == 2 else train_batches[0].unsqueeze(0)).to("cpu")
+            with torch.no_grad():
+                h0 = stream_emb(probe_ids).to(dev)
+                pos_ids = torch.arange(h0.shape[1], device=dev).unsqueeze(0).expand(h0.shape[0], -1)
+                p_emb = stream_rot(h0, pos_ids) if stream_rot is not None else None
+                stream_offloader.activate(0)
+                if p_emb is not None:
+                    _ = stream_blocks[0](h0, position_embeddings=p_emb, use_cache=False)
+                else:
+                    _ = stream_blocks[0](h0, use_cache=False)
+                stream_offloader.evict(0)
+            del h0, p_emb
+        except Exception as exc:
+            stream_offloader.evict_all()
+            del teacher, lm_head_w
+            gc.collect()
+            return {
+                "applied": False,
+                "accepted": False,
+                "reason": f"stream_layers_unsupported: {exc}",
+            }
+    elif hasattr(teacher, "gradient_checkpointing_enable"):
         teacher.gradient_checkpointing_enable()
         if hasattr(teacher, "enable_input_require_grads"):
             teacher.enable_input_require_grads()
+
+    def _embed_for_stream(batch: torch.Tensor) -> tuple[torch.Tensor, Any]:
+        ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to("cpu")
+        with torch.no_grad():
+            h0 = stream_emb(ids).to(dev)
+            if stream_rot is not None:
+                pos_ids = torch.arange(h0.shape[1], device=dev).unsqueeze(0).expand(h0.shape[0], -1)
+                p_emb = stream_rot(h0, pos_ids)
+            else:
+                p_emb = None
+        return h0, p_emb
+
+    def _stream_block_fwd(blk: torch.nn.Module, h_in: torch.Tensor, m_idx: int) -> torch.Tensor:
+        p_emb = stream_pos_embs[m_idx] if m_idx < len(stream_pos_embs) else None
+        out = blk(h_in, position_embeddings=p_emb, use_cache=False) if p_emb is not None else blk(h_in, use_cache=False)
+        return out[0] if isinstance(out, tuple) else out
 
     originals = {k: p.detach().clone() for k, p, *_ in trainable}
 
     def _eval_val_kld() -> dict[str, float]:
         kls: list[torch.Tensor] = []
-        with torch.no_grad():
+        with torch.no_grad(), TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
             for idx, batch in enumerate(val_batches):
-                h_s = _get_pre_head(teacher, batch)
+                if use_stream and stream_offloader is not None and stream_blocks is not None:
+                    h_s, p_emb = _embed_for_stream(batch)
+                    for li in range(len(stream_blocks)):
+                        stream_offloader.activate(li)
+                        b_out = (
+                            stream_blocks[li](h_s, position_embeddings=p_emb, use_cache=False)
+                            if p_emb is not None
+                            else stream_blocks[li](h_s, use_cache=False)
+                        )
+                        h_s = b_out[0] if isinstance(b_out, tuple) else b_out
+                        stream_offloader.evict(li)
+                    if stream_norm is not None:
+                        h_s = stream_norm(h_s)
+                else:
+                    h_s = _get_pre_head(teacher, batch)
                 h_t = teacher_val[idx].to(dev)
                 tok_kl = _chunked_kl_per_token(
                     h_s,
                     h_t,
-                    lm_head_w,
+                    lhw_dev,
                     chunk_size=chunk_size,
                     output_multiplier=eff_out_mult,
                     final_logit_softcapping=eff_softcap,
@@ -1835,22 +2225,64 @@ def run_exl3_torch_polish(
     for step in range(total_steps):
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
-        for _ in range(accum):
-            bx, h_t = _next_micro_batch()
-            h_s = _get_pre_head(teacher, bx)
-            kl_loss = chunked_skewed_fkl(
-                h_s,
-                h_t,
-                lm_head_w,
-                alpha=alpha,
-                chunk_size=chunk_size,
-                output_multiplier=eff_out_mult,
-                final_logit_softcapping=eff_softcap,
-                huber_delta=eff_huber_delta,
-                conf_gamma=eff_conf_gamma,
-            )
-            (kl_loss / float(accum)).backward()
-            step_loss += float(kl_loss.detach().item()) / float(accum)
+        if use_stream and stream_offloader is not None and stream_blocks is not None:
+            micro_h0: list[torch.Tensor] = []
+            micro_ht: list[torch.Tensor] = []
+            stream_pos_embs.clear()
+            for _ in range(accum):
+                bx, h_t = _next_micro_batch()
+                h0, p_emb = _embed_for_stream(bx)
+                micro_h0.append(h0)
+                micro_ht.append(h_t.cpu())
+                stream_pos_embs.append(p_emb)
+
+            with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
+                def _stream_loss_fn(
+                    h_last: torch.Tensor,
+                    m_idx: int,
+                    _lw: torch.Tensor = lhw_dev,
+                    _mht: list[torch.Tensor] = micro_ht,
+                ) -> torch.Tensor:
+                    h_s = stream_norm(h_last) if stream_norm is not None else h_last
+                    return chunked_skewed_fkl(
+                        h_s,
+                        _mht[m_idx].to(dev),
+                        _lw,
+                        alpha=alpha,
+                        chunk_size=chunk_size,
+                        output_multiplier=eff_out_mult,
+                        final_logit_softcapping=eff_softcap,
+                        huber_delta=eff_huber_delta,
+                        conf_gamma=eff_conf_gamma,
+                    )
+
+                s_info = streamed_layer_stage5_step(
+                    stream_blocks,
+                    micro_h0,
+                    _stream_loss_fn,
+                    block_forward=_stream_block_fwd,
+                    offloader=stream_offloader,
+                    compute_device=dev,
+                )
+            step_loss = float(s_info["loss"])
+            stream_pos_embs.clear()
+        else:
+            for _ in range(accum):
+                bx, h_t = _next_micro_batch()
+                h_s = _get_pre_head(teacher, bx)
+                kl_loss = chunked_skewed_fkl(
+                    h_s,
+                    h_t,
+                    lm_head_w,
+                    alpha=alpha,
+                    chunk_size=chunk_size,
+                    output_multiplier=eff_out_mult,
+                    final_logit_softcapping=eff_softcap,
+                    huber_delta=eff_huber_delta,
+                    conf_gamma=eff_conf_gamma,
+                )
+                (kl_loss / float(accum)).backward()
+                step_loss += float(kl_loss.detach().item()) / float(accum)
 
         if anchor_wd > 0.0:
             with torch.no_grad():
@@ -1915,22 +2347,57 @@ def run_exl3_torch_polish(
         else:
             opt.zero_grad(set_to_none=True)
             n_snap = min(4, n_train)
-            for s_i in range(n_snap):
-                idx = train_order[s_i]
-                h_s = _get_pre_head(teacher, train_batches[idx])
-                h_t = teacher_train[idx].to(dev)
-                kl_s = chunked_skewed_fkl(
-                    h_s,
-                    h_t,
-                    lm_head_w,
-                    alpha=alpha,
-                    chunk_size=chunk_size,
-                    output_multiplier=eff_out_mult,
-                    final_logit_softcapping=eff_softcap,
-                    huber_delta=eff_huber_delta,
-                    conf_gamma=eff_conf_gamma,
-                )
-                (kl_s / float(n_snap)).backward()
+            if use_stream and stream_offloader is not None and stream_blocks is not None:
+                snap_h0: list[torch.Tensor] = []
+                snap_ht: list[torch.Tensor] = []
+                stream_pos_embs.clear()
+                for s_i in range(n_snap):
+                    idx = train_order[s_i]
+                    h0, p_emb = _embed_for_stream(train_batches[idx])
+                    snap_h0.append(h0)
+                    snap_ht.append(teacher_train[idx].cpu())
+                    stream_pos_embs.append(p_emb)
+                with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
+                    def _snap_loss_fn(h_last: torch.Tensor, m_idx: int, _lw: torch.Tensor = lhw_dev) -> torch.Tensor:
+                        h_s = stream_norm(h_last) if stream_norm is not None else h_last
+                        return chunked_skewed_fkl(
+                            h_s,
+                            snap_ht[m_idx].to(dev),
+                            _lw,
+                            alpha=alpha,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                            huber_delta=eff_huber_delta,
+                            conf_gamma=eff_conf_gamma,
+                        )
+
+                    streamed_layer_stage5_step(
+                        stream_blocks,
+                        snap_h0,
+                        _snap_loss_fn,
+                        block_forward=_stream_block_fwd,
+                        offloader=stream_offloader,
+                        compute_device=dev,
+                    )
+                stream_pos_embs.clear()
+            else:
+                for s_i in range(n_snap):
+                    idx = train_order[s_i]
+                    h_s = _get_pre_head(teacher, train_batches[idx])
+                    h_t = teacher_train[idx].to(dev)
+                    kl_s = chunked_skewed_fkl(
+                        h_s,
+                        h_t,
+                        lm_head_w,
+                        alpha=alpha,
+                        chunk_size=chunk_size,
+                        output_multiplier=eff_out_mult,
+                        final_logit_softcapping=eff_softcap,
+                        huber_delta=eff_huber_delta,
+                        conf_gamma=eff_conf_gamma,
+                    )
+                    (kl_s / float(n_snap)).backward()
             snap_grads = {
                 key: p.grad.detach().float()
                 for key, p, _, dt, is_rel, _, _ in trainable
@@ -1980,6 +2447,8 @@ def run_exl3_torch_polish(
             for key, p, *_ in trainable:
                 p.copy_(originals[key])
 
+    if stream_offloader is not None:
+        stream_offloader.evict_all()
     teacher = None
     lm_head_w = None
     gc.collect()
@@ -1991,6 +2460,8 @@ def run_exl3_torch_polish(
         "accepted": accepted,
         "reason": reason,
         "num_params": len(trainable),
+        "used_compressed": used_compressed,
+        "stream_layers": use_stream,
         "steps": len(losses),
         "loss_start": losses[0] if losses else None,
         "loss_end": losses[-1] if losses else None,
@@ -2205,13 +2676,17 @@ def run_exl3_block_ridge_polish(
     max_rel_step: float = 0.05,
     min_rel_gain: float = 1e-4,
     target_suffixes: tuple[str, ...] = (".o_proj", ".out_proj", ".down_proj", ".w2"),
+    align_routers: bool = True,
+    router_ridge_lambda: float = 1e-1,
+    router_max_rel_frob: float = 0.05,
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
-    """Module-streamed closed-form block ridge polish (< 4 GB VRAM) patching svh in-place."""
+    """Module-streamed closed-form block ridge polish (< 4 GB VRAM) patching svh and MoE routers in-place."""
     import gc
 
     from exllamav3 import Config, Model  # type: ignore[import-not-found]
     from exllamav3.modules import Linear  # type: ignore[import-not-found]
+    from safetensors import safe_open
 
     out_path = Path(out_dir)
     ref_path = Path(ref_dir)
@@ -2223,6 +2698,9 @@ def run_exl3_block_ridge_polish(
             "accepted_blocks": 0,
             "rejected_blocks": 0,
             "total_blocks": 0,
+            "accepted_routers": 0,
+            "rejected_routers": 0,
+            "per_router": [],
             "patched_shards": [],
             "reason": "need at least 2 calibration batches for train/val ridge split",
         }
@@ -2268,6 +2746,20 @@ def run_exl3_block_ridge_polish(
             stack.extend(getattr(m, "modules", []))
         return targets
 
+    def _find_routers(module: Any) -> dict[str, tuple[Any, int]]:
+        routers: dict[str, tuple[Any, int]] = {}
+        stack = [module]
+        while stack:
+            m = stack.pop()
+            rg = getattr(m, "routing_gate", None)
+            if rg is not None and (isinstance(rg, Linear) or (hasattr(rg, "key") and callable(getattr(rg, "forward", None)))):
+                rkey = str(getattr(rg, "key", ""))
+                if rkey and f"{rkey}.weight" in shard_map and f"{rkey}.trellis" not in shard_map:
+                    top_k = max(1, int(getattr(m, "num_experts_per_tok", 2)))
+                    routers[rkey] = (rg, top_k)
+            stack.extend(getattr(m, "modules", []))
+        return routers
+
     def _run_rows(
         module: Any,
         states: list[Any],
@@ -2275,10 +2767,14 @@ def run_exl3_block_ridge_polish(
         instance: Any,
         capture_keys: set[str] | None,
         *,
+        router_capture_keys: set[str] | None = None,
         cap_on_gpu: bool = False,
-    ) -> tuple[list[Any], dict[str, list[torch.Tensor]]]:
+    ) -> tuple[list[Any], dict[str, list[torch.Tensor]], dict[str, list[torch.Tensor]]]:
         captured: dict[str, list[torch.Tensor]] = (
             {k: [] for k in capture_keys} if capture_keys else {}
+        )
+        captured_rx: dict[str, list[torch.Tensor]] = (
+            {k: [] for k in router_capture_keys} if router_capture_keys else {}
         )
         orig_fwds: list[tuple[Any, Any]] = []
         if capture_keys:
@@ -2312,6 +2808,37 @@ def run_exl3_block_ridge_polish(
 
                 lin.forward = _make_wrap(orig_fwd, key, cap_on_gpu)
 
+        if router_capture_keys:
+            rmap = _find_routers(module)
+            for rkey in router_capture_keys:
+                pair = rmap.get(rkey)
+                if pair is None:
+                    continue
+                rlin = pair[0]
+                orig_rfwd = rlin.forward
+                orig_fwds.append((rlin, orig_rfwd))
+
+                def _make_rwrap(fn: Any, k_name: str, keep_gpu: bool) -> Any:
+                    def _rwrap(
+                        x: torch.Tensor,
+                        params: dict[str, Any],
+                        out_dtype: torch.dtype | None = None,
+                    ) -> torch.Tensor:
+                        cap_dt = (
+                            torch.bfloat16
+                            if x.dtype in (torch.float32, torch.bfloat16)
+                            else torch.float16
+                        )
+                        x_cap = x.detach().to(cap_dt)
+                        if not keep_gpu and x_cap.device.type != "cpu":
+                            x_cap = x_cap.cpu()
+                        captured_rx[k_name].append(x_cap)
+                        return fn(x, params, out_dtype) if out_dtype is not None else fn(x, params)
+
+                    return _rwrap
+
+                rlin.forward = _make_rwrap(orig_rfwd, rkey, cap_on_gpu)
+
         next_states: list[Any] = []
         try:
             for r in range(len(states)):
@@ -2327,7 +2854,7 @@ def run_exl3_block_ridge_polish(
         finally:
             for lin, orig_fwd in orig_fwds:
                 lin.forward = orig_fwd
-        return next_states, captured
+        return next_states, captured, captured_rx
 
     shard_map = load_shard_map(out_path)
     ref_cfg: Any = None
@@ -2339,9 +2866,12 @@ def run_exl3_block_ridge_polish(
     accepted_updates: dict[str, torch.Tensor] = {}
     accepted_blocks = 0
     rejected_blocks = 0
+    accepted_routers = 0
+    rejected_routers = 0
     before_list: list[float] = []
     after_list: list[float] = []
     per_tensor: list[dict[str, Any]] = []
+    per_router: list[dict[str, Any]] = []
 
     exl3_mod: Any = None
     prev_int8_mode: Any = None
@@ -2382,13 +2912,26 @@ def run_exl3_block_ridge_polish(
                     k for k in ref_targets if k in q_targets and f"{k}.svh" in shard_map
                 )
                 cap_set = set(common_keys) if common_keys else None
-                cap_gpu = _keep_cap_on_gpu() if cap_set else False
+
+                ref_routers = _find_routers(ref_mod) if align_routers else {}
+                q_routers = _find_routers(q_mod) if align_routers else {}
+                common_router_keys = (
+                    sorted(rk for rk in ref_routers if rk in q_routers) if align_routers else []
+                )
+                router_cap_set = set(common_router_keys) if common_router_keys else None
+                cap_gpu = _keep_cap_on_gpu() if (cap_set or router_cap_set) else False
 
                 ref_cfg.stc.begin_deferred_load()
                 ref_mod.load(dev if not ref_mod.caps.get("prefer_cpu") else "cpu")
                 ref_cfg.stc.end_deferred_load()
-                ref_states, ref_cap = _run_rows(
-                    ref_mod, ref_states, ref_params, ref_inst, cap_set, cap_on_gpu=cap_gpu
+                ref_states, ref_cap, ref_rx = _run_rows(
+                    ref_mod,
+                    ref_states,
+                    ref_params,
+                    ref_inst,
+                    cap_set,
+                    router_capture_keys=router_cap_set,
+                    cap_on_gpu=cap_gpu,
                 )
                 ref_mod.unload()
                 ref_cfg.stc.close()
@@ -2398,8 +2941,14 @@ def run_exl3_block_ridge_polish(
                 q_mod.load(dev if not q_mod.caps.get("prefer_cpu") else "cpu")
                 q_cfg.stc.end_deferred_load()
                 q_params_before = [dict(p) for p in q_params]
-                new_q_states, q_cap = _run_rows(
-                    q_mod, q_states, q_params, q_inst, cap_set, cap_on_gpu=cap_gpu
+                new_q_states, q_cap, q_rx = _run_rows(
+                    q_mod,
+                    q_states,
+                    q_params,
+                    q_inst,
+                    cap_set,
+                    router_capture_keys=router_cap_set,
+                    cap_on_gpu=cap_gpu,
                 )
 
                 layer_changed = False
@@ -2449,12 +2998,88 @@ def run_exl3_block_ridge_polish(
                     after_list.append(meta["after_mse"])
                     per_tensor.append({"key": key, "accepted": ok, **meta})
 
+                for rkey in common_router_keys:
+                    q_rlin, top_k = q_routers[rkey]
+                    inner = getattr(q_rlin, "inner", q_rlin)
+                    w_de = getattr(inner, "weight", None)
+                    if (
+                        not isinstance(w_de, torch.Tensor)
+                        or w_de.ndim != 2
+                        or len(ref_rx.get(rkey, [])) < len(seqs)
+                        or len(q_rx.get(rkey, [])) < len(seqs)
+                    ):
+                        continue
+                    r_tkey = f"{rkey}.weight"
+                    rel_shard = shard_map[r_tkey]
+                    with safe_open(str(out_path / rel_shard), framework="pt", device="cpu") as sf:
+                        disk_t = sf.get_tensor(r_tkey)
+                    if disk_t.ndim != 2:
+                        continue
+                    e_disk, d_disk = int(disk_t.shape[0]), int(disk_t.shape[1])
+                    disk_dtype = disk_t.dtype
+                    if w_de.shape[0] >= d_disk and w_de.shape[1] >= e_disk and w_de.shape != (e_disk, d_disk):
+                        is_transposed = True
+                        w_ed = w_de[:d_disk, :e_disk].T.contiguous()
+                    elif w_de.shape == (e_disk, d_disk):
+                        is_transposed = False
+                        w_ed = w_de.contiguous()
+                    elif w_de.shape[0] >= d_disk and w_de.shape[1] >= e_disk:
+                        # Square [E, D] == [D, E]: compare directly against on-disk [E, D] tensor.
+                        is_transposed = bool(
+                            torch.allclose(w_de.detach().float().cpu().T, disk_t.float(), atol=1e-3)
+                            and not torch.allclose(w_de.detach().float().cpu(), disk_t.float(), atol=1e-3)
+                        )
+                        w_ed = (w_de.T if is_transposed else w_de).contiguous()
+                    else:
+                        continue
+
+                    xr_tr = torch.cat(
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][:n_train]], dim=0
+                    )
+                    xq_tr = torch.cat(
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][:n_train]], dim=0
+                    )
+                    xr_va = torch.cat(
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][n_train:]], dim=0
+                    )
+                    xq_va = torch.cat(
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][n_train:]], dim=0
+                    )
+
+                    new_w_ed, rmeta = align_moe_router_ridge(
+                        w_ed.to(dev),
+                        xq_tr.to(dev),
+                        xr_tr.to(dev),
+                        x_quant_val=xq_va.to(dev),
+                        x_ref_val=xr_va.to(dev),
+                        top_k=top_k,
+                        ridge_lambda=router_ridge_lambda,
+                        max_rel_frob=router_max_rel_frob,
+                    )
+                    r_ok = bool(rmeta["accepted"] > 0.5)
+                    if r_ok:
+                        accepted_routers += 1
+                        layer_changed = True
+                        w_disk_new = new_w_ed.detach().to(dtype=disk_dtype).cpu().contiguous()
+                        accepted_updates[r_tkey] = w_disk_new
+                        if is_transposed:
+                            w_de[:d_disk, :e_disk].copy_(
+                                new_w_ed.T.to(device=w_de.device, dtype=w_de.dtype)
+                            )
+                        else:
+                            w_de.copy_(new_w_ed.to(device=w_de.device, dtype=w_de.dtype))
+                    else:
+                        rejected_routers += 1
+                    per_router.append({"key": rkey, "kind": "router", "accepted": r_ok, **rmeta})
+
                 if layer_changed:
                     q_params = q_params_before
-                    new_q_states, _ = _run_rows(q_mod, q_states, q_params, q_inst, None)
+                    new_q_states, _, _ = _run_rows(q_mod, q_states, q_params, q_inst, None)
                 q_states = new_q_states
                 ref_cap.clear()
                 q_cap.clear()
+                ref_rx.clear()
+                q_rx.clear()
                 q_mod.unload()
                 q_cfg.stc.close()
                 _clear()
@@ -2483,20 +3108,24 @@ def run_exl3_block_ridge_polish(
         patch_tensors_in_place_batched(out_path / rel, updates, header_cache=header_cache)
 
     total = accepted_blocks + rejected_blocks
+    any_accepted = (accepted_blocks + accepted_routers) > 0
     return {
-        "applied": bool(accepted_blocks > 0),
-        "accepted": bool(accepted_blocks > 0),
+        "applied": any_accepted,
+        "accepted": any_accepted,
         "accepted_blocks": accepted_blocks,
         "rejected_blocks": rejected_blocks,
         "total_blocks": total,
+        "accepted_routers": accepted_routers,
+        "rejected_routers": rejected_routers,
         "num_seqs": len(seqs),
         "num_train": n_train,
         "num_val": len(seqs) - n_train,
         "mean_mse_before": sum(before_list) / float(total) if total else 0.0,
         "mean_mse_after": sum(after_list) / float(total) if total else 0.0,
         "patched_shards": sorted(by_shard.keys()),
-        "reason": "ridge_improved" if accepted_blocks > 0 else "no_improving_blocks",
+        "reason": "ridge_improved" if any_accepted else "no_improving_blocks",
         "per_tensor": per_tensor,
+        "per_router": per_router,
     }
 
 
