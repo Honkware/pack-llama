@@ -170,6 +170,7 @@ class MtpQuantConfig:
     target_quant_dir: Path | None = None
     distill_hsm: bool = False
     distilled_mtp: Path | None = None
+    cal_data_path: Path | None = None
     hot_patch: bool = False
     dry_run: bool = False
 

@@ -135,6 +135,7 @@ class Qwen4HSMDistillConfig:
     on_policy_max_new_tokens: int = 256
     ring_slots: int = 4
     seed: int = 42
+    cal_data_path: Path | None = None
 
 
 @dataclass
@@ -452,6 +453,55 @@ def _create_adamw(param_groups: list[dict[str, Any]], device: torch.device) -> t
     )
 
 
+def _load_cal_data_matrix(path: Path) -> torch.Tensor:
+    """Load a 2D integer token matrix from a safetensors or .pt calibration file."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"cal_data_path not found: {p}")
+    if p.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        data = load_file(str(p), device="cpu")
+        for key in ("input_ids", "cal_data", "tokens"):
+            t = data.get(key)
+            if isinstance(t, torch.Tensor) and t.ndim == 2:
+                return t.to(dtype=torch.long).contiguous()
+        for t in data.values():
+            if isinstance(t, torch.Tensor) and t.ndim == 2 and not t.is_floating_point():
+                return t.to(dtype=torch.long).contiguous()
+        raise ValueError(f"no 2D integer token tensor found in {p} (keys={sorted(data.keys())})")
+
+    obj = torch.load(p, map_location="cpu", weights_only=True)
+    if isinstance(obj, torch.Tensor) and obj.ndim == 2:
+        return obj.to(dtype=torch.long).contiguous()
+    if isinstance(obj, dict):
+        for key in ("input_ids", "cal_data", "tokens"):
+            t = obj.get(key)
+            if isinstance(t, torch.Tensor) and t.ndim == 2:
+                return t.to(dtype=torch.long).contiguous()
+    raise ValueError(f"unsupported cal_data format in {p}")
+
+
+def _sample_cal_window(
+    cal_matrix: torch.Tensor,
+    rng: random.Random,
+    *,
+    min_len: int,
+    max_len: int,
+) -> torch.Tensor:
+    """Sample a contiguous non-repeating token window (1, L) from cal_matrix."""
+    n_rows, n_cols = int(cal_matrix.shape[0]), int(cal_matrix.shape[1])
+    if n_rows < 1 or n_cols < 4:
+        raise ValueError(f"cal_matrix shape {tuple(cal_matrix.shape)} too small for sampling")
+    eff_max = max(4, min(int(max_len), 2048, n_cols))
+    eff_min = max(4, min(int(min_len), eff_max))
+    win_len = rng.randint(eff_min, eff_max)
+    row_idx = rng.randrange(n_rows)
+    max_start = max(0, n_cols - win_len)
+    start = rng.randint(0, max_start) if max_start > 0 else 0
+    return cal_matrix[row_idx : row_idx + 1, start : start + win_len].contiguous()
+
+
 def _target_producer_worker(
     target_quant_dir: Path,
     ring: PinnedRingBuffer,
@@ -467,25 +517,37 @@ def _target_producer_worker(
     t_model = None
     cache = None
     try:
+        if gpu0.type == "cuda":
+            torch.cuda.set_device(gpu0)
+        cal_matrix = (
+            _load_cal_data_matrix(Path(cfg.cal_data_path))
+            if cfg.cal_data_path is not None
+            else None
+        )
         t_cfg = Config.from_directory(str(target_quant_dir))
         t_cfg.max_input_len = max(cfg.seq_len_max, 2048)
         t_model = Model.from_config(t_cfg)
         cache = Cache(t_model, max_num_tokens=max(4096, cfg.seq_len_max * 2), max_history=8)
         tok = Tokenizer.from_config(t_cfg)
-        t_model.load(progressbar=False, devices=[gpu0])
+        t_model.load(progressbar=False, device=gpu0)
 
         gen = Generator(model=t_model, cache=cache, tokenizer=tok)
         rng = random.Random(cfg.seed)
         export_keys = {"model.language_model.hyper_connection_mixer"}
 
         for mb_idx in range(num_microbatches):
-            dom, think, prompt_text = sample_domain_prompt(rng)
-            msgs = [{"role": "user", "content": prompt_text}]
-            ids = tok.hf_chat_template(
-                messages=msgs, add_generation_prompt=True, enable_thinking=think
-            )
             use_on_policy = rng.random() < cfg.on_policy_frac
             if use_on_policy:
+                if cal_matrix is not None and rng.random() < 0.5:
+                    dom = "cal_prefix"
+                    prefix_max = max(64, min(512, cfg.seq_len_max - cfg.on_policy_max_new_tokens))
+                    ids = _sample_cal_window(cal_matrix, rng, min_len=64, max_len=prefix_max)
+                else:
+                    dom, think, prompt_text = sample_domain_prompt(rng)
+                    msgs = [{"role": "user", "content": prompt_text}]
+                    ids = tok.hf_chat_template(
+                        messages=msgs, add_generation_prompt=True, enable_thinking=think
+                    )
                 job = Job(
                     input_ids=ids,
                     max_new_tokens=cfg.on_policy_max_new_tokens,
@@ -503,10 +565,23 @@ def _target_producer_worker(
                             if tok_t.ndim == 1:
                                 tok_t = tok_t.unsqueeze(0)
                             out_ids = torch.cat((out_ids, tok_t.to(out_ids.device)), dim=1)
-                seq_ids = out_ids[:, : cfg.seq_len_max]
+                seq_ids = out_ids[:, : min(cfg.seq_len_max, 2048)]
+            elif cal_matrix is not None:
+                dom = "cal_tf"
+                seq_ids = _sample_cal_window(
+                    cal_matrix,
+                    rng,
+                    min_len=cfg.seq_len_min,
+                    max_len=cfg.seq_len_max,
+                )
             else:
+                dom, think, prompt_text = sample_domain_prompt(rng)
+                msgs = [{"role": "user", "content": prompt_text}]
+                ids = tok.hf_chat_template(
+                    messages=msgs, add_generation_prompt=True, enable_thinking=think
+                )
                 target_len = rng.randint(cfg.seq_len_min, cfg.seq_len_max)
-                # Repeat prompt tokens if shorter than requested teacher-forced sequence length.
+                # Repeat prompt tokens only when no cal_data_path is supplied.
                 if ids.shape[1] < target_len:
                     reps = (target_len + ids.shape[1] - 1) // max(1, ids.shape[1])
                     seq_ids = ids.repeat(1, reps)[:, :target_len]

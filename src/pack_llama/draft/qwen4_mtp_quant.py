@@ -74,6 +74,7 @@ class Qwen4MTPQuantConfig:
     out_file: Path
     distilled_mtp: Path | None = None
     distill_hsm: bool = False
+    cal_data_path: Path | None = None
     distill_cfg: Qwen4HSMDistillConfig | None = None
     attn_k: float = 8.0
     shared_k: float = 8.0
@@ -818,6 +819,7 @@ def quantize_qwen4_mtp(
             "out_file": str(out_file),
             "distill_hsm": bool(cfg.distill_hsm),
             "distilled_mtp": str(cfg.distilled_mtp) if cfg.distilled_mtp else None,
+            "cal_data_path": str(cfg.cal_data_path) if cfg.cal_data_path else None,
             "attn_k": cfg.attn_k,
             "shared_k": cfg.shared_k,
             "expert_gate_up_k": cfg.expert_gate_up_k,
@@ -830,12 +832,17 @@ def quantize_qwen4_mtp(
     distill_res: dict[str, Any] | None = None
     source_mtp_path: Path | None = Path(cfg.distilled_mtp) if cfg.distilled_mtp else None
     if cfg.distill_hsm and source_mtp_path is None:
+        from dataclasses import replace
+
         distilled_out = work_dir / "mtp_distilled_bf16.safetensors"
+        dcfg = cfg.distill_cfg or Qwen4HSMDistillConfig()
+        if cfg.cal_data_path is not None and dcfg.cal_data_path is None:
+            dcfg = replace(dcfg, cal_data_path=Path(cfg.cal_data_path))
         distill_res = distill_qwen4_mtp_hsm(
             bf16_dir,
             target_dir,
             distilled_out,
-            cfg=cfg.distill_cfg,
+            cfg=dcfg,
             log_fn=log_fn,
         )
         source_mtp_path = distilled_out

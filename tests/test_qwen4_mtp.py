@@ -248,6 +248,24 @@ def test_qwen4_hsm_distill_primitives() -> None:
         ring.get()
 
 
+def test_qwen4_hsm_cal_data_window_sampling(tmp_path: Path) -> None:
+    from pack_llama.draft.qwen4_mtp_train import _load_cal_data_matrix, _sample_cal_window
+
+    cal_file = tmp_path / "cal.safetensors"
+    mat = torch.arange(4 * 256, dtype=torch.int32).reshape(4, 256)
+    save_file({"input_ids": mat}, str(cal_file))
+    loaded = _load_cal_data_matrix(cal_file)
+    assert loaded.dtype == torch.long
+    assert tuple(loaded.shape) == (4, 256)
+
+    rng = random.Random(123)
+    win = _sample_cal_window(loaded, rng, min_len=64, max_len=128)
+    assert win.shape[0] == 1 and 64 <= win.shape[1] <= 128
+    # Contiguous strictly increasing slice proves zero prompt repetition.
+    diffs = win[0, 1:] - win[0, :-1]
+    assert torch.all(diffs == 1)
+
+
 def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
     assert classify_qwen4_mtp_role("mtp.fc_hidden") == ("bf16", None)
     assert classify_qwen4_mtp_role("mtp.layers.0.mlp.gate") == ("bf16", None)

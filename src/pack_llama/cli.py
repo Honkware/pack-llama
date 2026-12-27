@@ -352,6 +352,7 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
             out_file=mcfg.out_file,
             distilled_mtp=mcfg.distilled_mtp,
             distill_hsm=mcfg.distill_hsm,
+            cal_data_path=mcfg.cal_data_path,
             polish_svh=mcfg.polish_svh,
             svh_ridge_alpha=mcfg.svh_ridge_alpha,
             svh_clamp=mcfg.svh_clamp,
@@ -373,6 +374,7 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
         target_quant_dir=Path(args.target_quant) if args.target_quant else None,
         distill_hsm=bool(args.distill_hsm),
         distilled_mtp=Path(args.distilled_mtp) if args.distilled_mtp else None,
+        cal_data_path=Path(args.cal_data) if args.cal_data else None,
         hot_patch=bool(args.hot_patch),
         dry_run=bool(args.dry_run),
     )
@@ -1053,6 +1055,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="distilled_mtp",
         default=None,
         help="Path to pre-distilled BF16 mtp.safetensors for Qwen4Exp MTP quantization",
+    )
+    mtp.add_argument(
+        "-cd",
+        "--cal-data",
+        dest="cal_data",
+        default=None,
+        help="Optional calibration token file (.safetensors or .pt) for non-repeating Qwen4Exp HSM distillation windows",
     )
     mtp.add_argument(
         "--hot-patch",
