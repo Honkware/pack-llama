@@ -254,7 +254,18 @@ def _extract_nope_and_sliding_layers(
             ]
 
     if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
-        nope_layers = list(range(num_layers))
+        hybrid_pat = str(cfg.get("hybrid_layer_pattern", ""))
+        if hybrid_pat and "*" in hybrid_pat:
+            block_i = -1
+            stars: list[int] = []
+            for ch in hybrid_pat:
+                if ch in ("M", "*"):
+                    block_i += 1
+                    if ch == "*":
+                        stars.append(block_i)
+            nope_layers = stars
+        else:
+            nope_layers = list(range(num_layers))
 
     if not sliding_layers and cfg.get("sliding_window") and cfg.get("sliding_window_pattern"):
         pat = int(cfg["sliding_window_pattern"])
@@ -566,11 +577,20 @@ def inspect_topology(
         or any(_ATTN_GATE_TENSOR_RE.search(n) for n in names)
     )
     has_headwise_gate = bool(cfg.get("headwise_gate") or cfg.get("headwise_attn_output_gate"))
-    has_gdn = bool(traits & ArchTrait.RECURRENT_SSM) or isinstance(cfg.get("gdp"), dict)
+    arch_low = arch.lower()
+    hybrid_pat = str(cfg.get("hybrid_layer_pattern", ""))
+    has_gdn = (
+        bool(traits & ArchTrait.RECURRENT_SSM)
+        or isinstance(cfg.get("gdp"), dict)
+        or "M" in hybrid_pat
+        or "nemochonk" in arch_low
+    )
     is_dflash_draft, dflash_version = detect_dflash_draft(raw, cfg, archs, names)
     has_dflash2 = (not is_dflash_draft) and bool(
         cfg.get("dflash_config")
         or raw.get("dflash_config")
+        or "dflash" in arch_low
+        or "glimmer" in arch_low
         or any(_DFLASH_TENSOR_RE.search(n) for n in names)
     )
     has_ple = bool(cfg.get("ple_dim") or cfg.get("attn_residual"))
@@ -588,6 +608,7 @@ def inspect_topology(
             for k in (".mhc.", "hyper_connection", "attention_connection", "ffn_connection", "wide_residual")
         )
     )
+    mtype = str(cfg.get("model_type", "")).lower()
     has_qsa = bool(
         cfg.get("index_n_heads")
         or cfg.get("indexer_n_heads")
@@ -595,6 +616,10 @@ def inspect_topology(
         or cfg.get("dsa")
         or cfg.get("qsa_indexer")
         or cfg.get("sparse_attention")
+        or "qsa" in arch_low
+        or "nemochonk" in arch_low
+        or "qwen4" in mtype
+        or "qwen3_8" in mtype
         or any(_QSA_TENSOR_RE.search(n) for n in names)
     )
     has_dfly_mtp = detect_dfly_mtp(raw, cfg, names)

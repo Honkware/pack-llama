@@ -12,7 +12,7 @@ from typing import Any
 import torch
 
 from .specs import ModelTopology
-from .traits import detect_dflash_draft, detect_dfly_mtp, read_safetensors_header
+from .traits import inspect_topology, read_safetensors_header
 
 METHOD_ID = "pack_llama_v2"
 LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
@@ -57,226 +57,8 @@ if hasattr(torch, "float8_e5m2"):
 
 
 def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelTopology:
-    tensor_names: list[str] = []
-    if isinstance(config_source, dict):
-        raw = config_source
-    else:
-        path = Path(config_source)
-        if path.is_dir():
-            cfg_file = path / "config.json"
-            if not cfg_file.exists() and (path / "params.json").exists():
-                cfg_file = path / "params.json"
-            idx_file = path / "model.safetensors.index.json"
-            if idx_file.exists():
-                try:
-                    idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
-                    tensor_names = list((idx_data.get("weight_map") or {}).keys())
-                except (OSError, json.JSONDecodeError):
-                    tensor_names = []
-            else:
-                for shard in sorted(path.glob("*.safetensors")):
-                    try:
-                        hdr, _ = read_safetensors_header(shard)
-                        tensor_names.extend(k for k in hdr if k != "__metadata__")
-                    except (OSError, ValueError, json.JSONDecodeError):
-                        continue
-        else:
-            cfg_file = path
-        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-
-    cfg = raw.get("text_config", raw)
-    archs = raw.get("architectures") or cfg.get("architectures") or []
-    arch = str(archs[0]) if archs else str(cfg.get("model_type", "unknown"))
-    arch_low = arch.lower()
-    mtype = str(cfg.get("model_type", "")).lower()
-    moe_cfg = cfg.get("moe") if isinstance(cfg.get("moe"), dict) else {}
-
-    num_layers = int(cfg.get("num_hidden_layers", cfg.get("n_layers", cfg.get("n_layer", 0))))
-    hidden = int(cfg.get("hidden_size", cfg.get("dim", cfg.get("n_embd", 0))))
-    interm = int(
-        cfg.get(
-            "intermediate_size",
-            cfg.get("hidden_dim", cfg.get("moe_intermediate_size", moe_cfg.get("expert_hidden_dim", hidden * 4))),
-        )
-    )
-    vocab = int(cfg.get("vocab_size", 0))
-    num_q = int(cfg.get("num_attention_heads", cfg.get("n_heads", 1)))
-    num_kv = int(cfg.get("num_key_value_heads", cfg.get("n_kv_heads", num_q)))
-    head_dim = int(cfg.get("head_dim", hidden // max(1, num_q)))
-
-    num_experts = int(
-        cfg.get("num_experts")
-        or cfg.get("num_local_experts")
-        or cfg.get("n_routed_experts")
-        or cfg.get("moe_num_experts")
-        or moe_cfg.get("num_experts")
-        or 1
-    )
-    k_experts = int(
-        cfg.get("num_experts_per_tok")
-        or cfg.get("moe_num_experts_per_tok")
-        or moe_cfg.get("num_experts_per_tok")
-        or cfg.get("top_k", 1)
-    )
-    has_shared = bool(
-        cfg.get("shared_expert_intermediate_size")
-        or cfg.get("n_shared_experts")
-        or cfg.get("moe_num_shared_experts")
-        or moe_cfg.get("num_shared_experts")
-        or cfg.get("has_shared_expert")
-    )
-
-    kv_lora = int(cfg.get("kv_lora_rank", 0) or 0)
-    q_lora = int(cfg.get("q_lora_rank", 0) or 0)
-    has_mla = kv_lora > 0 or ("deepseek" in mtype and kv_lora > 0)
-
-    layer_types = cfg.get("layer_types") or []
-    hybrid_pat = str(cfg.get("hybrid_layer_pattern", ""))
-    nope_layers: list[int] = []
-    sliding_layers: list[int] = []
-    full_layers: list[int] = []
-    has_non_full = False
-    for idx, lt in enumerate(layer_types):
-        lts = str(lt).lower()
-        if "sliding" in lts:
-            sliding_layers.append(idx)
-            has_non_full = True
-        elif any(tag in lts for tag in ("linear", "mamba", "delta", "ssm", "recurrent", "gdn")):
-            has_non_full = True
-        if "nope" in lts or ("full_attention" in lts and cfg.get("nope_layer_interval")):
-            nope_layers.append(idx)
-        elif "full" in lts or "global" in lts:
-            full_layers.append(idx)
-    if not nope_layers and cfg.get("no_rope_layers"):
-        nope_layers = [int(i) for i, flag in enumerate(cfg["no_rope_layers"]) if not flag]
-    if not nope_layers and cfg.get("nope_layer_interval"):
-        iv = int(cfg["nope_layer_interval"])
-        nope_layers = [i for i in range(num_layers) if (i + 1) % iv == 0]
-    if not nope_layers and full_layers and has_non_full:
-        nope_layers = full_layers
-    if not nope_layers:
-        raw_thetas = cfg.get("layer_rope_theta")
-        if (
-            isinstance(raw_thetas, list)
-            and len(raw_thetas) == num_layers
-            and num_layers > 0
-            and any(isinstance(t, (int, float)) and float(t) == 0.0 for t in raw_thetas)
-            and any(isinstance(t, (int, float)) and float(t) > 0.0 for t in raw_thetas)
-        ):
-            nope_layers = [
-                i for i, t in enumerate(raw_thetas) if isinstance(t, (int, float)) and float(t) == 0.0
-            ]
-    if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
-        if hybrid_pat and "*" in hybrid_pat:
-            block_i = -1
-            stars: list[int] = []
-            for ch in hybrid_pat:
-                if ch in ("M", "*"):
-                    block_i += 1
-                    if ch == "*":
-                        stars.append(block_i)
-            nope_layers = stars
-        else:
-            nope_layers = list(range(num_layers))
-
-    has_gdn = (
-        any("linear" in str(lt).lower() or "mamba" in str(lt).lower() or "delta" in str(lt).lower() for lt in layer_types)
-        or "M" in hybrid_pat
-        or bool(cfg.get("gdp_n_qk_heads"))
-        or isinstance(cfg.get("gdp"), dict)
-        or "mamba" in arch_low
-        or "nemotronh" in arch_low
-        or "nemochonk" in arch_low
-        or "qwen3_5" in mtype
-        or "qwen3_next" in mtype
-    )
-    has_qk_norm = bool(
-        cfg.get("qk_layernorm")
-        or cfg.get("use_qk_norm")
-        or "qwen3" in mtype
-        or "gemma3" in mtype
-        or "gemma4" in mtype
-        or "glimmer" in arch_low
-    )
-    has_v_norm = bool(cfg.get("v_norm") or "gemma4" in mtype)
-    has_full_gate = bool(cfg.get("attn_output_gate") or cfg.get("full_gate") or "qwen3_5" in mtype)
-    has_headwise_gate = bool(cfg.get("headwise_gate") or cfg.get("headwise_attn_output_gate"))
-    is_dflash_draft, dflash_version = detect_dflash_draft(raw, cfg, archs, tensor_names)
-    has_dflash2 = (not is_dflash_draft) and bool(
-        cfg.get("dflash_config") or raw.get("dflash_config") or "dflash" in arch_low or "glimmer" in arch_low
-    )
-    has_ple = bool(cfg.get("ple_dim") or cfg.get("attn_residual") or "inkling" in arch_low)
-    residual_cfg = cfg.get("residual") if isinstance(cfg.get("residual"), dict) else {}
-    has_mhc = bool(
-        cfg.get("hc_mult")
-        or cfg.get("hc_count")
-        or cfg.get("hyper_connections")
-        or cfg.get("wide_residual_num_streams")
-        or isinstance(cfg.get("wide_residual"), dict)
-        or isinstance(residual_cfg.get("wide_residual"), dict)
-    )
-    has_qsa = bool(
-        cfg.get("index_n_heads")
-        or cfg.get("indexer_n_heads")
-        or cfg.get("dsa_n_heads")
-        or cfg.get("dsa")
-        or cfg.get("qsa_indexer")
-        or cfg.get("sparse_attention")
-        or "qsa" in arch_low
-        or "nemochonk" in arch_low
-        or "qwen4" in mtype
-        or "qwen3_8" in mtype
-    )
-    has_dfly_mtp = detect_dfly_mtp(raw, cfg, tensor_names)
-    has_mtp = has_dfly_mtp or bool(
-        int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
-        or cfg.get("mtp_num_hidden_layers")
-        or cfg.get("mtp")
-        or cfg.get("has_mtp")
-    )
-    has_vision = bool(raw.get("vision_config") or cfg.get("vision_encoder"))
-
-    act_fn = str(cfg.get("ffn_type", cfg.get("hidden_act", cfg.get("activation_function", "silu")))).lower()
-    act_limit = float(
-        cfg.get("squared_relu_tanh_clamp_scale", cfg.get("act_limit", cfg.get("swiglu_limit", 0.0))) or 0.0
-    )
-    partial_rotary = float(cfg.get("partial_rotary_factor", 1.0) or 1.0)
-
-    return ModelTopology(
-        arch=arch,
-        num_layers=num_layers,
-        hidden_size=hidden,
-        intermediate_size=interm,
-        vocab_size=vocab,
-        head_dim=head_dim,
-        num_q_heads=num_q,
-        num_kv_heads=num_kv,
-        num_experts=num_experts,
-        num_experts_per_tok=k_experts,
-        has_shared_expert=has_shared,
-        has_qk_norm=has_qk_norm,
-        has_v_norm=has_v_norm,
-        has_full_gate=has_full_gate,
-        has_headwise_gate=has_headwise_gate,
-        has_mla=has_mla,
-        kv_lora_rank=kv_lora,
-        q_lora_rank=q_lora,
-        has_gdn_or_mamba=has_gdn,
-        has_dflash2=has_dflash2,
-        is_dflash_draft=is_dflash_draft,
-        dflash_version=dflash_version,
-        has_ple_or_attn_res=has_ple,
-        has_mhc=has_mhc,
-        has_qsa_indexer=has_qsa,
-        has_mtp=has_mtp,
-        has_dfly_mtp=has_dfly_mtp,
-        has_vision=has_vision,
-        act_limit=act_limit,
-        activation_fn=act_fn,
-        nope_layers=tuple(sorted(set(nope_layers))),
-        sliding_layers=tuple(sorted(set(sliding_layers))),
-        partial_rotary_factor=partial_rotary,
-    )
+    """Inspect a checkpoint directory, config file, or dict via canonical traits.inspect_topology."""
+    return inspect_topology(config_source)
 
 
 def allow_global_r1(topo: ModelTopology) -> bool:
@@ -671,3 +453,40 @@ def assert_export_contract(
     if violations:
         joined = "\n  - ".join(violations)
         raise RuntimeError(f"Stock exllamav3 v1.7.5 contract violation:\n  - {joined}")
+
+
+def load_shard_map(model_dir: Path | str) -> dict[str, str]:
+    """Return tensor_key -> relative shard filename map from index json or single safetensors shard."""
+    root = Path(model_dir)
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        data = json.loads(idx_path.read_text(encoding="utf-8"))
+        wmap = data.get("weight_map", {})
+        if isinstance(wmap, dict):
+            return {str(k): str(v) for k, v in wmap.items()}
+    shards = sorted(root.glob("*.safetensors"))
+    if not shards:
+        return {}
+    out: dict[str, str] = {}
+    for shard in shards:
+        hdr, _ = read_safetensors_header(shard)
+        for k in hdr:
+            if k != "__metadata__":
+                out[str(k)] = shard.name
+    return out
+
+
+def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None) -> Path:
+    """Stamp pack_llama_v2 provenance into quantization_config.json without altering stock EXL3 fields."""
+    qcfg_path = Path(out_dir) / "quantization_config.json"
+    data = (
+        json.loads(qcfg_path.read_text(encoding="utf-8"))
+        if qcfg_path.exists()
+        else {"quant_method": "exl3"}
+    )
+    data["pack_llama_method"] = METHOD_ID
+    if extra:
+        data.update(extra)
+    qcfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return qcfg_path
+

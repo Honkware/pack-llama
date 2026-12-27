@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from .specs import ArchTrait
+from .sym_ops import pack_upper_tri, unpack_upper_tri
 
 _EB_SHARED_ALLOWED_ROLES = frozenset(
     {
@@ -42,45 +43,6 @@ _MASKABLE_ROLE_TOKENS = (
     "w2",
     "w3",
 )
-
-
-def pack_upper_tri(H: torch.Tensor) -> torch.Tensor:
-    """Pack a symmetric [N, N] matrix into row-major 1D FP32 upper triangle [N*(N+1)//2]."""
-    if H.ndim != 2 or H.shape[0] != H.shape[1]:
-        raise ValueError(f"Expected square 2D matrix, got shape {tuple(H.shape)}")
-    dim = H.shape[0]
-    h32 = H.detach().to(torch.float32)
-    out = torch.empty((dim * (dim + 1) // 2,), dtype=torch.float32, device=h32.device)
-    offset = 0
-    for i in range(dim):
-        n_rem = dim - i
-        row = 0.5 * (h32[i, i:] + h32[i:, i])
-        out[offset : offset + n_rem] = row
-        offset += n_rem
-    return out
-
-
-def unpack_upper_tri(packed: torch.Tensor, dim: int) -> torch.Tensor:
-    """Unpack a row-major 1D FP32 upper triangle [dim*(dim+1)//2] into symmetric [dim, dim]."""
-    if dim < 0:
-        raise ValueError(f"dim must be non-negative, got {dim}")
-    expected = dim * (dim + 1) // 2
-    if packed.ndim != 1 or packed.numel() != expected:
-        raise ValueError(
-            f"Expected 1D tensor of length {expected} for dim={dim}, got shape {tuple(packed.shape)}"
-        )
-    p32 = packed.detach().to(torch.float32)
-    out = torch.empty((dim, dim), dtype=torch.float32, device=p32.device)
-    if dim == 0:
-        return out
-    offset = 0
-    for i in range(dim):
-        n_rem = dim - i
-        row = p32[offset : offset + n_rem]
-        out[i, i:] = row
-        out[i:, i] = row
-        offset += n_rem
-    return out
 
 
 def _adaptive_neff_quadratic_weights(router_w: torch.Tensor, min_neff_frac: float = 0.5) -> torch.Tensor:

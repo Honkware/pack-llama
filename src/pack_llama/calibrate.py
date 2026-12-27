@@ -533,3 +533,72 @@ def unpack_sign_masks(path: Path | str) -> dict[str, torch.Tensor]:
         bits = np.unpackbits(raw[key].numpy(), bitorder="little")[:n]
         out[base] = torch.from_numpy(np.where(bits > 0, 1.0, -1.0).astype(np.float32))
     return out
+
+
+_DEFAULT_STANDARD_CAL_MAX_TOKENS = 200_000
+
+
+def resolve_effective_cal_rows(
+    cal_rows: int,
+    cal_cols: int,
+    cal_data: Path | str | None,
+    *,
+    max_tokens: int = _DEFAULT_STANDARD_CAL_MAX_TOKENS,
+    log_clamp: bool = True,
+) -> int:
+    """Clamp bundled standard_cal_data rows so cal_rows * cal_cols stays within corpus token budget."""
+    import sys
+
+    rows = max(1, int(cal_rows))
+    cols = max(1, int(cal_cols))
+    if cal_data is not None:
+        return rows
+    if rows * cols > max_tokens:
+        clamped = max(32, max_tokens // cols)
+        if clamped < rows:
+            if log_clamp:
+                print(
+                    f"[pack-llama] clamping standard_cal_data cal_rows {rows} -> {clamped} "
+                    f"(cal_cols={cols}, budget={max_tokens} tokens)",
+                    file=sys.stderr,
+                )
+            return clamped
+    return rows
+
+
+def load_auto_cal_rows(
+    in_dir: Path | str,
+    cal_data: Path | str | None,
+    *,
+    max_rows: int = 32,
+    max_cols: int = 1024,
+    tokenizer_dir: Path | str | None = None,
+    max_tokens: int = _DEFAULT_STANDARD_CAL_MAX_TOKENS,
+) -> list[torch.Tensor]:
+    """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus."""
+    if cal_data is not None and Path(cal_data).is_file():
+        tensors = load_file(str(cal_data))
+        ids = tensors.get("input_ids")
+        if ids is None:
+            ids = next(iter(tensors.values()))
+        lengths = tensors.get("lengths")
+        n_rows = min(max_rows, int(ids.shape[0]))
+        rows: list[torch.Tensor] = []
+        for i in range(n_rows):
+            row_len = min(max_cols, int(ids.shape[1]))
+            if isinstance(lengths, torch.Tensor) and i < int(lengths.numel()):
+                row_len = max(1, min(row_len, int(lengths[i].item())))
+            rows.append(ids[i : i + 1, :row_len].contiguous())
+        return rows
+
+    from exllamav3 import Config, Tokenizer  # type: ignore[import-not-found]
+    from exllamav3.conversion.calibration_data import (  # type: ignore[import-not-found]
+        get_default_calibration,
+    )
+
+    eff_rows = resolve_effective_cal_rows(max_rows, max_cols, cal_data=None, max_tokens=max_tokens)
+    tok_dir = Path(tokenizer_dir) if tokenizer_dir is not None else Path(in_dir)
+    cfg_obj = Config.from_directory(str(tok_dir))
+    tok = Tokenizer.from_config(cfg_obj)
+    return get_default_calibration({"cal_rows": eff_rows, "cal_cols": max_cols}, tok)
+
