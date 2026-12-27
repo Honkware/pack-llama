@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import math
+import os
 import queue
 import random
 import threading
@@ -136,6 +137,7 @@ class Qwen4HSMDistillConfig:
     ring_slots: int = 4
     seed: int = 42
     cal_data_path: Path | None = None
+    checkpoint_every_steps: int = 32
 
 
 @dataclass
@@ -604,6 +606,7 @@ def _target_producer_worker(
     num_microbatches: int,
     gpu0: torch.device,
     log_fn: Callable[[str], None],
+    consumer_done: threading.Event | None = None,
 ) -> None:
     """Run frozen EXL3 target on GPU 0 and stream (ids, hc_stack, top64) to ring buffer."""
     from exllamav3 import Cache, Config, Generator, GreedySampler, Job, Model, Tokenizer
@@ -731,6 +734,12 @@ def _target_producer_worker(
         ring.fail(exc)
         return
     finally:
+        ring.close()
+        if consumer_done is not None:
+            consumer_done.wait(timeout=600.0)
+        if gpu0.type == "cuda" and torch.cuda.is_available():
+            with contextlib.suppress(RuntimeError):
+                torch.cuda.set_device(gpu0)
         if t_model is not None:
             with contextlib.suppress(Exception):
                 t_model.unload()
@@ -740,8 +749,8 @@ def _target_producer_worker(
         del cache, t_model, t_cfg
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        ring.close()
+            with contextlib.suppress(RuntimeError):
+                torch.cuda.empty_cache()
 
 
 def distill_qwen4_mtp_hsm(
@@ -811,9 +820,10 @@ def distill_qwen4_mtp_hsm(
 
     num_microbatches = dcfg.total_steps * dcfg.grad_accum
     ring = PinnedRingBuffer(slots=dcfg.ring_slots)
+    consumer_done = threading.Event()
     producer = threading.Thread(
         target=_target_producer_worker,
-        args=(target_root, ring, dcfg, num_microbatches, gpu0, log_fn),
+        args=(target_root, ring, dcfg, num_microbatches, gpu0, log_fn, consumer_done),
         daemon=True,
     )
     producer.start()
@@ -828,6 +838,25 @@ def distill_qwen4_mtp_hsm(
     step_losses: list[float] = []
     student.train()
     gen_rng = torch.Generator(device=gpu1).manual_seed(dcfg.seed)
+    ckpt_every = int(dcfg.checkpoint_every_steps)
+
+    def _save_atomic() -> float:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+        exported = student.export_mtp_state_dict(dtype=torch.bfloat16)
+        try:
+            save_file(exported, str(tmp_path), metadata={"format": "pt"})
+            fd = os.open(str(tmp_path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
+        return round(out_path.stat().st_size / 1e6, 2)
 
     try:
         for step in range(dcfg.total_steps):
@@ -893,19 +922,27 @@ def distill_qwen4_mtp_hsm(
             optimizer.step()
             mean_loss = accum_loss / float(valid_mbs)
             step_losses.append(mean_loss)
-            if (step + 1) % 10 == 0 or (step + 1) == dcfg.total_steps:
+            step_num = step + 1
+            if step_num % 10 == 0 or step_num == dcfg.total_steps:
                 log_fn(
-                    f"[qwen4_mtp_train] step={step + 1}/{dcfg.total_steps} "
+                    f"[qwen4_mtp_train] step={step_num}/{dcfg.total_steps} "
                     f"loss={mean_loss:.5f} p_mix={p_mix:.3f} lr_mult={lr_mult:.3f}"
                 )
+            if ckpt_every > 0 and step_num % ckpt_every == 0 and step_num < dcfg.total_steps:
+                ckpt_mb = _save_atomic()
+                log_fn(
+                    f"[qwen4_mtp_train] checkpoint saved at step={step_num}/{dcfg.total_steps} "
+                    f"({ckpt_mb:.2f} MB)"
+                )
     finally:
-        producer.join(timeout=30.0)
+        if gpu1.type == "cuda" and torch.cuda.is_available():
+            with contextlib.suppress(RuntimeError):
+                torch.cuda.synchronize(gpu1)
+        consumer_done.set()
+        producer.join(timeout=60.0)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    exported = student.export_mtp_state_dict(dtype=torch.bfloat16)
-    save_file(exported, str(out_path), metadata={"format": "pt"})
+    size_mb = _save_atomic()
     elapsed_s = round(time.time() - t0, 1)
-    size_mb = round(out_path.stat().st_size / 1e6, 2)
     log_fn(
         f"[qwen4_mtp_train] saved distilled BF16 {out_path.name}: {size_mb:.2f} MB in {elapsed_s}s"
     )
