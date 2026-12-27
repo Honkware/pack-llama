@@ -19,7 +19,7 @@ from pathlib import Path
 PATCH_MARKER = "PACK_LLAMA_VITERBI_V2"
 CURVATURE_MARKER = "PACK_LLAMA_VITERBI_2SIDED"
 
-# ---- quantize_tiles_grouped.cuh (integer K FP16 min-cost shift) ----
+# quantize_tiles_grouped.cuh (integer K FP16 min-cost shift)
 
 _GROUPED_ANCHOR_1 = """    enum Stage { cost_only, fixed_start, trace };
     auto advance = [&](Stage mode, int begin, int end, int roll, int pre_state)
@@ -30,7 +30,10 @@ _GROUPED_ANCHOR_1 = """    enum Stage { cost_only, fixed_start, trace };
         {
             const int ri = i ^ roll;"""
 
-_GROUPED_REPL_1 = """    __shared__ uint16_t pl_warp_min[32];  // PACK_LLAMA_VITERBI_V2
+_GROUPED_REPL_1 = """    __shared__ uint16_t pl_warp_min[2][32];  // PACK_LLAMA_VITERBI_V2
+#ifdef PACK_LLAMA_VITERBI_2SIDED
+    auto pl_curv_weight = [](int row_idx) -> half { return __float2half_rn(1.0f); };
+#endif
     enum Stage { cost_only, fixed_start, trace };
     auto advance = [&](Stage mode, int begin, int end, int roll, int pre_state)
     {
@@ -40,9 +43,11 @@ _GROUPED_REPL_1 = """    __shared__ uint16_t pl_warp_min[32];  // PACK_LLAMA_VIT
         for (int i = begin; i < end; ++i)
         {
             const int ri = i ^ roll;
-            uint32_t pl_bmin = (thread & 31) < pl_n_warps ? (uint32_t) pl_warp_min[thread & 31] : 0x7c00u;
+            const int pl_rd = i & 1;
+            const int pl_wr = pl_rd ^ 1;
+            uint32_t pl_bmin = (thread & 31) < pl_n_warps ? (uint32_t) pl_warp_min[pl_rd][thread & 31] : 0x7c00u;
             pl_bmin = qt_warp_min(pl_bmin);
-            const half pl_shift = (i > 0 && pl_bmin < 0x7c00u)
+            const half pl_shift = (i > begin && pl_bmin < 0x7c00u)
                 ? __ushort_as_half((uint16_t) pl_bmin) : __ushort_as_half(0);
             uint32_t pl_step_min = 0x7c00u;"""
 
@@ -92,7 +97,7 @@ _GROUPED_ANCHOR_4 = """            __syncthreads();
     };"""
 
 _GROUPED_REPL_4 = """            pl_step_min = qt_warp_min(pl_step_min);
-            if ((thread & 31) == 0) pl_warp_min[thread >> 5] = (uint16_t) pl_step_min;
+            if ((thread & 31) == 0) pl_warp_min[pl_wr][thread >> 5] = (uint16_t) pl_step_min;
             __syncthreads();
         }
     };"""
@@ -103,13 +108,16 @@ _GROUPED_2SIDED_REPL = """                        half2 d = __hsub2(values[g][c]
                         d = __hmul2(d, __half2half2(pl_curv_weight(ri)));
 #endif"""
 
-# ---- quantize_tiles_frac_opt.cuh (fractional K FP16 min-cost shift) ----
+# quantize_tiles_frac_opt.cuh (fractional K FP16 min-cost shift)
 
 _FRAC_ANCHOR_1 = """template <int KIN, int KOUT, int V, bool TRACE>
 __device__ __forceinline__ uint32_t qt_frac_opt_transition(
     half2 x, const half* __restrict__ costs, half* __restrict__ next, const half2 (&values)[32])"""
 
 _FRAC_REPL_1 = """// PACK_LLAMA_VITERBI_V2
+#ifdef PACK_LLAMA_VITERBI_2SIDED
+__device__ __forceinline__ half pl_curv_weight_frac() { return __float2half_rn(1.0f); }
+#endif
 template <int KIN, int KOUT, int V, bool TRACE>
 __device__ __forceinline__ uint32_t qt_frac_opt_transition(
     half2 x, const half* __restrict__ costs, half* __restrict__ next, const half2 (&values)[32],
@@ -129,7 +137,7 @@ _FRAC_ANCHOR_4 = """    for (int pass = 0; pass < 2; ++pass)
     {
         const int start = pass ? (int) shared[0] : 0;"""
 
-_FRAC_REPL_4 = """    __shared__ uint16_t pl_warp_min[32];
+_FRAC_REPL_4 = """    __shared__ uint16_t pl_warp_min[2][32];
     constexpr int pl_n_warps = (NT + 31) / 32;
     for (int pass = 0; pass < 2; ++pass)
     {
@@ -155,7 +163,9 @@ _FRAC_REPL_5 = """        #pragma unroll 2
         for (int i = 0; i < 256; ++i)
         {
             const int r = i ^ (pass ? 0 : 128);
-            uint32_t pl_bmin = (t & 31) < pl_n_warps ? (uint32_t) pl_warp_min[t & 31] : 0x7c00u;
+            const int pl_rd = i & 1;
+            const int pl_wr = pl_rd ^ 1;
+            uint32_t pl_bmin = (t & 31) < pl_n_warps ? (uint32_t) pl_warp_min[pl_rd][t & 31] : 0x7c00u;
             pl_bmin = qt_warp_min(pl_bmin);
             const half pl_shift = (i > 0 && pl_bmin < 0x7c00u)
                 ? __ushort_as_half((uint16_t) pl_bmin) : __ushort_as_half(0);
@@ -170,7 +180,7 @@ _FRAC_REPL_5 = """        #pragma unroll 2
             else
                 qt_frac_opt_transition<K, K + 1, V, false>(x, wide, narrow, values, pl_shift, pl_step_min);
             pl_step_min = qt_warp_min(pl_step_min);
-            if ((t & 31) == 0) pl_warp_min[t >> 5] = (uint16_t) pl_step_min;
+            if ((t & 31) == 0) pl_warp_min[pl_wr][t >> 5] = (uint16_t) pl_step_min;
             __syncthreads();
         }"""
 
@@ -180,7 +190,7 @@ _FRAC_2SIDED_REPL = """                half2 d = __hsub2(values[(b * groups + g)
                 d = __hmul2(d, __half2half2(pl_curv_weight_frac()));
 #endif"""
 
-# ---- argmin_cost() off-by-1 and bounds guard anchors ----
+# argmin_cost() off-by-1 and bounds guard anchors
 
 _KERNEL_ARGMIN_ANCHOR = """        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);"""
 _KERNEL_ARGMIN_REPL = """        // PACK_LLAMA_VITERBI_V2: argmin_cost off-by-1 and upper-bound guard
@@ -311,10 +321,10 @@ def verify_cuda_patch(
         ok = (
             PATCH_MARKER in txt
             and "__hsub(pl_old, pl_shift)" in txt
-            and "pl_warp_min[32]" in txt
+            and "pl_warp_min[2][32]" in txt
         )
         if require_2sided_weights:
-            ok = ok and (CURVATURE_MARKER in txt)
+            ok = ok and (CURVATURE_MARKER in txt) and ("pl_curv_weight(" in txt)
         results["quantize_tiles_grouped.cuh"] = ok
 
     frac_path = root / "quantize_tiles_frac_opt.cuh"
@@ -323,10 +333,10 @@ def verify_cuda_patch(
         ok = (
             PATCH_MARKER in txt
             and "__hsub(pl_old, pl_shift)" in txt
-            and "pl_warp_min[32]" in txt
+            and "pl_warp_min[2][32]" in txt
         )
         if require_2sided_weights:
-            ok = ok and (CURVATURE_MARKER in txt)
+            ok = ok and (CURVATURE_MARKER in txt) and ("pl_curv_weight_frac(" in txt)
         results["quantize_tiles_frac_opt.cuh"] = ok
 
     for fname, bound_expr in (

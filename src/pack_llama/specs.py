@@ -11,6 +11,25 @@ MethodTag = Literal["pack_llama_v2", "honkquant_v1"]
 AllocMode = Literal["auto", "sc", "flat"]
 PolishMode = Literal["auto", "off", "ridge", "fast", "full", "deep"]
 
+POLISH_AUTO_MAX_BPW = 3.0
+POLISH_HARD_DISABLE_BPW = 4.0
+
+
+def resolve_polish_auto_action(
+    bpw: float,
+    *,
+    gpu_only_fits: bool = True,
+    stage5_mode: str = "fast",
+) -> tuple[str, str]:
+    """Return (action, reason) for --polish auto given bitrate and VRAM headroom."""
+    if bpw <= POLISH_AUTO_MAX_BPW:
+        if gpu_only_fits:
+            return stage5_mode, f"auto_stage5_le_{POLISH_AUTO_MAX_BPW:g}bpw"
+        return "ridge", "auto_ridge_vram_fallback"
+    if bpw < POLISH_HARD_DISABLE_BPW:
+        return "ridge", f"auto_ridge_lt_{POLISH_HARD_DISABLE_BPW:g}bpw"
+    return "off", f"auto_off_ge_{POLISH_HARD_DISABLE_BPW:g}bpw"
+
 
 class ArchTrait(IntFlag):
     NONE = 0

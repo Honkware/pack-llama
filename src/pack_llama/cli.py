@@ -13,7 +13,6 @@ from . import __version__
 from .config import EFFORT_CHOICES, load_run_config, merge_config_and_cli
 from .publish import DEFAULT_HF_ORG, configure_xet_env, default_repo_id, publish_checkpoint
 from .runner import (
-    POLISH_AUTO_MAX_BPW,
     QuantJobConfig,
     _load_cal_split_rows,
     inspect_model,
@@ -26,7 +25,7 @@ from .runner import (
     run_sc_job,
     run_verify,
 )
-from .specs import DiagReport
+from .specs import POLISH_AUTO_MAX_BPW, DiagReport, resolve_polish_auto_action
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -349,7 +348,17 @@ def _cmd_polish(args: argparse.Namespace) -> int:
     mode = str(args.mode)
     bits = float(args.bits)
     if mode == "auto":
-        mode = "fast" if bits <= POLISH_AUTO_MAX_BPW else "ridge"
+        mode, auto_reason = resolve_polish_auto_action(bits, gpu_only_fits=True, stage5_mode="fast")
+        if mode == "off":
+            payload = {
+                "out_dir": str(args.out_dir),
+                "bits": bits,
+                "mode": "auto",
+                "status": "skipped",
+                "reason": auto_reason,
+            }
+            print(json.dumps(payload, indent=2))
+            return 0
 
     if mode != "ridge" and bits >= 4.0:
         payload = {
@@ -617,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     pol = sub.add_parser("polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher")
     pol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory")
     pol.add_argument("-b", "--bits", dest="bits", type=float, required=True, help="Checkpoint bitrate in bpw")
-    pol.add_argument("--mode", choices=("auto", "ridge", "fast", "full", "deep"), default="auto", help="Polish mode (auto: fast <= 3.0, ridge > 3.0)")
+    pol.add_argument("--mode", choices=("auto", "ridge", "fast", "full", "deep"), default="auto", help="Polish mode (auto: fast <= 3.0, ridge < 4.0, off >= 4.0)")
     pol.add_argument("-i", "--base-model", dest="base_model", default=None, help="BF16/FP16 reference model directory")
     pol.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Optional calibration safetensors file")
     pol.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index (default: 0)")

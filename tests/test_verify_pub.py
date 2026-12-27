@@ -123,8 +123,10 @@ def test_self_heal_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> None:
     assert ledger.exists() and '"speedup": 3.0' in ledger.read_text(encoding="utf-8")
 
 
-def test_publish_two_table_model_card_text_and_vlm(tmp_path: Path) -> None:
-    os.environ["HF_HUB_DISABLE_XET"] = "1"
+def test_publish_two_table_model_card_text_and_vlm(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
+    monkeypatch.delenv("HF_XET_HIGH_PERFORMANCE", raising=False)
+    monkeypatch.delenv("HF_XET_CHUNK_CACHE_SIZE_BYTES", raising=False)
     configure_xet_env()
     assert "HF_HUB_DISABLE_XET" not in os.environ
     assert os.environ["HF_XET_HIGH_PERFORMANCE"] == "1"
@@ -254,11 +256,21 @@ def test_publish_two_table_model_card_text_and_vlm(tmp_path: Path) -> None:
             calls["create_commit"] = kw
             return SimpleNamespace(commit_url="https://example.invalid")
 
+    import pytest
+
+    with pytest.raises(RuntimeError, match="contract violation"):
+        publish_checkpoint(
+            ckpt_dir,
+            model_name="Qwen4-35B-A3B",
+            bpw=3.20,
+            api=_FakeApi(),
+        )
     res = publish_checkpoint(
         ckpt_dir,
         model_name="Qwen4-35B-A3B",
         bpw=3.20,
         api=_FakeApi(),
+        verify_contract=False,
     )
     assert res["repo_id"] == "PackLlama/Qwen4-35B-A3B-EXL3-3.20bpw"
     assert res["files_uploaded"] == 1

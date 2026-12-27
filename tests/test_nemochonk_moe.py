@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from pack_llama.allocate import build_moe_hybrid_recipe, default_allowed_bits
 from pack_llama.contract import inspect_model_topology
 from pack_llama.encode import _enforce_gate_up_lockstep
@@ -13,6 +15,7 @@ from pack_llama.mistral_convert import (
     build_hf_nemochonk_config,
     build_key_mapping,
     convert_mistral_nemochonk_to_hf,
+    map_mistral_nemochonk_key,
     parse_hybrid_layer_pattern,
 )
 from pack_llama.runner import build_launch_recipe
@@ -102,6 +105,8 @@ def test_mistral_key_mapping_shortcut_moe_and_qscale() -> None:
     assert km["layers.0.attention_connection.writer.discount.retention_logit"] == "model.language_model.layers.0.attention_connection.writer.retention_logit"
     assert km["mtp_linear.weight"] == "mtp.fc.weight"
     assert km["output.weight"] == "lm_head.weight"
+    with pytest.raises(ValueError, match="qscale_weight"):
+        map_mistral_nemochonk_key("layers.5.attention.wq.qscale_weight", {}, {})
 
 
 def test_convert_mistral_nemochonk_dry_run(tmp_path: Path) -> None:

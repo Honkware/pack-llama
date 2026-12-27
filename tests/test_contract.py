@@ -375,3 +375,22 @@ def test_contract_dflash_draft_topology_r1_guard_and_glimmer_assistant(tmp_path:
     qcfg_path.write_text(json.dumps(qcfg), encoding="utf-8")
     assert any("spinquant_r1_applied" in e for e in validate_export_contract(asst_dir, topo=asst_topo))
 
+
+def test_read_safetensors_header_cap_and_polish_auto_policy(tmp_path: Path) -> None:
+    import struct
+
+    import pytest
+
+    from pack_llama.contract import read_safetensors_header
+    from pack_llama.specs import resolve_polish_auto_action
+    from pack_llama.traits import MAX_SAFETENSORS_HEADER_BYTES
+
+    bad = tmp_path / "oversized.safetensors"
+    bad.write_bytes(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds limit"):
+        read_safetensors_header(bad)
+
+    assert resolve_polish_auto_action(3.0, gpu_only_fits=True, stage5_mode="full") == ("full", "auto_stage5_le_3bpw")
+    assert resolve_polish_auto_action(3.0, gpu_only_fits=False, stage5_mode="full") == ("ridge", "auto_ridge_vram_fallback")
+    assert resolve_polish_auto_action(3.5, gpu_only_fits=True, stage5_mode="full") == ("ridge", "auto_ridge_lt_4bpw")
+    assert resolve_polish_auto_action(4.0, gpu_only_fits=True, stage5_mode="full") == ("off", "auto_off_ge_4bpw")

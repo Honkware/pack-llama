@@ -2263,6 +2263,11 @@ def install_block_vo_hooks(
     v_hout_divs: dict[str, torch.Tensor] = {}
 
     def _rescale_hout_tensor(hout_t: Any, div_sq: torch.Tensor) -> Any:
+        if hasattr(hout_t, "with_diag_div") and callable(hout_t.with_diag_div):
+            shape = getattr(hout_t, "shape", ())
+            if len(shape) == 2 and shape[0] == div_sq.numel() and shape[1] == div_sq.numel():
+                return hout_t.with_diag_div(div_sq)
+            return hout_t
         if not isinstance(hout_t, torch.Tensor):
             return hout_t
         if hout_t.ndim == 1 and hout_t.numel() == div_sq.numel():
@@ -2291,9 +2296,11 @@ def install_block_vo_hooks(
                 if isinstance(hout, dict):
                     hout = dict(hout)
                     for hk in ("hout_diag", "H_out", "hout"):
-                        if hk in hout and isinstance(hout[hk], torch.Tensor):
+                        if hk in hout and (
+                            isinstance(hout[hk], torch.Tensor) or hasattr(hout[hk], "with_diag_div")
+                        ):
                             hout[hk] = _rescale_hout_tensor(hout[hk], v_div)
-                elif isinstance(hout, torch.Tensor):
+                else:
                     hout = _rescale_hout_tensor(hout, v_div)
             return hd, hout
 

@@ -40,12 +40,19 @@ from .contract import (
     validate_export_contract,
 )
 from .pool import probe_host
-from .specs import ArchTrait, DiagReport, HostProfile, ModelTopology
+from .specs import (
+    POLISH_AUTO_MAX_BPW,
+    POLISH_HARD_DISABLE_BPW,
+    ArchTrait,
+    DiagReport,
+    HostProfile,
+    ModelTopology,
+    resolve_polish_auto_action,
+)
 from .verify import evaluate_red_flags
 
 PACK_LLAMA_METHOD_ID = METHOD_ID
 POLISH_MAX_BPW = 3.5
-POLISH_AUTO_MAX_BPW = 3.0
 _DECODER_LINEAR_SUFFIXES = (
     "_proj.weight",
     ".w1.weight",
@@ -325,14 +332,7 @@ def quantize_with_pre_ldl_order(
     Never permute post-LDL factor L directly because L is lower-triangular with zero diagonal.
     Permuting H_r before block_ldl preserves exact objective invariance.
     """
-    encode_mod = _optional_import("encode")
-    hot_first_fn = getattr(encode_mod, "hierarchical_hot_first_order", None)
-
     def _order(h_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if hot_first_fn is not None:
-            return hot_first_fn(
-                h_mat, slab_size=slab_size, block_size=block_size, backward_ldlq=True
-            )
         return _fallback_hot_first_order(h_mat, slab_size=slab_size, block_size=block_size)
 
     _, n_dim = weight_r.shape
@@ -391,14 +391,12 @@ def install_pack_llama_hooks(
         except Exception:
             exl3_moe_aff_mod = None
 
-    encode_mod = _optional_import("encode")
     hessian_mod = _optional_import("hessian")
-    salience_fn = getattr(encode_mod, "salience_weighted_suh", _fallback_salience_suh)
-    refit_2hess_fn = getattr(encode_mod, "refit_scales_2hess", _fallback_refit_scales_2hess)
-    balance_fn = getattr(encode_mod, "balance_su_sv_fp16_gauge", _fallback_balance_su_sv)
+    salience_fn = _fallback_salience_suh
+    refit_2hess_fn = _fallback_refit_scales_2hess
+    balance_fn = _fallback_balance_su_sv
     eb_shared_fn = (
         getattr(hessian_mod, "moe_eb_shared_hessian", None)
-        or getattr(encode_mod, "moe_eb_affinity_hessian", None)
         or _fallback_moe_eb_shared_hessian
     )
     eb_shared_fast_fn = getattr(hessian_mod, "moe_eb_shared_hessian_fast", None)
@@ -1777,14 +1775,18 @@ def plan_preflight(
     elif cfg.polish_mode == "ridge":
         polish_action = "closed-form ridge (< 4 GB VRAM)"
     elif cfg.polish_mode == "auto":
-        if cfg.target_bpw <= POLISH_AUTO_MAX_BPW:
-            stage5_lbl = str(EFFORT_PRESETS[effort]["polish_stage5_mode"])
-            if gpu_only_fits:
-                polish_action = f"auto -> Stage 5 ({stage5_lbl}) with ridge fallback"
-            else:
-                polish_action = "auto -> closed-form ridge (VRAM-safe fallback)"
+        stage5_lbl = str(EFFORT_PRESETS[effort]["polish_stage5_mode"])
+        auto_act, _auto_rsn = resolve_polish_auto_action(
+            cfg.target_bpw,
+            gpu_only_fits=gpu_only_fits,
+            stage5_mode=stage5_lbl,
+        )
+        if auto_act == "off":
+            polish_action = f"auto -> off (bpw >= {POLISH_HARD_DISABLE_BPW:g})"
+        elif auto_act == "ridge":
+            polish_action = "auto -> closed-form ridge (VRAM-safe fallback)" if cfg.target_bpw <= POLISH_AUTO_MAX_BPW else "auto -> closed-form ridge (< 4 GB VRAM)"
         else:
-            polish_action = "auto -> closed-form ridge (< 4 GB VRAM)"
+            polish_action = f"auto -> Stage 5 ({auto_act}) with ridge fallback"
     else:
         polish_action = f"Stage 5 ({cfg.polish_mode})"
 
@@ -2979,26 +2981,30 @@ def run_quant_job(
                 }
 
         if cfg.polish_mode == "auto":
-            if cfg.target_bpw <= POLISH_AUTO_MAX_BPW and bool(plan["gpu_only_fits"]):
-                s5_mode = str(preset["polish_stage5_mode"])
-                polish_result = _run_stage5(s5_mode, force=False)
+            auto_act, auto_rsn = resolve_polish_auto_action(
+                cfg.target_bpw,
+                gpu_only_fits=bool(plan["gpu_only_fits"]),
+                stage5_mode=str(preset["polish_stage5_mode"]),
+            )
+            if auto_act == "off":
+                polish_result = {
+                    "applied": False,
+                    "accepted": False,
+                    "mode": "auto",
+                    "reason": auto_rsn,
+                }
+                polish_applied = False
+            elif auto_act == "ridge":
+                polish_result = _run_ridge("ridge")
+                polish_applied = bool(polish_result.get("accepted", False))
+            else:
+                polish_result = _run_stage5(auto_act, force=False)
                 polish_applied = bool(polish_result.get("accepted", False))
                 if not polish_applied and has_base_weights:
                     ridge_res = _run_ridge("ridge_fallback")
                     if ridge_res.get("accepted") or not str(polish_result.get("reason", "")).startswith("error:"):
                         polish_result = ridge_res
                         polish_applied = bool(polish_result.get("accepted", False))
-            elif cfg.target_bpw < 4.0:
-                polish_result = _run_ridge("ridge")
-                polish_applied = bool(polish_result.get("accepted", False))
-            else:
-                polish_result = {
-                    "applied": False,
-                    "accepted": False,
-                    "mode": "auto",
-                    "reason": "auto_off_ge_4bpw",
-                }
-                polish_applied = False
         elif cfg.polish_mode == "ridge":
             polish_result = _run_ridge("ridge")
             polish_applied = bool(polish_result.get("accepted", False))

@@ -327,3 +327,31 @@ def test_encode_hooks_stack_kron_refit_and_sign_search_with_packed_2sided_hout()
         enc_mod.remove_exl3_hooks(target_module=qmod)
         remove_fast_2sided_hooks(f_handle)
 
+
+def test_packed_sym_with_diag_div_and_lout_fingerprint_content() -> None:
+    from pack_llama.fast_2sided import _lout_fingerprint
+
+    gen = torch.Generator().manual_seed(77)
+    n = 32
+    b = torch.randn((n, n), generator=gen, dtype=torch.float32) * 0.2
+    h_dense = b @ b.T + torch.eye(n)
+    packed = h_dense[torch.ones((n, n), dtype=torch.bool).triu_()].contiguous()
+    div_sq = 0.5 + 3.0 * torch.rand((n,), generator=gen, dtype=torch.float32)
+
+    handle = _PackedSymHandle(packed, n, key="layers.0.self_attn.v_proj")
+    scaled_h = handle.with_diag_div(div_sq)
+    inv_d = div_sq.rsqrt()
+    expected = h_dense * inv_d.unsqueeze(1) * inv_d.unsqueeze(0)
+    assert torch.allclose(scaled_h.unpack_scaled(torch.device("cpu"), None), expected, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(scaled_h.diag(), torch.diagonal(expected), atol=1e-5, rtol=1e-5)
+
+    sv = torch.ones((n,), dtype=torch.float32)
+    h_dense_b = h_dense.clone()
+    h_dense_b[0, 0] += 1.0
+    packed_b = h_dense_b[torch.ones((n, n), dtype=torch.bool).triu_()].contiguous()
+    handle_b = _PackedSymHandle(packed_b, n, key="layers.0.self_attn.v_proj")
+    fp1 = _lout_fingerprint("k", sv, 0.05, 128, h_out=handle)
+    fp2 = _lout_fingerprint("k", sv, 0.05, 128, h_out=handle_b)
+    fp3 = _lout_fingerprint("k", sv, 0.05, 128, h_out=scaled_h)
+    assert fp1 != fp2
+    assert fp1 != fp3

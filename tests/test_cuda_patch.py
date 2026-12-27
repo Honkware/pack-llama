@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -87,25 +86,11 @@ _SYNTHETIC_OPTIMIZED = """    auto argmin_cost = [&]()
 
 
 def _populate_headers(dst: Path) -> None:
-    real_files = [
-        "quantize_tiles_grouped.cuh",
-        "quantize_tiles_frac_opt.cuh",
-        "quantize_tiles_kernel.cuh",
-        "quantize_tiles_optimized.cuh",
-        "quantize_tiles_frac_kernel.cuh",
-    ]
-    copied = 0
-    for fname in real_files:
-        src = Path("/tmp") / fname
-        if src.exists():
-            shutil.copy2(src, dst / fname)
-            copied += 1
-    if copied == 0:
-        (dst / "quantize_tiles_grouped.cuh").write_text(_SYNTHETIC_GROUPED, encoding="utf-8")
-        (dst / "quantize_tiles_frac_opt.cuh").write_text(_SYNTHETIC_FRAC_OPT, encoding="utf-8")
-        (dst / "quantize_tiles_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
-        (dst / "quantize_tiles_optimized.cuh").write_text(_SYNTHETIC_OPTIMIZED, encoding="utf-8")
-        (dst / "quantize_tiles_frac_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
+    (dst / "quantize_tiles_grouped.cuh").write_text(_SYNTHETIC_GROUPED, encoding="utf-8")
+    (dst / "quantize_tiles_frac_opt.cuh").write_text(_SYNTHETIC_FRAC_OPT, encoding="utf-8")
+    (dst / "quantize_tiles_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
+    (dst / "quantize_tiles_optimized.cuh").write_text(_SYNTHETIC_OPTIMIZED, encoding="utf-8")
+    (dst / "quantize_tiles_frac_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
 
 
 def test_patch_exllamav3_cuda_applies_cleanly_and_is_idempotent(tmp_path: Path) -> None:
@@ -127,6 +112,8 @@ def test_patch_exllamav3_cuda_applies_cleanly_and_is_idempotent(tmp_path: Path) 
     grouped_txt = (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8")
     assert PATCH_MARKER in grouped_txt
     assert "__hsub(pl_old, pl_shift)" in grouped_txt
+    assert "pl_warp_min[2][32]" in grouped_txt
+    assert "i > begin" in grouped_txt
 
     kernel_txt = (tmp_path / "quantize_tiles_kernel.cuh").read_text(encoding="utf-8")
     assert "pl_edge >= edges ? (edges - 1) : pl_edge" in kernel_txt
@@ -147,7 +134,10 @@ def test_patch_exllamav3_cuda_optional_2sided_weights(tmp_path: Path) -> None:
     assert all(verified.values())
 
     grouped_txt = (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8")
+    frac_txt = (tmp_path / "quantize_tiles_frac_opt.cuh").read_text(encoding="utf-8")
     assert CURVATURE_MARKER in grouped_txt
+    assert "auto pl_curv_weight =" in grouped_txt
+    assert "pl_curv_weight_frac()" in frac_txt
 
 
 def test_patch_and_verify_raise_on_empty_dir(tmp_path: Path) -> None:

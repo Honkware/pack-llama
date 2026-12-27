@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +153,7 @@ class _PackedSymHandle:
         n: int,
         key: str = "",
         diag_1d: torch.Tensor | None = None,
+        diag_scale: torch.Tensor | None = None,
     ) -> None:
         self.packed_1d = packed_1d
         self.n = int(n)
@@ -159,6 +162,18 @@ class _PackedSymHandle:
         self.dtype = torch.float32
         self._dense_cache: torch.Tensor | None = None
         self._diag_cache: torch.Tensor | None = diag_1d
+        self._diag_scale: torch.Tensor | None = diag_scale
+
+    def with_diag_div(self, div_sq: torch.Tensor) -> _PackedSymHandle:
+        """Return a shallow handle scaling H_out by diag(div_sq)^{-1/2} on both sides."""
+        inv_d = div_sq.detach().flatten().to(device="cpu", dtype=torch.float32).clamp(min=1e-12).rsqrt()
+        new_scale = inv_d if self._diag_scale is None else (self._diag_scale * inv_d)
+        new_diag = (
+            (self._diag_cache.float() / div_sq.to(device=self._diag_cache.device, dtype=torch.float32).clamp(min=1e-12))
+            if self._diag_cache is not None
+            else None
+        )
+        return _PackedSymHandle(self.packed_1d, self.n, key=self.key, diag_1d=new_diag, diag_scale=new_scale)
 
     def dim(self) -> int:
         return 2
@@ -171,22 +186,31 @@ class _PackedSymHandle:
         if self._diag_cache is not None:
             return self._diag_cache
         if self.packed_1d.dim() == 2:
-            self._diag_cache = torch.diagonal(self.packed_1d).to(torch.float32).contiguous()
-            return self._diag_cache
-        idx = torch.arange(self.n, device=self.packed_1d.device, dtype=torch.long)
-        offsets = idx * self.n - (idx * (idx - 1)) // 2
-        self._diag_cache = self.packed_1d.index_select(0, offsets).to(torch.float32).contiguous()
+            raw = torch.diagonal(self.packed_1d).to(torch.float32).contiguous()
+        else:
+            idx = torch.arange(self.n, device=self.packed_1d.device, dtype=torch.long)
+            offsets = idx * self.n - (idx * (idx - 1)) // 2
+            raw = self.packed_1d.index_select(0, offsets).to(torch.float32).contiguous()
+        if self._diag_scale is not None:
+            ds = self._diag_scale.to(device=raw.device, dtype=torch.float32)
+            raw = raw * ds * ds
+        self._diag_cache = raw
         return self._diag_cache
 
     def to(self, device: Any = None, dtype: Any = None) -> torch.Tensor:
         target_dev = torch.device(device) if device is not None else torch.device("cpu")
-        out = unpack_sym_fast(self.packed_1d, self.n, target_dev)
+        out = unpack_sym_fast(self.packed_1d, self.n, target_dev, scale=self._diag_scale)
         if dtype is not None and out.dtype != dtype:
             out = out.to(dtype)
         return out
 
     def unpack_scaled(self, device: torch.device, scale: torch.Tensor | None) -> torch.Tensor:
-        return unpack_sym_fast(self.packed_1d, self.n, device, scale=scale)
+        if self._diag_scale is not None:
+            ds = self._diag_scale.to(device=device, dtype=torch.float32)
+            eff = ds if scale is None else (scale.flatten().to(device=device, dtype=torch.float32) * ds)
+        else:
+            eff = scale
+        return unpack_sym_fast(self.packed_1d, self.n, device, scale=eff)
 
 
 def unpack_sym_fast(
@@ -300,7 +324,8 @@ def ribbon_ldlq_2hess(
     if use_cuda:
         for d in devices:
             torch.cuda.synchronize(d)
-        stream_ctx = torch.cuda.stream(quant_mod.get_quant_stream(devices[0]))
+        stream_dev = L_in.device.index if L_in.device.index is not None else devices[0]
+        stream_ctx = torch.cuda.stream(quant_mod.get_quant_stream(stream_dev))
     else:
         from contextlib import nullcontext
 
@@ -311,8 +336,8 @@ def ribbon_ldlq_2hess(
         weight = weight.to(device)
         M = max(1, min(int(ribbon_width), tiles_k, tiles_n))
 
-        Lk = L_in
-        Ln = L_out
+        Lk = L_in.detach().clone()
+        Ln = L_out.detach().clone()
         Lk.diagonal().fill_(1.0)
         Ln.diagonal().fill_(1.0)
 
@@ -332,7 +357,6 @@ def ribbon_ldlq_2hess(
             perm = quant_mod.tensor_core_perm(device)
             perm_i = quant_mod.tensor_core_perm_i(device)
 
-            # Pre-extract M-tile lower bands of Lk^T and Ln once (L2-resident)
             Lk_band = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
             Ln_band = torch.zeros((tiles_n, M, 16, 16), dtype=torch.float32, device=device)
             Lk4 = Lk.view(tiles_k, 16, tiles_k, 16)
@@ -351,7 +375,6 @@ def ribbon_ldlq_2hess(
             for s_hi in range(steps - 1, -1, -M):
                 s_lo = max(0, s_hi - M + 1)
 
-                # Phase 1: Outer READ from global G into F_ext via BLAS-3 GEMMs (once per M steps)
                 if s_hi < steps - 1:
                     c_min_all = max(0, s_lo - (tiles_k - 1))
                     c_max_all = min(tiles_n - 1, s_hi)
@@ -363,7 +386,6 @@ def ribbon_ldlq_2hess(
                             r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
                             torch.mm(Lk[r0:, r0:r1].T, G[r0:, k0:k1], out=F_ext[r0:r1, k0:k1])
 
-                # Phase 2: M anti-diagonal steps (zero .item() syncs, full wave T, L2-resident)
                 G_rib.zero_()
                 for u, s in enumerate(range(s_hi, s_lo - 1, -1)):
                     a_min = max(0, s - (tiles_n - 1))
@@ -403,7 +425,6 @@ def ribbon_ldlq_2hess(
                         pb.update(min(tiles_k, step_idx * tiles_k // steps))
                     step_idx += 1
 
-                # Phase 3: Outer WRITE flush E_rib into global G via BLAS-3 GEMMs
                 if s_lo > 0:
                     a_min_all = max(0, s_lo - (tiles_n - 1))
                     a_max_all = min(tiles_k - 1, s_hi)
@@ -416,8 +437,7 @@ def ribbon_ldlq_2hess(
                             G[r0:r1, :k1].addmm_(E_rib[r0:r1, k0:k1], Ln[k0:k1, :k1])
                             E_rib[r0:r1, k0:k1].zero_()
         finally:
-            Lk.diagonal().fill_(0.0)
-            Ln.diagonal().fill_(0.0)
+            del Lk, Ln
 
         if use_cuda:
             for d in devices:
@@ -426,12 +446,42 @@ def ribbon_ldlq_2hess(
     return weight_q, encoded
 
 
-def _lout_fingerprint(key: str, sv: torch.Tensor, sigma_reg_out: float, had_n: int) -> str:
+def _lout_fingerprint(
+    key: str,
+    sv: torch.Tensor,
+    sigma_reg_out: float,
+    had_n: int,
+    h_out: Any = None,
+) -> str:
     h = hashlib.sha256()
     h.update(key.encode("utf-8"))
     h.update(f"|{sigma_reg_out:.12g}|{had_n}|".encode())
     sv_bytes = sv.detach().flatten().to(torch.float32).cpu().contiguous().numpy().tobytes()
     h.update(sv_bytes)
+    if h_out is not None:
+        shape = tuple(int(x) for x in getattr(h_out, "shape", ()))
+        h.update(f"|hout:{shape}|".encode())
+        diag_t = getattr(h_out, "_diag_cache", None)
+        sample_src: torch.Tensor | None = None
+        if isinstance(diag_t, torch.Tensor):
+            sample_src = diag_t
+        elif isinstance(h_out, torch.Tensor):
+            sample_src = h_out.diagonal() if h_out.ndim == 2 else h_out
+        else:
+            packed_t = getattr(h_out, "packed_1d", None)
+            if isinstance(packed_t, torch.Tensor):
+                step = max(1, packed_t.numel() // 256)
+                sample_src = packed_t.flatten()[::step]
+        if sample_src is not None:
+            s_flat = sample_src.detach().flatten().to(torch.float32).cpu()
+            step = max(1, s_flat.numel() // 256)
+            h.update(s_flat[::step].contiguous().numpy().tobytes())
+        diag_scale = getattr(h_out, "_diag_scale", None)
+        if isinstance(diag_scale, torch.Tensor):
+            ds_flat = diag_scale.detach().flatten().to(torch.float32).cpu()
+            step = max(1, ds_flat.numel() // 256)
+            h.update(b"|ds|")
+            h.update(ds_flat[::step].contiguous().numpy().tobytes())
     return h.hexdigest()[:16]
 
 
@@ -487,7 +537,7 @@ def install_fast_2sided_hooks(
 
             cache_file: Path | None = None
             if cache_root is not None and key and not keep_H:
-                fp = _lout_fingerprint(key, sv, sigma_reg_out, had_n)
+                fp = _lout_fingerprint(key, sv, sigma_reg_out, had_n, h_out=H_out)
                 cache_file = cache_root / f"{key}.{fp}.safetensors"
                 if cache_file.is_file():
                     from safetensors import safe_open
@@ -523,7 +573,7 @@ def install_fast_2sided_hooks(
             L_out.diagonal().fill_(0.0)
             L_out_dev = L_out.to(dev)
             if cache_file is not None and not cache_file.is_file():
-                tmp_path = cache_file.with_name(f"{cache_file.name}.tmp.{os.getpid()}")
+                tmp_path = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     from safetensors.torch import save_file
 
@@ -560,9 +610,10 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.blockwise_preapply_had_r_ = _fast_blockwise_had_r_
 
-    # 4. Hook original_H + unrotate_H -> cache H_orig to eliminate quantize.py:2181 double unrotate_H
-    unrot_cache: dict[tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
-    unrot_order: list[tuple[int, tuple[int, ...], int]] = []
+    # 4. Hook original_H + unrotate_H -> cache H_orig keyed on (su, H, H._version)
+    unrot_lock = threading.Lock()
+    unrot_cache: dict[tuple[int, int, int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    unrot_order: list[tuple[int, int, int, tuple[int, ...], int]] = []
 
     if hasattr(exl3_quant_mod, "unrotate_H"):
         originals["unrotate_H"] = exl3_quant_mod.unrotate_H
@@ -570,18 +621,20 @@ def install_fast_2sided_hooks(
 
         def _fast_unrotate_H(H: torch.Tensor, su: torch.Tensor):
             dev_idx = H.device.index if H.device.type == "cuda" else -1
-            ckey = (id(su), tuple(H.shape), dev_idx)
-            entry = unrot_cache.get(ckey)
-            if entry is not None and entry[0] is su:
-                return entry[1]
+            h_ver = int(getattr(H, "_version", 0))
+            ckey = (id(su), id(H), h_ver, tuple(H.shape), dev_idx)
+            with unrot_lock:
+                entry = unrot_cache.get(ckey)
+                if entry is not None and entry[0] is su and entry[1] is H:
+                    return entry[2]
             res = orig_unrotate_H(H, su)
-            # Keep a small bounded 2-entry cache (covers active layer's H_in across siblings + refit_scales).
-            # Strong ref to `su` prevents Python from reusing id(su) while cached.
-            if len(unrot_order) >= 2:
-                evict = unrot_order.pop(0)
-                unrot_cache.pop(evict, None)
-            unrot_cache[ckey] = (su, res)
-            unrot_order.append(ckey)
+            # Strong refs to (su, H) prevent id reuse while cached.
+            with unrot_lock:
+                if len(unrot_order) >= 2:
+                    evict = unrot_order.pop(0)
+                    unrot_cache.pop(evict, None)
+                unrot_cache[ckey] = (su, H, res)
+                unrot_order.append(ckey)
             return res
 
         exl3_quant_mod.unrotate_H = _fast_unrotate_H
@@ -662,6 +715,7 @@ def install_fast_2sided_hooks(
         orig_save_tensor = convert_mod.save_tensor
         orig_ql_single = convert_mod.quantize_linears_single
         orig_ql_parallel = convert_mod.quantize_linears_parallel
+        vis_lock = threading.Lock()
         skipped_vision_files: set[str] = set()
 
         def _vision_cache_file(args: dict[str, Any], mod_key: str) -> Path:
@@ -677,10 +731,8 @@ def install_fast_2sided_hooks(
             first_key = str(getattr(linears[0], "key", ""))
             if "vision_" not in first_key:
                 return False
-            # Determine module key from shared prefix (e.g. model.vision_tower.layers.0)
             parts = first_key.split(".")
             mod_key = ".".join(parts[:-2]) if "layers" in parts and len(parts) >= 4 else ".".join(parts[:-1])
-            # Match any cached vision file whose stem is a prefix of first_key
             vb = int(args.get("vision_bits", 0) or 0)
             cb = str(args.get("codebook", "mul1"))
             sub = vis_root / f"vb{vb}_{cb}"
@@ -688,11 +740,13 @@ def install_fast_2sided_hooks(
                 for candidate in sub.glob("*.safetensors"):
                     stem = candidate.stem
                     if all(str(getattr(ln, "key", "")).startswith(stem + ".") or str(getattr(ln, "key", "")) == stem for ln in linears):
-                        skipped_vision_files.add(f"qtensors/{stem}.safetensors")
+                        with vis_lock:
+                            skipped_vision_files.add(f"qtensors/{stem}.safetensors")
                         return True
             cf = _vision_cache_file(args, mod_key)
             if cf.is_file():
-                skipped_vision_files.add(f"qtensors/{mod_key}.safetensors")
+                with vis_lock:
+                    skipped_vision_files.add(f"qtensors/{mod_key}.safetensors")
                 return True
             return False
 
@@ -712,13 +766,16 @@ def install_fast_2sided_hooks(
                 cf = _vision_cache_file(args, mod_key)
                 dst = os.path.join(args["work_dir"], filename)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                if filename in skipped_vision_files and cf.is_file():
+                with vis_lock:
+                    was_skipped = filename in skipped_vision_files
+                    if was_skipped:
+                        skipped_vision_files.discard(filename)
+                if was_skipped and cf.is_file():
                     shutil.copy2(cf, dst)
-                    skipped_vision_files.discard(filename)
                     return
                 res = orig_save_tensor(tensor, filename, args)
                 if not cf.is_file() and os.path.isfile(dst):
-                    tmp_cf = cf.with_name(f"{cf.name}.tmp.{os.getpid()}")
+                    tmp_cf = cf.with_name(f"{cf.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                     try:
                         shutil.copy2(dst, tmp_cf)
                         os.replace(tmp_cf, cf)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import struct
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,7 @@ from typing import Any
 import torch
 
 from .specs import ModelTopology
-from .traits import detect_dflash_draft, detect_dfly_mtp
+from .traits import detect_dflash_draft, detect_dfly_mtp, read_safetensors_header
 
 METHOD_ID = "pack_llama_v2"
 LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
@@ -303,17 +302,15 @@ def is_safe_new_bias_key(key: str) -> bool:
     return bool(_SAFE_NEW_BIAS_RE.search(key))
 
 
-def read_safetensors_header(shard_path: Path) -> tuple[dict[str, Any], int]:
-    """Return (header_dict, data_base_offset) without mapping tensor payloads."""
-    with open(shard_path, "rb") as f:
-        raw_len = f.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"truncated safetensors header length in {shard_path}")
-        hdr_len = struct.unpack("<Q", raw_len)[0]
-        hdr_bytes = f.read(hdr_len)
-        if len(hdr_bytes) != hdr_len:
-            raise ValueError(f"truncated safetensors header in {shard_path}")
-    return json.loads(hdr_bytes.decode("utf-8")), 8 + hdr_len
+def _pwrite_all(fd: int, data: bytes, offset: int, key: str) -> None:
+    view = memoryview(data)
+    written_total = 0
+    total = len(view)
+    while written_total < total:
+        n = os.pwrite(fd, view[written_total:], offset + written_total)
+        if n <= 0:
+            raise OSError(f"short pwrite for {key}: {written_total} != {total}")
+        written_total += n
 
 
 def patch_tensor_in_place(
@@ -350,9 +347,7 @@ def patch_tensor_in_place(
 
     fd = os.open(path, os.O_RDWR)
     try:
-        written = os.pwrite(fd, raw, base + start)
-        if written != expected_nbytes:
-            raise OSError(f"short pwrite for {key}: {written} != {expected_nbytes}")
+        _pwrite_all(fd, raw, base + start, key)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -395,9 +390,7 @@ def patch_tensors_in_place_batched(
     fd = os.open(path, os.O_RDWR)
     try:
         for key, offset, raw in prepared:
-            written = os.pwrite(fd, raw, offset)
-            if written != len(raw):
-                raise OSError(f"short pwrite for {key}: {written} != {len(raw)}")
+            _pwrite_all(fd, raw, offset, key)
         os.fsync(fd)
     finally:
         os.close(fd)

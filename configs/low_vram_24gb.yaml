@@ -15,13 +15,11 @@ alloc:
   auto_hout: false
 encode:
   salience_suh: false
-  sinkhorn_fisher: true
   slab_out_scales: true
   kron_refit: true
   kron_refit_rounds: 1
   sign_search: false
   cholesky_cache: true
-  hot_first: true
   fp16_gauge_balance: true
 polish:
   mode: ridge

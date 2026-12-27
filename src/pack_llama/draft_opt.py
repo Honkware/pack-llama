@@ -251,6 +251,8 @@ def optimal_shrink_hessian(
     )
 
     return shrunk, {
+        "dim": dim,
+        "n_tokens": max(1, int(n_tokens)),
         "shrink_alpha": round(float(alpha), 4),
         "oas_alpha": round(float(oas_alpha), 4),
         "sample_ratio": round(float(ratio), 4),

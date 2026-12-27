@@ -495,6 +495,8 @@ def test_zero_loss_speed_ram_optimizations_parity() -> None:
     assert torch.equal(sym, sym_orig)
     assert torch.allclose(shrunk, shrunk.T, atol=1e-6)
     assert info["condition_number"] >= 1.0
+    assert info["dim"] == 37
+    assert info["n_tokens"] == 64
 
     # Power-iteration path (dim > 256) matches per-iteration dot exactly with 13 instead of 24 matvecs.
     a = torch.randn((300, 32), dtype=torch.float32)

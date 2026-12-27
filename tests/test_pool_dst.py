@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pack_llama.pool import (
     PoolEvent,
+    PoolTask,
     ShmLayerRing,
     build_ladder_tasks,
     init_pool,
@@ -127,3 +128,36 @@ def test_micro_pod_sizing_and_shm_layer_ring_refcount(tmp_path: Path) -> None:
     assert ring.release(0) is True
     assert not p0.exists()
     assert ring.can_stage(4096) is True
+
+
+def test_task_failed_drops_transitive_dependents() -> None:
+    tasks = (
+        PoolTask(task_id="quant", stage="quant", bits=3.0, est_cost=10.0, min_gpus=1, max_gpus=1),
+        PoolTask(
+            task_id="polish",
+            stage="polish",
+            bits=3.0,
+            est_cost=5.0,
+            min_gpus=1,
+            max_gpus=1,
+            depends_on=("quant",),
+        ),
+        PoolTask(
+            task_id="verify",
+            stage="verify",
+            bits=3.0,
+            est_cost=2.0,
+            min_gpus=1,
+            max_gpus=1,
+            depends_on=("polish",),
+        ),
+        PoolTask(task_id="other", stage="quant", bits=4.0, est_cost=10.0, min_gpus=1, max_gpus=1),
+    )
+    state = init_pool(_make_gpus([("gpu0", 32.0, 1.0)]), tasks)
+    state, _ = step_pool(state, PoolEvent(kind="tick", now=0.0))
+    assert "quant" in state.active
+    state, _ = step_pool(state, PoolEvent(kind="task_failed", task_id="quant", now=1.0))
+    assert {"quant", "polish", "verify"}.issubset(state.failed)
+    assert all(t.task_id == "other" for t in state.pending) or "other" in state.active
+    assert "polish" not in state.active and "verify" not in state.active
+

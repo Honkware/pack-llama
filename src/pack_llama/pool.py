@@ -403,15 +403,21 @@ def step_pool(state: PoolState, event: PoolEvent) -> tuple[PoolState, list[PoolE
         active = dict(state.active)
         del active[event.task_id]
         returned = tuple(g for g in job.gpus if g not in state.lost_gpus)
-        # Drop downstream tasks that depended on the failed task.
-        failed_set = state.failed | {event.task_id}
-        pending = tuple(t for t in state.pending if not (set(t.depends_on) & failed_set))
+        failed_set = set(state.failed) | {event.task_id}
+        changed = True
+        while changed:
+            changed = False
+            for t in state.pending:
+                if t.task_id not in failed_set and (set(t.depends_on) & failed_set):
+                    failed_set.add(t.task_id)
+                    changed = True
+        pending = tuple(t for t in state.pending if t.task_id not in failed_set)
         state = replace(
             state,
             free_gpus=state.free_gpus + returned,
             active=active,
             pending=pending,
-            failed=failed_set,
+            failed=frozenset(failed_set),
         )
         return _schedule_ready(state, event.now)
 
@@ -440,8 +446,10 @@ def step_pool(state: PoolState, event: PoolEvent) -> tuple[PoolState, list[PoolE
 
 def write_tail_split_manifest(path: Path, donated_gpus: dict[str, list[int]]) -> None:
     """Atomically publish Tail-Split GPU donations for live worker pickup at layer boundaries."""
+    import uuid
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(donated_gpus, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
 

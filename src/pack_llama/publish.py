@@ -186,9 +186,15 @@ def publish_checkpoint(
     message: str = "Upload pack-llama v2 EXL3 checkpoint",
     token: str | None = None,
     api: Any | None = None,
+    verify_contract: bool = True,
 ) -> dict[str, Any]:
     """Upload a verified EXL3 checkpoint directory to Hugging Face via Xet."""
     configure_xet_env()
+    root = Path(out_dir)
+    if verify_contract:
+        from .contract import assert_export_contract
+
+        assert_export_contract(root)
     target_repo = repo_id
     if not target_repo:
         if not model_name or bpw is None:
@@ -201,7 +207,6 @@ def publish_checkpoint(
         api = HfApi(token=token)
 
     api.create_repo(repo_id=target_repo, repo_type="model", exist_ok=True)
-    root = Path(out_dir)
     files = [(p, str(p.relative_to(root))) for p in sorted(root.rglob("*")) if p.is_file()]
     batched_checkpoint_commit(api, target_repo, files, message)
 

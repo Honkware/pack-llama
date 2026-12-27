@@ -16,14 +16,12 @@ alloc:
   auto_hout: false
 encode:
   salience_suh: false
-  sinkhorn_fisher: true
   slab_out_scales: true
   kron_refit: true
   kron_refit_rounds: 3
   sign_search: true
   sign_search_trials: 8
   cholesky_cache: true
-  hot_first: true
   fp16_gauge_balance: true
 polish:
   mode: auto

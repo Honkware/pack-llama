@@ -99,7 +99,14 @@ def detect_dfly_mtp(
     return any(_DFLY_TENSOR_RE.search(n) for n in names)
 
 
-def read_safetensors_header(shard_path: Path | str) -> tuple[dict[str, Any], int]:
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+
+def read_safetensors_header(
+    shard_path: Path | str,
+    *,
+    max_header_bytes: int = MAX_SAFETENSORS_HEADER_BYTES,
+) -> tuple[dict[str, Any], int]:
     """Read safetensors JSON header and data base offset without loading tensor payloads."""
     path = Path(shard_path)
     with open(path, "rb") as f:
@@ -107,6 +114,10 @@ def read_safetensors_header(shard_path: Path | str) -> tuple[dict[str, Any], int
         if len(raw_len) != 8:
             raise ValueError(f"truncated safetensors header length in {path}")
         hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len > max_header_bytes:
+            raise ValueError(
+                f"safetensors header length {hdr_len} exceeds limit {max_header_bytes} in {path}"
+            )
         hdr_bytes = f.read(hdr_len)
         if len(hdr_bytes) != hdr_len:
             raise ValueError(f"truncated safetensors header in {path}")

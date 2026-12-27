@@ -566,7 +566,7 @@ def quantize_dfly_mtp(
     from exllamav3.modules import Linear
     from exllamav3.modules.quant import LinearEXL3
 
-    calib = torch.load(calib_pt, map_location="cpu", weights_only=False)
+    calib = torch.load(calib_pt, map_location="cpu", weights_only=True)
     h_in_map: dict[str, torch.Tensor] = calib["H_in"]
     h_out_map: dict[str, torch.Tensor] = calib["H_out"]
     n_tok_map: dict[str, int] = calib["N_tok"]
@@ -585,75 +585,77 @@ def quantize_dfly_mtp(
 
     for module in mtp_model.modules:
         module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else dev, keep_source_weights=True)
-        module.config.stc.close()
-        linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
-        for lin in linears:
-            lin.inner.swap_cpu()
+        try:
+            module.config.stc.close()
+            linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
+            for lin in linears:
+                lin.inner.swap_cpu()
 
-        for lin in linears:
-            k = lin.key
-            bit_k = int(recipe_ks[k])
-            h_in = h_in_map.get(k)
-            if h_in is not None and tuple(h_in.shape) == (lin.in_features, lin.in_features):
-                h_data = build_mtp_h_data(
-                    h_in,
-                    key=k,
-                    in_features=int(lin.in_features),
-                    num_total=int(n_tok_map.get(k, 0)),
-                    device=dev,
-                )
-            else:
-                h_data = lin.init_H_data(False)
-
-            hreg = float(hreg_map.get(k, 0.05))
-            quant_args: dict[str, Any] = {
-                "seed": 0,
-                "mul1": True,
-                "K": bit_k,
-                "devices": [dev],
-                "device_ratios": None,
-                "apply_out_scales": True,
-                "sigma_reg": hreg,
-                "sigma_reg_out": hreg,
-                "key": k,
-            }
-            if k in h_out_map and tuple(h_out_map[k].shape) == (lin.out_features, lin.out_features):
-                quant_args["H_out"] = h_out_map[k].to(dev, dtype=torch.float32).contiguous()
-
-            lin.convert_exl3(h_data, quant_args=quant_args, verbose=False)
-            assert isinstance(lin.inner, LinearEXL3)
-
-            if polish_svh and k in snaps and snaps[k]["x"].shape[0] >= 64 and getattr(lin.inner, "svh", None) is not None:
-                sx = snaps[k]["x"]
-                sy = snaps[k]["y"]
-                n_tr = max(32, int(sx.shape[0] * 0.75))
-                x_tr, y_tr = sx[:n_tr].to(dev, dtype=torch.half), sy[:n_tr].to(dev, dtype=torch.float32)
-                x_va, y_va = sx[n_tr:].to(dev, dtype=torch.half), sy[n_tr:].to(dev, dtype=torch.float32)
-                with torch.inference_mode():
-                    yq_tr = lin.inner.forward(x_tr, {})
-                    yq_va = lin.inner.forward(x_va, {})
-                    s_u, mse_before, mse_after = solve_gated_svh_ridge(
-                        yq_tr,
-                        y_tr,
-                        yq_va,
-                        y_va,
-                        ridge_alpha=svh_ridge_alpha,
-                        clamp_range=svh_clamp,
+            for lin in linears:
+                k = lin.key
+                bit_k = int(recipe_ks[k])
+                h_in = h_in_map.get(k)
+                if h_in is not None and tuple(h_in.shape) == (lin.in_features, lin.in_features):
+                    h_data = build_mtp_h_data(
+                        h_in,
+                        key=k,
+                        in_features=int(lin.in_features),
+                        num_total=int(n_tok_map.get(k, 0)),
+                        device=dev,
                     )
-                    if s_u is not None:
-                        apply_svh_scale_inplace(lin.inner, s_u)
-                        polish_stats["polished"] += 1
-                        polish_stats["mse_before_sum"] += mse_before
-                        polish_stats["mse_after_sum"] += mse_after
-                    else:
-                        polish_stats["reverted"] += 1
+                else:
+                    h_data = lin.init_H_data(False)
 
-            lin.inner.swap_cpu()
+                hreg = float(hreg_map.get(k, 0.05))
+                quant_args: dict[str, Any] = {
+                    "seed": 0,
+                    "mul1": True,
+                    "K": bit_k,
+                    "devices": [dev],
+                    "device_ratios": None,
+                    "apply_out_scales": True,
+                    "sigma_reg": hreg,
+                    "sigma_reg_out": hreg,
+                    "key": k,
+                }
+                if k in h_out_map and tuple(h_out_map[k].shape) == (lin.out_features, lin.out_features):
+                    quant_args["H_out"] = h_out_map[k].to(dev, dtype=torch.float32).contiguous()
 
-        for m in module:
-            q_tensors.update(m.get_tensors())
-        module.unload()
-        cfg.stc.close()
+                lin.convert_exl3(h_data, quant_args=quant_args, verbose=False)
+                assert isinstance(lin.inner, LinearEXL3)
+
+                if polish_svh and k in snaps and snaps[k]["x"].shape[0] >= 64 and getattr(lin.inner, "svh", None) is not None:
+                    sx = snaps[k]["x"]
+                    sy = snaps[k]["y"]
+                    n_tr = max(32, int(sx.shape[0] * 0.75))
+                    x_tr, y_tr = sx[:n_tr].to(dev, dtype=torch.half), sy[:n_tr].to(dev, dtype=torch.float32)
+                    x_va, y_va = sx[n_tr:].to(dev, dtype=torch.half), sy[n_tr:].to(dev, dtype=torch.float32)
+                    with torch.inference_mode():
+                        yq_tr = lin.inner.forward(x_tr, {})
+                        yq_va = lin.inner.forward(x_va, {})
+                        s_u, mse_before, mse_after = solve_gated_svh_ridge(
+                            yq_tr,
+                            y_tr,
+                            yq_va,
+                            y_va,
+                            ridge_alpha=svh_ridge_alpha,
+                            clamp_range=svh_clamp,
+                        )
+                        if s_u is not None:
+                            apply_svh_scale_inplace(lin.inner, s_u)
+                            polish_stats["polished"] += 1
+                            polish_stats["mse_before_sum"] += mse_before
+                            polish_stats["mse_after_sum"] += mse_after
+                        else:
+                            polish_stats["reverted"] += 1
+
+                lin.inner.swap_cpu()
+
+            for m in module:
+                q_tensors.update(m.get_tensors())
+        finally:
+            module.unload()
+            cfg.stc.close()
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     exl3_save_file(q_tensors, out_file)

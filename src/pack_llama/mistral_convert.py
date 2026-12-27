@@ -227,15 +227,12 @@ def map_mistral_nemochonk_key(
     ffn_sub_to_block: dict[int, int],
 ) -> str:
     """Map a single Mistral consolidated NemoChonk tensor key to HF NemoChonkForConditionalGeneration."""
-    # Convert Mistral .qscale_weight -> .weight_scale so exllamav3 Linear.load_fp16 consumes it natively.
-    # Map via a synthetic ".weight" suffix so trailing-dot leaf rules (attention.wq., indexer.wq_b.) match.
+    # Float32 *.qscale_weight accompanies full-scale BF16 weights and must be dropped by build_key_mapping;
+    # renaming it to .weight_scale causes exllamav3 apply_fp8_scales_ to rescale BF16 by ~1e-4.
     if key.endswith(".qscale_weight"):
-        mapped_w = map_mistral_nemochonk_key(
-            key[: -len(".qscale_weight")] + ".weight",
-            mixer_sub_to_block,
-            ffn_sub_to_block,
+        raise ValueError(
+            f"Refusing to map {key!r} to .weight_scale; drop float32 .qscale_weight tensors in build_key_mapping"
         )
-        return mapped_w[: -len(".weight")] + ".weight_scale"
     out_suffix = ""
     base = key
 

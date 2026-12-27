@@ -257,23 +257,34 @@ def compute_tensor_geometry(
     layer_idx: int,
 ) -> LayerGeometry:
     """Compute FP64 activation-matched neuron geometry and BF16 auto-pin decision."""
-    w = weight.detach().to(device="cpu", dtype=torch.float64).numpy()
-    if w.ndim == 0:
+    w_src = weight.detach().to(device="cpu")
+    if w_src.ndim == 0:
         out_dim, in_dim = 1, 1
-        w2d = w.reshape(1, 1)
-    elif w.ndim == 1:
-        out_dim, in_dim = int(w.shape[0]), 1
-        w2d = w.reshape(out_dim, 1)
-    elif w.ndim == 2:
-        out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
-        w2d = w
+        w2d_t = w_src.reshape(1, 1)
+    elif w_src.ndim == 1:
+        out_dim, in_dim = int(w_src.shape[0]), 1
+        w2d_t = w_src.reshape(out_dim, 1)
+    elif w_src.ndim == 2:
+        out_dim, in_dim = int(w_src.shape[0]), int(w_src.shape[1])
+        w2d_t = w_src
     else:
-        out_dim, in_dim = int(w.shape[-2]), int(w.shape[-1])
-        w2d = w.reshape(-1, in_dim)
+        out_dim, in_dim = int(w_src.shape[-2]), int(w_src.shape[-1])
+        w2d_t = w_src.reshape(-1, in_dim)
 
-    w_sq = w2d * w2d
-    col_energy = np.sum(w_sq, axis=0, dtype=np.float64)
-    row_energy = np.sum(w_sq, axis=1, dtype=np.float64)
+    n_rows = int(w2d_t.shape[0])
+    total_elems = n_rows * in_dim
+    row_chunk = max(1, (8 * 1024 * 1024) // max(in_dim, 1)) if total_elems > 8 * 1024 * 1024 else n_rows
+
+    col_energy = np.zeros(in_dim, dtype=np.float64)
+    row_energy = np.zeros(n_rows, dtype=np.float64)
+    elem_sum = 0.0
+    for r0 in range(0, n_rows, row_chunk):
+        r1 = min(r0 + row_chunk, n_rows)
+        blk = w2d_t[r0:r1].to(dtype=torch.float64).numpy()
+        blk_sq = blk * blk
+        col_energy += np.sum(blk_sq, axis=0, dtype=np.float64)
+        row_energy[r0:r1] = np.sum(blk_sq, axis=1, dtype=np.float64)
+        elem_sum += float(np.sum(blk, dtype=np.float64))
 
     mean_col_e = float(np.mean(col_energy)) if col_energy.size else 0.0
     med_col_e = float(np.median(col_energy)) if col_energy.size else 0.0
@@ -292,31 +303,46 @@ def compute_tensor_geometry(
     else:
         block_energy_ratio = 1.0
 
-    # Dead input-neuron fraction.
     dead_thresh = max(1e-24, 1e-12 * mean_col_e)
     dead_frac = float(np.mean(col_energy <= dead_thresh)) if col_energy.size else 0.0
 
-    # Square-block diagonal energy ratio.
-    diag_ratio = _square_block_diag_ratio(w2d) if w.ndim >= 2 else 0.0
+    if w_src.ndim >= 2 and total_elems <= 8 * 1024 * 1024:
+        w2d_full = w2d_t.to(dtype=torch.float64).numpy()
+        diag_ratio = _square_block_diag_ratio(w2d_full)
+    elif w_src.ndim >= 2 and n_rows > 0 and in_dim > 0:
+        d = min(n_rows, in_dim)
+        tot_e = float(np.sum(col_energy, dtype=np.float64))
+        if tot_e <= 1e-30:
+            diag_ratio = 0.0
+        else:
+            d_idx = torch.arange(d)
+            diag_vals = w2d_t[d_idx, d_idx].to(dtype=torch.float64).numpy()
+            diag_ratio = float(np.sum(diag_vals * diag_vals, dtype=np.float64)) / tot_e
+    else:
+        diag_ratio = 0.0
 
-    # NSDS via MAD-Sigmoid + excess-kurtosis Soft-OR.
     if col_energy.size >= 4 and max_col_e > 1e-30:
         mad = float(np.median(np.abs(col_energy - med_col_e))) * 1.4826
         mad_denom = max(mad, 1e-12 * max(med_col_e, mean_col_e, 1e-30))
         z_mad = (max_col_e - med_col_e) / mad_denom
         s_mad = _sigmoid((z_mad - 6.0) / 2.0)
 
-        flat = w2d.ravel()
-        mu = float(np.mean(flat))
-        centered = flat - mu
-        var = float(np.mean(centered * centered))
-        kurt_excess = float(np.mean(centered**4)) / (var * var) - 3.0 if var > 1e-30 else 0.0
+        mu = elem_sum / float(total_elems)
+        m2_sum = 0.0
+        m4_sum = 0.0
+        for r0 in range(0, n_rows, row_chunk):
+            r1 = min(r0 + row_chunk, n_rows)
+            centered = w2d_t[r0:r1].to(dtype=torch.float64).numpy() - mu
+            c2 = centered * centered
+            m2_sum += float(np.sum(c2, dtype=np.float64))
+            m4_sum += float(np.sum(c2 * c2, dtype=np.float64))
+        var = m2_sum / float(total_elems)
+        kurt_excess = (m4_sum / float(total_elems)) / (var * var) - 3.0 if var > 1e-30 else 0.0
         s_kurt = _sigmoid((kurt_excess - 6.0) / 3.0)
         nsds = 1.0 - (1.0 - s_mad) * (1.0 - s_kurt)
     else:
         nsds = 0.0
 
-    # Row-energy skew (scale-invariant CV of row RMS norms).
     row_rms = np.sqrt(np.maximum(row_energy, 0.0))
     mean_row_rms = float(np.mean(row_rms)) if row_rms.size else 0.0
     row_skew = (float(np.std(row_rms)) / mean_row_rms) if mean_row_rms > 1e-30 else 0.0
