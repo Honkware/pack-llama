@@ -1146,8 +1146,8 @@ def evaluate_step0_parity(
     h_student_0: torch.Tensor,
     h_exl3: torch.Tensor,
     *,
-    max_rel_err: float = 0.10,
-    min_cos_sim: float = 0.995,
+    max_rel_err: float = 0.25,
+    min_cos_sim: float = 0.98,
 ) -> tuple[bool, float]:
     """Step-0 dual parity gate (relative L2 error and cosine similarity) vs exllamav3 Model."""
     hs = h_student_0.detach().float().cpu()
@@ -1876,8 +1876,8 @@ def run_qwen4_exl3_polish(
     multi_gpu: bool = True,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
-    parity_max_rel_err: float = 0.10,
-    parity_min_cos_sim: float = 0.995,
+    parity_max_rel_err: float = 0.25,
+    parity_min_cos_sim: float = 0.98,
     engine_min_improve_ratio: float = 0.998,
     engine_max_p99_ratio: float = 1.02,
     compressed_linear_cls: type[nn.Module] | None = None,

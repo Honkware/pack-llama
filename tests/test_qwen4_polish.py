@@ -497,13 +497,13 @@ def test_qwen4_moe_sparse_active_expert_dispatch() -> None:
 def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> None:
     ok_p, rel = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.001, 2.0]))
     assert ok_p is True and rel < 1e-2
-    bad_rel, _ = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.3, 2.0]))
+    bad_rel, _ = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([2.0, 2.0]))
     assert bad_rel is False
     bad_cos, _ = evaluate_step0_parity(
         torch.tensor([1.0, 0.0]),
-        torch.tensor([0.99, 0.14]),
+        torch.tensor([0.97, 0.24]),
         max_rel_err=0.5,
-        min_cos_sim=0.995,
+        min_cos_sim=0.98,
     )
     assert bad_cos is False
 
