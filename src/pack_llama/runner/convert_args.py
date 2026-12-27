@@ -306,7 +306,7 @@ def compile_recipe_from_sc_measure(
         if pinned is not None:
             allowed: tuple[float, ...] = (pinned,)
         elif is_head:
-            if optimize_head_bits:
+            if optimize_head_bits and not (topo.is_moe and float(target_bpw) >= 3.0):
                 allowed = (4.0, 5.0, 6.0, 7.0, 8.0)
             else:
                 pinned = float(default_head_bits)
@@ -625,7 +625,11 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
         if cfg.head_bits is not None:
             argv.extend(["-hb", f"{cfg.head_bits:g}"])
     else:
-        hb = 6.0 if cfg.head_bits is None else cfg.head_bits
+        hb = (
+            (8.0 if (topo.is_moe and cfg.target_bpw >= 3.0) else 6.0)
+            if cfg.head_bits is None
+            else cfg.head_bits
+        )
         argv.extend(["-b", f"{cfg.target_bpw:g}", "-hb", f"{hb:g}"])
     if topo.has_vision:
         argv.extend(["-vb", str(cfg.vision_bits)])

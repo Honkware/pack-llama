@@ -237,7 +237,9 @@ def run_quant_job(
                         default_head_bits=int(round(eff_hb)),
                         mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                         vision_bits=cfg.vision_bits if topo.has_vision else None,
-                        optimize_head_bits=(cfg.head_bits is None),
+                        optimize_head_bits=(
+                            cfg.head_bits is None and not (topo.is_moe and cfg.target_bpw >= 3.0)
+                        ),
                     )
                     recipe_path.parent.mkdir(parents=True, exist_ok=True)
                     recipe_path.write_text(yaml_text, encoding="utf-8")
@@ -382,7 +384,9 @@ def run_quant_job(
                         default_head_bits=int(round(eff_hb)),
                         mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                         vision_bits=cfg.vision_bits if topo.has_vision else None,
-                        optimize_head_bits=(cfg.head_bits is None),
+                        optimize_head_bits=(
+                            cfg.head_bits is None and not (topo.is_moe and cfg.target_bpw >= 3.0)
+                        ),
                     )
                     recipe_path.parent.mkdir(parents=True, exist_ok=True)
                     recipe_path.write_text(yaml_text, encoding="utf-8")
@@ -1419,7 +1423,9 @@ def run_sc_job(
                 mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                 vision_bits=cfg.vision_bits if topo.has_vision else None,
                 rfn_probe=rfn_probe,
-                optimize_head_bits=(cfg.head_bits is None),
+                optimize_head_bits=(
+                    cfg.head_bits is None and not (topo.is_moe and cfg.target_bpw >= 3.0)
+                ),
             )
             recipe_yaml.write_text(yaml_text, encoding="utf-8")
             compiled_with_pl = True

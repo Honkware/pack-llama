@@ -1693,3 +1693,77 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
     assert seen["hout_called"] == 0
     assert any("rank-deficient H_out gate" in w for w in res["warnings"])
     assert seen["align_routers"] is False
+
+
+def test_moe_head_bits_defaults_to_8_never_drops_to_4(tmp_path: Path) -> None:
+    import yaml
+
+    from pack_llama.specs import ModelTopology
+
+    topo_moe = ModelTopology(
+        arch="Qwen4MoeForConditionalGeneration",
+        num_layers=4,
+        hidden_size=256,
+        intermediate_size=128,
+        vocab_size=248320,
+        head_dim=64,
+        num_q_heads=4,
+        num_kv_heads=2,
+        num_experts=8,
+        num_experts_per_tok=2,
+        has_shared_expert=True,
+        has_gdn_or_mamba=True,
+    )
+    # 1. Non-recipe build_convert_argv emits -hb 8 for MoE >= 3.0 bpw when head_bits=None.
+    argv_moe = build_convert_argv(
+        QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=3.5,
+            head_bits=None,
+        ),
+        topo_moe,
+    )
+    assert "-hb" in argv_moe and argv_moe[argv_moe.index("-hb") + 1] == "8"
+
+    # 2. compile_recipe_from_sc_measure keeps lm_head pinned to 8 even with optimize_head_bits=True
+    #    and tiny measured lm_head KLD (regression for head_bits=4 bug).
+    sc_path = tmp_path / "shaped_moe_head.json"
+    sc_path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "key": "model.language_model.layers.0.mlp.experts.w1",
+                        "numel": 4_000_000,
+                        "qbits_key": "bits",
+                        "anchor_k": 3.0,
+                        "anchor_rfn": 0.15,
+                        "levels": [
+                            {"rfn_actual": 0.15, "kld": 0.5, "draw": 0},
+                            {"rfn_actual": 0.075, "kld": 0.125, "draw": 0},
+                        ],
+                    },
+                    {
+                        "key": "lm_head",
+                        "numel": 2_000_000,
+                        "qbits_key": "head_bits",
+                        "anchor_k": 3.0,
+                        "anchor_rfn": 0.15,
+                        "levels": [
+                            {"rfn_actual": 0.15, "kld": 1e-8, "draw": 0},
+                            {"rfn_actual": 0.075, "kld": 2.5e-9, "draw": 0},
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    yaml_text, bits_map = compile_recipe_from_sc_measure(
+        sc_path, 3.5, topo_moe, default_head_bits=8, optimize_head_bits=True
+    )
+    parsed = yaml.safe_load(yaml_text)
+    assert parsed["head_bits"] == 8
+    assert bits_map["lm_head"] == 8.0
