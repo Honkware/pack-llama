@@ -196,6 +196,60 @@ def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
         model.layers[0].self_attn(torch.zeros(1, 2052, cfg.hidden_size))
 
 
+def test_qwen4_moe_grouped_mm_matches_loop_and_zeros_unvisited_experts() -> None:
+    torch.manual_seed(19)
+    cfg = _tiny_qwen4_cfg()
+    model = Qwen4ExpMTPModel(cfg)
+    mlp = model.layers[0].mlp
+    # Bias router and input so experts 0 and 1 always win top-2 and expert 5 is never selected.
+    with torch.no_grad():
+        mlp.gate.weight.zero_()
+        mlp.gate.weight[0, 0] = 100.0
+        mlp.gate.weight[1, 1] = 100.0
+        mlp.gate.weight[5, :] = 0.0
+    x_raw = torch.randn(2, 4, cfg.hidden_size)
+    x_raw[:, :, 0] = 2.0
+    x_raw[:, :, 1] = 2.0
+    x = x_raw.requires_grad_(True)
+    y_grouped = mlp(x)
+    g = torch.randn_like(y_grouped)
+    (y_grouped * g).sum().backward()
+    assert mlp.expert_down_weight.grad is not None
+    assert mlp.expert_gate_weight.grad is not None
+    assert float(mlp.expert_down_weight.grad[5].abs().max().item()) == 0.0
+    assert float(mlp.expert_gate_weight.grad[5].abs().max().item()) == 0.0
+    grad_x_grp = x.grad.detach().clone() if x.grad is not None else torch.zeros_like(x)
+    grad_dn_grp = mlp.expert_down_weight.grad.detach().clone()
+
+    # Reference manual loop over selected experts.
+    x_ref = x.detach().clone().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    x_flat = x_ref.reshape(-1, cfg.hidden_size)
+    logits = F.linear(x_flat.float(), mlp.gate.weight.float())
+    probs = torch.softmax(logits, dim=-1)
+    tw, ti = torch.topk(probs, k=cfg.num_experts_per_tok, dim=-1)
+    tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    routed_ref = torch.zeros_like(x_flat, dtype=torch.float32)
+    for t_i in range(x_flat.shape[0]):
+        for s_i in range(tw.shape[1]):
+            e_id = int(ti[t_i, s_i].item())
+            w_val = tw[t_i, s_i]
+            xe = x_flat[t_i : t_i + 1].float()
+            act = F.silu(F.linear(xe, mlp.expert_gate_weight[e_id].float())) * F.linear(
+                xe, mlp.expert_up_weight[e_id].float()
+            )
+            routed_ref[t_i : t_i + 1] = routed_ref[t_i : t_i + 1] + w_val * F.linear(
+                act, mlp.expert_down_weight[e_id].float()
+            )
+    sh_g = torch.sigmoid(F.linear(x_flat.float(), mlp.shared_expert_gate.weight.float()))
+    y_ref = (routed_ref + sh_g * mlp.shared_expert(x_flat)).view_as(y_grouped)
+    assert torch.allclose(y_grouped, y_ref, atol=1e-5)
+    (y_ref * g).sum().backward()
+    assert x_ref.grad is not None and mlp.expert_down_weight.grad is not None
+    assert torch.allclose(grad_x_grp, x_ref.grad, atol=1e-5)
+    assert torch.allclose(grad_dn_grp, mlp.expert_down_weight.grad, atol=1e-5)
+
+
 def test_qwen4_hsm_distill_primitives() -> None:
     torch.manual_seed(11)
     n_tok, dim, vocab = 12, 16, 40
@@ -204,23 +258,46 @@ def test_qwen4_hsm_distill_primitives() -> None:
     t_logits = torch.randn(n_tok, vocab)
     t_logp_full = F.log_softmax(t_logits, dim=-1)
 
-    # Exact match when K == V.
+    # Exact match when K == V (both loss and analytical gradient).
     top_lp_all, top_idx_all = torch.topk(t_logp_full, k=vocab, dim=-1)
     loss_chunk = compute_chunked_top_k_tail_kl_loss(
         h, lm_w, top_idx_all, top_lp_all, chunk_size=5, use_checkpoint=True
     )
-    s_logp_full = F.log_softmax(F.linear(h, lm_w), dim=-1)
+    h_ref = h.detach().clone().requires_grad_(True)
+    s_logp_full = F.log_softmax(F.linear(h_ref, lm_w), dim=-1)
     loss_ref = (t_logp_full.exp() * (t_logp_full - s_logp_full)).sum(dim=-1).mean()
     assert torch.allclose(loss_chunk, loss_ref, atol=1e-5)
     loss_chunk.backward()
-    assert h.grad is not None and torch.isfinite(h.grad).all()
+    loss_ref.backward()
+    assert h.grad is not None and h_ref.grad is not None
+    assert torch.allclose(h.grad, h_ref.grad, atol=1e-5)
 
-    # Tail mass handling when K < V stays non-negative and finite.
+    # Tail mass handling when K < V: loss and analytical grad match exact autograd.
     top_lp_sub, top_idx_sub = torch.topk(t_logp_full, k=8, dim=-1)
+    h_sub = h.detach().clone().requires_grad_(True)
     loss_sub = compute_chunked_top_k_tail_kl_loss(
-        h.detach(), lm_w, top_idx_sub, top_lp_sub, chunk_size=4, use_checkpoint=False
+        h_sub, lm_w, top_idx_sub, top_lp_sub, chunk_size=4, use_checkpoint=False
+    )
+    h_sub_ref = h.detach().clone().requires_grad_(True)
+    lm_w_grad = lm_w.detach().clone().requires_grad_(True)
+    loss_sub_ref = compute_chunked_top_k_tail_kl_loss(
+        h_sub_ref, lm_w_grad, top_idx_sub, top_lp_sub, chunk_size=4, use_checkpoint=False
     )
     assert float(loss_sub.item()) >= 0.0 and torch.isfinite(loss_sub)
+    assert torch.allclose(loss_sub, loss_sub_ref, atol=1e-5)
+    loss_sub.backward()
+    loss_sub_ref.backward()
+    assert h_sub.grad is not None and h_sub_ref.grad is not None
+    assert torch.allclose(h_sub.grad, h_sub_ref.grad, atol=1e-5)
+
+    # BF16 lm_head_w stays finite with exact non-zero gradients (no FP32 lm_head cast).
+    h_bf = h.detach().clone().requires_grad_(True)
+    loss_bf = compute_chunked_top_k_tail_kl_loss(
+        h_bf, lm_w.bfloat16(), top_idx_sub, top_lp_sub, chunk_size=4, use_checkpoint=False
+    )
+    loss_bf.backward()
+    assert torch.isfinite(loss_bf) and h_bf.grad is not None and torch.isfinite(h_bf.grad).all()
+    assert torch.allclose(loss_bf, loss_sub_ref, atol=2e-2)
 
     # Param groups split dense/experts/router with exact LRs.
     model = Qwen4ExpMTPModel(_tiny_qwen4_cfg())

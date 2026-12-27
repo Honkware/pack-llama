@@ -127,7 +127,7 @@ class Qwen4HSMDistillConfig:
     warmup_ratio: float = 0.05
     anchor_lambda: float = 2e-4
     max_grad_norm: float = 1.0
-    chunk_size: int = 256
+    chunk_size: int = 512
     top_k: int = 64
     seq_len_min: int = 1024
     seq_len_max: int = 2048
@@ -236,7 +236,7 @@ def _chunk_top_k_tail_kl(
     idx_chunk: torch.Tensor,
     t_logp_chunk: torch.Tensor,
 ) -> torch.Tensor:
-    logits = F.linear(h_chunk.float(), lm_head_w.float())
+    logits = F.linear(h_chunk.to(lm_head_w.dtype), lm_head_w).float()
     log_z = torch.logsumexp(logits, dim=-1)
     s_topk_logits = logits.gather(-1, idx_chunk)
     s_topk_logp = s_topk_logits - log_z.unsqueeze(-1)
@@ -246,14 +246,96 @@ def _chunk_top_k_tail_kl(
     s_p = s_topk_logp.exp()
 
     kl_topk = (t_p * (t_lp - s_topk_logp)).sum(dim=-1)
+    if idx_chunk.shape[-1] >= lm_head_w.shape[0]:
+        return kl_topk.sum()
     t_tail = (1.0 - t_p.sum(dim=-1)).clamp_min(0.0)
-    s_tail = (1.0 - s_p.sum(dim=-1)).clamp_min(1e-12)
+    s_tail = (1.0 - s_p.sum(dim=-1)).clamp_min(1e-7)
     kl_tail = torch.where(
-        t_tail > 1e-12,
-        t_tail * (t_tail.clamp_min(1e-12).log() - s_tail.log()),
+        t_tail > 1e-7,
+        t_tail * (t_tail.clamp_min(1e-7).log() - s_tail.log()),
         torch.zeros_like(t_tail),
     )
     return (kl_topk + kl_tail).sum()
+
+
+class _ChunkedTopKTailKLFn(torch.autograd.Function):
+    """Single-pass chunked exact-LogZ top-K + tail-mass KL with in-place analytical gradient.
+
+    Eliminates backward recompute of the (chunk, vocab) lm_head projection and keeps
+    lm_head GEMMs in lm_head_w.dtype (BF16 Tensor Cores on GPU) while accumulating
+    logsumexp, KL, and tail scaling strictly in FP32.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h_flat: torch.Tensor,
+        lm_head_w: torch.Tensor,
+        idx_flat: torch.Tensor,
+        lp_flat: torch.Tensor,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        n_tok = int(h_flat.shape[0])
+        grad_h = torch.empty_like(h_flat) if h_flat.requires_grad else None
+        total_kl = h_flat.new_zeros((), dtype=torch.float32)
+        step = max(1, int(chunk_size))
+        w_dtype = lm_head_w.dtype
+        has_vocab_tail = idx_flat.shape[-1] < lm_head_w.shape[0]
+
+        with torch.no_grad():
+            for start in range(0, n_tok, step):
+                end = min(start + step, n_tok)
+                hc = h_flat[start:end]
+                ic = idx_flat[start:end]
+                t_lp = lp_flat[start:end].float()
+                t_p = t_lp.exp()
+
+                logits = F.linear(hc.to(w_dtype), lm_head_w).float()
+                log_z = torch.logsumexp(logits, dim=-1, keepdim=True)
+                s_topk_logp = logits.gather(-1, ic) - log_z
+                s_p_topk = s_topk_logp.exp()
+
+                kl_topk = (t_p * (t_lp - s_topk_logp)).sum(dim=-1)
+                if has_vocab_tail:
+                    t_tail = (1.0 - t_p.sum(dim=-1)).clamp_min(0.0)
+                    s_tail = (1.0 - s_p_topk.sum(dim=-1)).clamp_min(1e-7)
+                    kl_tail = torch.where(
+                        t_tail > 1e-7,
+                        t_tail * (t_tail.clamp_min(1e-7).log() - s_tail.log()),
+                        torch.zeros_like(t_tail),
+                    )
+                    total_kl = total_kl + (kl_topk + kl_tail).sum()
+                else:
+                    total_kl = total_kl + kl_topk.sum()
+
+                if grad_h is not None:
+                    logits.sub_(log_z).exp_()
+                    if has_vocab_tail:
+                        tail_scale = torch.where(
+                            t_tail > 1e-7,
+                            1.0 - (t_tail / s_tail),
+                            torch.ones_like(t_tail),
+                        )
+                        # Convert logits in-place to exact dL/d(logits):
+                        #   p_s - p_t          for v in top-K
+                        #   p_s * (1 - T / S)  for v not in top-K
+                        logits.mul_(tail_scale.unsqueeze(-1))
+                        corr = s_p_topk * (1.0 - tail_scale).unsqueeze(-1) - t_p
+                        logits.scatter_add_(1, ic, corr)
+                    else:
+                        logits.scatter_add_(1, ic, -t_p)
+                    grad_h[start:end] = (logits.to(w_dtype) @ lm_head_w).to(h_flat.dtype)
+
+        if grad_h is not None:
+            ctx.save_for_backward(grad_h)
+            ctx.inv_n = 1.0 / float(n_tok)
+        return total_kl / float(n_tok)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        (grad_h,) = ctx.saved_tensors
+        scale = grad_output.to(dtype=torch.float32) * float(ctx.inv_n)
+        return (grad_h.float() * scale).to(grad_h.dtype), None, None, None, None
 
 
 def compute_chunked_top_k_tail_kl_loss(
@@ -262,13 +344,14 @@ def compute_chunked_top_k_tail_kl_loss(
     teacher_topk_idx: torch.Tensor,
     teacher_topk_logprobs: torch.Tensor,
     *,
-    chunk_size: int = 256,
+    chunk_size: int = 512,
     use_checkpoint: bool = True,
 ) -> torch.Tensor:
     """Compute exact-LogZ top-K + tail-mass forward KL loss in token chunks.
 
     Materializes only (chunk_size, vocab_size) logits at a time so full-vocabulary
-    exact LogZ stays memory-bounded on 248k-vocab checkpoints.
+    exact LogZ stays memory-bounded on 248k-vocab checkpoints. Uses the single-pass
+    analytical gradient kernel when ``lm_head_weight`` is frozen.
     """
     dim = hidden_states.shape[-1]
     h_flat = hidden_states.reshape(-1, dim)
@@ -277,6 +360,11 @@ def compute_chunked_top_k_tail_kl_loss(
     n_tok = h_flat.shape[0]
     if n_tok == 0:
         return h_flat.sum() * 0.0
+
+    if not lm_head_weight.requires_grad:
+        return _ChunkedTopKTailKLFn.apply(
+            h_flat, lm_head_weight, idx_flat, lp_flat, int(chunk_size)
+        )
 
     total_kl = h_flat.new_zeros((), dtype=torch.float32)
     step = max(1, int(chunk_size))

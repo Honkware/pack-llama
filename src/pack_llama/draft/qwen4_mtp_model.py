@@ -361,6 +361,58 @@ class Qwen4BlockSparseMLP(nn.Module):
         bound_d = 1.0 / math.sqrt(float(max(1, self.moe_interm)))
         nn.init.uniform_(self.expert_down_weight, -bound_d, bound_d)
 
+    def _forward_experts_grouped(
+        self,
+        x_flat: torch.Tensor,
+        sorted_t: torch.Tensor,
+        sorted_e: torch.Tensor,
+        sorted_w: torch.Tensor,
+    ) -> torch.Tensor:
+        n_tok, dim = x_flat.shape
+        grouped_mm_fn = getattr(F, "grouped_mm", None)
+        mm_dtype = x_flat.dtype
+        if (
+            grouped_mm_fn is not None
+            and (
+                (x_flat.is_cuda and mm_dtype in (torch.bfloat16, torch.float16))
+                or (not x_flat.is_cuda and mm_dtype in (torch.float32, torch.bfloat16))
+            )
+            and dim % 8 == 0
+            and self.moe_interm % 8 == 0
+        ):
+            counts = torch.bincount(sorted_e, minlength=self.num_experts)
+            offs = torch.cumsum(counts, dim=0, dtype=torch.int32).contiguous()
+            x_sorted = x_flat.index_select(0, sorted_t).contiguous()
+            wg = self.expert_gate_weight.to(mm_dtype).transpose(1, 2)
+            wu = self.expert_up_weight.to(mm_dtype).transpose(1, 2)
+            wd = self.expert_down_weight.to(mm_dtype).transpose(1, 2)
+            g_out = grouped_mm_fn(x_sorted, wg, offs=offs)
+            u_out = grouped_mm_fn(x_sorted, wu, offs=offs)
+            act = F.silu(g_out) * u_out
+            y_sorted = grouped_mm_fn(act, wd, offs=offs)
+            routed_out = torch.zeros((n_tok, dim), dtype=torch.float32, device=x_flat.device)
+            routed_out.index_add_(0, sorted_t, y_sorted.float() * sorted_w.unsqueeze(-1))
+            return routed_out
+
+        # Fallback loop preserving compute dtype (no forced FP32 weight casts).
+        routed_out = torch.zeros((n_tok, dim), dtype=torch.float32, device=x_flat.device)
+        unique_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
+        counts_list = counts.tolist()
+        unique_list = unique_e.tolist()
+        offset = 0
+        for e_id, cnt in zip(unique_list, counts_list, strict=True):
+            t_idx = sorted_t[offset : offset + cnt]
+            w_val = sorted_w[offset : offset + cnt].unsqueeze(-1)
+            offset += cnt
+            xe = x_flat.index_select(0, t_idx)
+            wg_e = self.expert_gate_weight[e_id].to(xe.dtype)
+            wu_e = self.expert_up_weight[e_id].to(xe.dtype)
+            wd_e = self.expert_down_weight[e_id].to(xe.dtype)
+            act = F.silu(F.linear(xe, wg_e)) * F.linear(xe, wu_e)
+            ye = F.linear(act, wd_e)
+            routed_out.index_add_(0, t_idx, ye.float() * w_val)
+        return routed_out
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, dim = x.shape
         x_flat = x.reshape(-1, dim)
@@ -372,8 +424,13 @@ class Qwen4BlockSparseMLP(nn.Module):
         topk_w, topk_idx = torch.topk(probs, k=min(self.top_k, self.num_experts), dim=-1)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
-        # Route tokens through selected experts with exact FP32 accumulation.
-        routed_out = torch.zeros((n_tok, dim), dtype=torch.float32, device=x.device)
+        # Match autocast compute dtype when active on CUDA to keep expert GEMMs on Tensor Cores.
+        if x_flat.is_cuda and torch.is_autocast_enabled():
+            mm_dtype = torch.get_autocast_gpu_dtype()
+            x_routed = x_flat.to(mm_dtype)
+        else:
+            x_routed = x_flat
+
         flat_experts = topk_idx.reshape(-1)
         flat_weights = topk_w.reshape(-1)
         flat_tok = (
@@ -387,21 +444,7 @@ class Qwen4BlockSparseMLP(nn.Module):
         sorted_t = flat_tok[order]
         sorted_w = flat_weights[order]
 
-        unique_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
-        counts_list = counts.tolist()
-        unique_list = unique_e.tolist()
-        offset = 0
-        for e_id, cnt in zip(unique_list, counts_list, strict=True):
-            t_idx = sorted_t[offset : offset + cnt]
-            w_val = sorted_w[offset : offset + cnt].unsqueeze(-1)
-            offset += cnt
-            xe = x_flat.index_select(0, t_idx).float()
-            wg = self.expert_gate_weight[e_id].float()
-            wu = self.expert_up_weight[e_id].float()
-            wd = self.expert_down_weight[e_id].float()
-            act = F.silu(F.linear(xe, wg)) * F.linear(xe, wu)
-            ye = F.linear(act, wd) * w_val
-            routed_out.index_add_(0, t_idx, ye)
+        routed_out = self._forward_experts_grouped(x_routed, sorted_t, sorted_e, sorted_w)
 
         # Shared expert with FP32 sigmoid gate.
         shared_gate = torch.sigmoid(
