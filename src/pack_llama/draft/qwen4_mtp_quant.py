@@ -595,10 +595,10 @@ def _collect_target_coupled_hessians(
                     _overlay_hf_linear_weight(sub, source_mtp_tensors[wkey])
 
     dev = torch.device("cuda", max(0, torch.cuda.device_count() - 1))
-    shared_attn_acc: torch.Tensor | None = None
-    shared_attn_n = 0
-    shared_mlp_acc: torch.Tensor | None = None
-    shared_mlp_n = 0
+    attn_accs: dict[int, torch.Tensor] = {}
+    attn_ns: dict[int, int] = {}
+    mlp_accs: dict[int, torch.Tensor] = {}
+    mlp_ns: dict[int, int] = {}
     mlp_act_rows: list[torch.Tensor] = []
     mlp_sel_rows: list[torch.Tensor] = []
     mlp_w_rows: list[torch.Tensor] = []
@@ -616,31 +616,31 @@ def _collect_target_coupled_hessians(
                     snaps[m.key] = {"x": [], "y": []}
                     snap_counts[m.key] = 0
 
+    def _accum_cov(accs: dict[int, torch.Tensor], ns: dict[int, int], xf: torch.Tensor) -> None:
+        xa = xf.to(dev) if xf.device != dev else xf
+        dim = int(xa.shape[1])
+        acc = accs.get(dim)
+        if acc is None:
+            acc = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
+            accs[dim] = acc
+            ns[dim] = 0
+        acc.addmm_(xa.T, xa)
+        ns[dim] += int(xa.shape[0])
+
     def _make_hook(lin: Any, orig_fn: Any):
         k = lin.key
         role, _ = classify_qwen4_mtp_role(k)
 
         def wrapped(x: torch.Tensor, params: dict[str, Any], out_dtype: torch.dtype | None = None):
-            nonlocal shared_attn_acc, shared_attn_n, shared_mlp_acc, shared_mlp_n
             y = orig_fn(x, params, out_dtype=out_dtype)
             xf = x.detach().reshape(-1, x.shape[-1]).float()
             if xf.shape[0] > 0:
                 if role == "attn":
-                    xa = xf.to(dev) if xf.device != dev else xf
-                    if shared_attn_acc is None:
-                        shared_attn_acc = torch.zeros(
-                            (xa.shape[1], xa.shape[1]), dtype=torch.float32, device=dev
-                        )
-                    shared_attn_acc.addmm_(xa.T, xa)
-                    shared_attn_n += int(xa.shape[0])
-                elif role in ("shared_expert", "expert_gate_up") and k.endswith(".gate_proj"):
-                    xm = xf.to(dev) if xf.device != dev else xf
-                    if shared_mlp_acc is None:
-                        shared_mlp_acc = torch.zeros(
-                            (xm.shape[1], xm.shape[1]), dtype=torch.float32, device=dev
-                        )
-                    shared_mlp_acc.addmm_(xm.T, xm)
-                    shared_mlp_n += int(xm.shape[0])
+                    _accum_cov(attn_accs, attn_ns, xf)
+                elif (role in ("shared_expert", "expert_gate_up") and k.endswith(".gate_proj")) or (
+                    role == "shared_expert" and k.endswith(".down_proj")
+                ):
+                    _accum_cov(mlp_accs, mlp_ns, xf)
                 if snap_counts[k] < max_snaps_per_linear:
                     need = max_snaps_per_linear - snap_counts[k]
                     if xf.shape[0] <= need:
@@ -717,7 +717,10 @@ def _collect_target_coupled_hessians(
                 for res in gen.iterate():
                     if res["stage"] == "error":
                         raise res["error"]
-            log_fn(f"[qwen4_mtp_quant] calib ({dom}): attn_n={shared_attn_n}, mlp_n={shared_mlp_n}")
+            log_fn(
+                f"[qwen4_mtp_quant] calib ({dom}): attn_ns={dict(sorted(attn_ns.items()))}, "
+                f"mlp_ns={dict(sorted(mlp_ns.items()))}"
+            )
 
         # Pull back H_out through the quantized target lm_head.
         lm_mod = t_model.modules[t_model.logit_layer_idx]
@@ -744,21 +747,35 @@ def _collect_target_coupled_hessians(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    if shared_attn_acc is not None and shared_attn_n >= 16:
-        shared_attn_h, attn_info = optimal_shrink_hessian(
-            shared_attn_acc.cpu() / float(shared_attn_n), shared_attn_n
-        )
-    else:
-        shared_attn_h = torch.eye(h_out_lm.shape[0], dtype=torch.float32)
-        attn_info = {"dim": int(h_out_lm.shape[0]), "n_tokens": shared_attn_n}
+    base_dim = int(h_out_lm.shape[0])
+    attn_h_by_dim: dict[int, torch.Tensor] = {}
+    mlp_h_by_dim: dict[int, torch.Tensor] = {}
+    hreg_meta: dict[str, Any] = {}
 
-    if shared_mlp_acc is not None and shared_mlp_n >= 16:
-        shared_mlp_h, mlp_info = optimal_shrink_hessian(
-            shared_mlp_acc.cpu() / float(shared_mlp_n), shared_mlp_n
-        )
-    else:
-        shared_mlp_h = torch.eye(h_out_lm.shape[0], dtype=torch.float32)
-        mlp_info = {"dim": int(h_out_lm.shape[0]), "n_tokens": shared_mlp_n}
+    for dim, acc in attn_accs.items():
+        n_tok = attn_ns.get(dim, 0)
+        if n_tok >= 16:
+            h_shr, info = optimal_shrink_hessian(acc.cpu() / float(n_tok), n_tok)
+            attn_h_by_dim[dim] = h_shr
+            hreg_meta[f"attn_{dim}"] = info
+        else:
+            attn_h_by_dim[dim] = torch.eye(dim, dtype=torch.float32)
+            hreg_meta[f"attn_{dim}"] = {"dim": dim, "n_tokens": n_tok}
+
+    for dim, acc in mlp_accs.items():
+        n_tok = mlp_ns.get(dim, 0)
+        if n_tok >= 16:
+            h_shr, info = optimal_shrink_hessian(acc.cpu() / float(n_tok), n_tok)
+            mlp_h_by_dim[dim] = h_shr
+            hreg_meta[f"mlp_{dim}"] = info
+        else:
+            mlp_h_by_dim[dim] = torch.eye(dim, dtype=torch.float32)
+            hreg_meta[f"mlp_{dim}"] = {"dim": dim, "n_tokens": n_tok}
+
+    shared_attn_h = attn_h_by_dim.get(base_dim, torch.eye(base_dim, dtype=torch.float32))
+    shared_attn_n = int(attn_ns.get(base_dim, 0))
+    shared_mlp_h = mlp_h_by_dim.get(base_dim, torch.eye(base_dim, dtype=torch.float32))
+    shared_mlp_n = int(mlp_ns.get(base_dim, 0))
 
     n_experts = 256
     expert_down_h: dict[int, torch.Tensor] = {}
@@ -782,7 +799,7 @@ def _collect_target_coupled_hessians(
 
     hreg_rec = float(
         recommend_hreg(
-            {"attn": attn_info, "mlp": mlp_info},
+            hreg_meta or {"attn": {"dim": base_dim, "n_tokens": 0}},
             base_hreg=0.025,
             min_hreg=0.015,
             max_hreg=0.15,
@@ -790,6 +807,10 @@ def _collect_target_coupled_hessians(
     )
 
     return {
+        "attn_h_by_dim": attn_h_by_dim,
+        "attn_n_by_dim": attn_ns,
+        "mlp_h_by_dim": mlp_h_by_dim,
+        "mlp_n_by_dim": mlp_ns,
         "shared_attn_h": shared_attn_h,
         "shared_attn_n": shared_attn_n,
         "shared_mlp_h": shared_mlp_h,
@@ -900,6 +921,10 @@ def quantize_qwen4_mtp(
     h_out_lm: torch.Tensor = calib["h_out_lm"]
     shared_attn_h: torch.Tensor = calib["shared_attn_h"]
     shared_mlp_h: torch.Tensor = calib["shared_mlp_h"]
+    attn_h_by_dim: dict[int, torch.Tensor] = calib.get("attn_h_by_dim", {})
+    attn_n_by_dim: dict[int, int] = calib.get("attn_n_by_dim", {})
+    mlp_h_by_dim: dict[int, torch.Tensor] = calib.get("mlp_h_by_dim", {})
+    mlp_n_by_dim: dict[int, int] = calib.get("mlp_n_by_dim", {})
     expert_down_h: dict[int, torch.Tensor] = calib["expert_down_h"]
     hreg = float(calib["hreg"])
     snaps: dict[str, dict[str, torch.Tensor]] = calib["snaps"]
@@ -936,17 +961,27 @@ def quantize_qwen4_mtp(
                         continue
 
                     lin.inner.swap_cpu()
+                    in_dim = int(lin.in_features)
                     if role == "attn":
-                        h_in = shared_attn_h
-                        n_tok = int(calib["shared_attn_n"])
+                        h_in = attn_h_by_dim.get(in_dim, shared_attn_h)
+                        n_tok = int(attn_n_by_dim.get(in_dim, calib["shared_attn_n"]))
+                    elif role == "expert_gate_up":
+                        m_idx = _EXPERT_IDX_RE.search(k)
+                        e_id = int(m_idx.group(1)) if m_idx else -1
+                        h_in = expert_down_h.get(e_id, mlp_h_by_dim.get(in_dim, shared_mlp_h))
+                        n_tok = int(mlp_n_by_dim.get(in_dim, calib["shared_mlp_n"]))
                     elif role == "expert_down":
                         m_idx = _EXPERT_IDX_RE.search(k)
                         e_id = int(m_idx.group(1)) if m_idx else -1
-                        h_in = expert_down_h.get(e_id, shared_mlp_h)
-                        n_tok = int(calib["shared_mlp_n"])
+                        cand_e = expert_down_h.get(e_id)
+                        if cand_e is not None and tuple(cand_e.shape) == (in_dim, in_dim):
+                            h_in = cand_e
+                        else:
+                            h_in = mlp_h_by_dim.get(in_dim, shared_mlp_h)
+                        n_tok = int(mlp_n_by_dim.get(in_dim, calib["shared_mlp_n"]))
                     else:
-                        h_in = shared_mlp_h
-                        n_tok = int(calib["shared_mlp_n"])
+                        h_in = mlp_h_by_dim.get(in_dim, shared_mlp_h)
+                        n_tok = int(mlp_n_by_dim.get(in_dim, calib["shared_mlp_n"]))
 
                     if tuple(h_in.shape) == (lin.in_features, lin.in_features):
                         h_data = build_mtp_h_data(
