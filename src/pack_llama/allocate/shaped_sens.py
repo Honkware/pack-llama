@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import threading
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -485,13 +486,43 @@ def measure_shaped_noise_sensitivities(
     if logit_idx <= 0 or logit_idx >= len(steps):
         logit_idx = len(steps) - 1
 
-    # VRAM-budgeted tail-priority resident layer cache on primary_dev.
+    # VRAM-budgeted tail-priority resident layer cache per device (reused across waves).
     resident_steps: set[int] = set()
     tail_residency_enabled = True
     did_ctrl_check = False
     ctrl_kl_val: float | None = None
     tail_residency_disabled = False
     cfg_stc = getattr(cfg, "stc", None)
+    primary_handle: dict[str, Any] = {
+        "dev": primary_dev,
+        "cfg": cfg,
+        "model": model,
+        "steps": steps,
+        "stc": cfg_stc,
+        "resident_steps": resident_steps,
+    }
+    worker_handles: dict[str, dict[str, Any]] = {str(primary_dev): primary_handle}
+    worker_lock = threading.Lock()
+
+    def _get_worker_handle(dev: torch.device) -> dict[str, Any]:
+        if dev == primary_dev:
+            return primary_handle
+        key = str(dev)
+        with worker_lock:
+            handle = worker_handles.get(key)
+            if handle is None:
+                w_cfg = Config.from_directory(str(ref_dir))
+                w_model = Model.from_config(w_cfg)
+                handle = {
+                    "dev": dev,
+                    "cfg": w_cfg,
+                    "model": w_model,
+                    "steps": w_model.fwd_modules,
+                    "stc": getattr(w_cfg, "stc", None),
+                    "resident_steps": set(),
+                }
+                worker_handles[key] = handle
+            return handle
 
     try:
         from exllamav3.modules import BlockSparseMLP as _BlockSparseMLP
@@ -513,35 +544,47 @@ def measure_shaped_noise_sensitivities(
         mkey = str(getattr(mod, "key", "")).lower()
         return "ngram" in mkey or mkey.endswith(".ple")
 
-    def _ensure_loaded_primary(step_idx: int, mod: Any) -> None:
-        if step_idx in resident_steps:
+    def _ensure_loaded_on(handle: dict[str, Any], step_idx: int, mod: Any) -> None:
+        h_res: set[int] = handle["resident_steps"]
+        if step_idx in h_res:
             return
+        h_dev: torch.device = handle["dev"]
+        h_stc = handle["stc"]
+        h_steps = handle["steps"]
         prefer_cpu = bool((getattr(mod, "caps", None) or {}).get("prefer_cpu"))
-        _load_mod_deferred(mod, "cpu" if prefer_cpu else primary_dev, cfg_stc)
+        _load_mod_deferred(mod, "cpu" if prefer_cpu else h_dev, h_stc)
         if not tail_residency_enabled or _is_cpu_heavy(mod):
             return
-        if primary_dev.type == "cuda" and torch.cuda.is_available():
-            free_b, _ = torch.cuda.mem_get_info(primary_dev)
+        if h_dev.type == "cuda" and torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info(h_dev)
             if free_b < vram_reserve_bytes:
-                for ev_idx in sorted(resident_steps):
+                for ev_idx in sorted(h_res):
                     if ev_idx >= step_idx:
                         break
-                    ev_mod, _ = _unpack_step(steps[ev_idx])
+                    ev_mod, _ = _unpack_step(h_steps[ev_idx])
                     ev_mod.unload()
-                    resident_steps.discard(ev_idx)
-                    free_b, _ = torch.cuda.mem_get_info(primary_dev)
+                    h_res.discard(ev_idx)
+                    free_b, _ = torch.cuda.mem_get_info(h_dev)
                     if free_b >= vram_reserve_bytes:
                         break
             if tail_residency_enabled and free_b >= vram_reserve_bytes:
-                resident_steps.add(step_idx)
+                h_res.add(step_idx)
 
-    def _release_if_transient_primary(step_idx: int, mod: Any) -> None:
-        if step_idx not in resident_steps:
+    def _release_if_transient_on(handle: dict[str, Any], step_idx: int, mod: Any) -> None:
+        h_res: set[int] = handle["resident_steps"]
+        if step_idx not in h_res:
             mod.unload()
-            if cfg_stc is not None:
-                cfg_stc.close()
+            h_stc = handle["stc"]
+            if h_stc is not None:
+                h_stc.close()
             if _is_cpu_heavy(mod):
                 gc.collect()
+
+    def _ensure_loaded_primary(step_idx: int, mod: Any) -> None:
+        _ensure_loaded_on(primary_handle, step_idx, mod)
+
+    def _release_if_transient_primary(step_idx: int, mod: Any) -> None:
+        _release_if_transient_on(primary_handle, step_idx, mod)
 
     def _branch_kl_from_hidden(
         h_list: list[Any],
@@ -671,20 +714,13 @@ def measure_shaped_noise_sensitivities(
         ) -> list[float]:
             cur = branch_states
             b_params: list[list[dict[str, Any]]] = [[{} for _ in eval_seqs] for _ in cur]
-            use_primary = dev == primary_dev
-            m_cfg = cfg if use_primary else Config.from_directory(str(ref_dir))
-            m_local = model if use_primary else Model.from_config(m_cfg)
-            m_steps = m_local.fwd_modules
-            m_stc = getattr(m_cfg, "stc", None)
+            handle = _get_worker_handle(dev)
+            m_steps = handle["steps"]
             kls: list[float] = [0.0 for _ in cur]
             with torch.no_grad():
                 for si in range(start_step, logit_idx + 1):
                     mod, inst = _unpack_step(m_steps[si])
-                    if use_primary:
-                        _ensure_loaded_primary(si, mod)
-                    else:
-                        prefer_cpu = bool((getattr(mod, "caps", None) or {}).get("prefer_cpu"))
-                        _load_mod_deferred(mod, "cpu" if prefer_cpu else dev, m_stc)
+                    _ensure_loaded_on(handle, si, mod)
                     try:
                         if si == logit_idx:
                             fw_spec = _head_fast_spec(mod) if use_fast_head_kl else None
@@ -727,14 +763,7 @@ def measure_shaped_noise_sensitivities(
                                     keep_on_dev=keep_gpu,
                                 )
                     finally:
-                        if use_primary:
-                            _release_if_transient_primary(si, mod)
-                        else:
-                            mod.unload()
-                            if m_stc is not None:
-                                m_stc.close()
-                            if _is_cpu_heavy(mod):
-                                gc.collect()
+                        _release_if_transient_on(handle, si, mod)
             return kls
 
         # Pass 2: O(1)-layer streamed H_in capture, 2-pt LDLQ-shaped perturbation, and wave-split KL replay.
@@ -840,11 +869,17 @@ def measure_shaped_noise_sensitivities(
                             )
                             tail_residency_enabled = False
                             tail_residency_disabled = True
-                            for ev_idx in sorted(resident_steps):
-                                if ev_idx != step_idx:
-                                    ev_mod, _ = _unpack_step(steps[ev_idx])
-                                    ev_mod.unload()
-                            resident_steps.clear()
+                            with worker_lock:
+                                handles_snap = list(worker_handles.values())
+                            for h_obj in handles_snap:
+                                h_res: set[int] = h_obj["resident_steps"]
+                                h_steps = h_obj["steps"]
+                                is_prim = h_obj is primary_handle
+                                for ev_idx in sorted(h_res):
+                                    if not (is_prim and ev_idx == step_idx):
+                                        ev_mod, _ = _unpack_step(h_steps[ev_idx])
+                                        ev_mod.unload()
+                                h_res.clear()
                             ctrl_out_fb = _run_rows(
                                 mod,
                                 inst,
@@ -1115,14 +1150,21 @@ def measure_shaped_noise_sensitivities(
                     flush=True,
                 )
     finally:
-        for si in sorted(resident_steps):
-            with suppress(Exception):
-                ev_mod, _ = _unpack_step(steps[si])
-                ev_mod.unload()
-        resident_steps.clear()
-        if cfg_stc is not None:
-            with suppress(Exception):
-                cfg_stc.close()
+        with worker_lock:
+            all_handles = list(worker_handles.values())
+            worker_handles.clear()
+        for h_obj in all_handles:
+            h_res = h_obj["resident_steps"]
+            h_steps = h_obj["steps"]
+            h_stc = h_obj["stc"]
+            for si in sorted(h_res):
+                with suppress(Exception):
+                    ev_mod, _ = _unpack_step(h_steps[si])
+                    ev_mod.unload()
+            h_res.clear()
+            if h_stc is not None:
+                with suppress(Exception):
+                    h_stc.close()
 
     payload: dict[str, Any] = {
         "model": str(ref_dir),

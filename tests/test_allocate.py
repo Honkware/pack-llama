@@ -1309,3 +1309,194 @@ def test_measure_hout_diag_exl3_native_routing_gate_and_rms_bound(
     )
     # Without RMS normalization, 6 layers of +0.25 would grow by ~3.8x.
     assert 0.5 * rms_5 <= rms_0 <= 2.0 * rms_5
+
+
+def test_shaped_sens_reuses_secondary_worker_model_handle_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import threading
+    import types
+
+    import torch
+
+    from pack_llama.allocate.shaped_sens import measure_shaped_noise_sensitivities
+
+    torch.manual_seed(0)
+    lock = threading.Lock()
+    stats: dict[str, object] = {
+        "cfg_created": 0,
+        "model_created": 0,
+        "stc_closed": 0,
+        "models": [],
+    }
+    fail_on_sec_wave = {"armed": False, "fired": False}
+
+    class _FakeStc:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.close_count = 0
+
+        def close(self) -> None:
+            with lock:
+                self.close_count += 1
+                stats["stc_closed"] = int(stats["stc_closed"]) + 1  # type: ignore[arg-type]
+
+    class _FakeLinear:
+        def __init__(self, key: str, w: torch.Tensor, *, with_bias: bool = False) -> None:
+            self.key = key
+            self.qmap = f"qmap.{key}"
+            self.qbits_key = "bits"
+            self.inner = types.SimpleNamespace(
+                weight=w.clone(),
+                bias=torch.zeros((w.shape[1],), dtype=torch.float32) if with_bias else None,
+            )
+            self.modules: list[object] = []
+            self.caps: dict[str, object] = {}
+            self.post_scale = 1.0
+            self.pre_scale = 1.0
+            self.softcap = 0.0
+            self.load_count = 0
+            self.unload_count = 0
+            self.is_loaded = False
+
+        def load(self, dev: object) -> None:
+            self.load_count += 1
+            self.is_loaded = True
+
+        def unload(self) -> None:
+            self.unload_count += 1
+            self.is_loaded = False
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            if (
+                fail_on_sec_wave["armed"]
+                and not fail_on_sec_wave["fired"]
+                and self.key == "model.layers.2.mlp.down_proj"
+                and self.load_count >= 1
+            ):
+                # Trigger only on the secondary worker handle (model index 1).
+                models_list: list[_FakeModel] = stats["models"]  # type: ignore[assignment]
+                if len(models_list) >= 2 and self in [m for m, _ in models_list[1].fwd_modules]:
+                    fail_on_sec_wave["fired"] = True
+                    raise RuntimeError("injected wave error")
+            if "capture" in params:
+                cap = params["capture"]
+                assert isinstance(cap, dict)
+                cap[self.qmap] = {"dummy": True}
+            return x.float() @ self.inner.weight.float()
+
+    base_weights = [torch.randn((8, 8), dtype=torch.float32) * 0.1 for _ in range(4)]
+
+    class _FakeModel:
+        def __init__(self, mid: int) -> None:
+            self.mid = mid
+            layers = [
+                _FakeLinear(f"model.layers.{i}.mlp.down_proj", base_weights[i]) for i in range(3)
+            ]
+            # Set bias so _head_fast_spec returns None and _eval_wave_kls runs full forward.
+            head = _FakeLinear("lm_head", base_weights[3], with_bias=True)
+            self.fwd_modules = [(m, i) for i, m in enumerate([*layers, head])]
+            self.logit_layer_idx = 3
+
+        @classmethod
+        def from_config(cls, cfg: object) -> _FakeModel:
+            with lock:
+                mid = int(stats["model_created"])  # type: ignore[arg-type]
+                stats["model_created"] = mid + 1
+                m = cls(mid)
+                stats["models"].append(m)  # type: ignore[attr-defined]
+                return m
+
+    class _FakeConfig:
+        def __init__(self, idx: int) -> None:
+            self.stc = _FakeStc(idx)
+
+        @classmethod
+        def from_directory(cls, path: str) -> _FakeConfig:
+            with lock:
+                idx = int(stats["cfg_created"])  # type: ignore[arg-type]
+                stats["cfg_created"] = idx + 1
+                return cls(idx)
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = _FakeConfig  # type: ignore[attr-defined]
+    fake_exl3.Model = _FakeModel  # type: ignore[attr-defined]
+    fake_mods = types.ModuleType("exllamav3.modules")
+    fake_mods.Linear = _FakeLinear  # type: ignore[attr-defined]
+    fake_mods.Attention = ()  # type: ignore[attr-defined]
+    fake_mods.SlidingAttention = ()  # type: ignore[attr-defined]
+    fake_mods.GatedDeltaNet = ()  # type: ignore[attr-defined]
+    fake_mods.GatedMLP = ()  # type: ignore[attr-defined]
+    fake_mods.BlockSparseMLP = ()  # type: ignore[attr-defined]
+    fake_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
+    fake_q.finalize_capture_H = lambda h_data, qargs, _f: (True, None, None, None, None)  # type: ignore[attr-defined]
+    fake_q.get_hadamard_dt = lambda k, dev, dt, sc: torch.eye(k, device=dev, dtype=dt)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+    monkeypatch.setitem(
+        sys.modules, "exllamav3.modules.quant", types.ModuleType("exllamav3.modules.quant")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3.modules.quant.exl3_lib",
+        types.ModuleType("exllamav3.modules.quant.exl3_lib"),
+    )
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", fake_q)
+
+    # Simulate 2 CUDA devices with plenty of VRAM headroom on CPU.
+    orig_to = torch.Tensor.to
+
+    def _cpu_safe_to(self: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        new_args = list(args)
+        if new_args and isinstance(new_args[0], torch.device) and new_args[0].type == "cuda":
+            new_args[0] = torch.device("cpu")
+        elif new_args and isinstance(new_args[0], str) and new_args[0].startswith("cuda"):
+            new_args[0] = "cpu"
+        dev_kw = kwargs.get("device")
+        if isinstance(dev_kw, torch.device) and dev_kw.type == "cuda":
+            kwargs["device"] = torch.device("cpu")
+        elif isinstance(dev_kw, str) and dev_kw.startswith("cuda"):
+            kwargs["device"] = "cpu"
+        return orig_to(self, *new_args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (80 * 1024**3, 96 * 1024**3))
+    monkeypatch.setattr(torch.Tensor, "to", _cpu_safe_to)
+
+    eval_rows = [torch.randn((1, 4, 8), dtype=torch.float32)]
+    payload = measure_shaped_noise_sensitivities(tmp_path, eval_rows, devices="0,1")
+    assert len(payload["results"]) == 4
+    # Exactly 1 primary + 1 secondary handle created across all 3 replay waves.
+    assert stats["cfg_created"] == 2
+    assert stats["model_created"] == 2
+    models_done: list[_FakeModel] = stats["models"]  # type: ignore[assignment]
+    sec_mod2, _ = models_done[1].fwd_modules[2]
+    sec_head, _ = models_done[1].fwd_modules[3]
+    # Secondary tail layers stayed resident and loaded only once across waves.
+    assert sec_mod2.load_count == 1
+    assert sec_head.load_count == 1
+    # Both handles unloaded every resident layer and closed stc on exit.
+    for m_obj in models_done:
+        for mod_obj, _ in m_obj.fwd_modules:
+            assert mod_obj.is_loaded is False
+    assert int(stats["stc_closed"]) >= 2  # type: ignore[arg-type]
+
+    # Verify cleanup still runs when a wave raises on the secondary worker.
+    stats["cfg_created"] = 0
+    stats["model_created"] = 0
+    stats["stc_closed"] = 0
+    stats["models"] = []
+    fail_on_sec_wave["armed"] = True
+    fail_on_sec_wave["fired"] = False
+    with pytest.raises(RuntimeError, match="injected wave error"):
+        measure_shaped_noise_sensitivities(tmp_path, eval_rows, devices="0,1")
+    assert fail_on_sec_wave["fired"] is True
+    for m_obj in stats["models"]:  # type: ignore[attr-defined]
+        for mod_obj, _ in m_obj.fwd_modules:
+            assert mod_obj.is_loaded is False
+    assert int(stats["stc_closed"]) >= 2  # type: ignore[arg-type]
