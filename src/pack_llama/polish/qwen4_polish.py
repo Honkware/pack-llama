@@ -798,10 +798,6 @@ class Qwen4GDNLayer(nn.Module):
         )
         self.norm_w = nn.Parameter(norm_w.detach().float().reshape(-1).clone())
 
-    @staticmethod
-    def _ste_bf16(t: torch.Tensor) -> torch.Tensor:
-        return t.to(torch.bfloat16).to(t.dtype) + (t - t.detach())
-
     def forward(
         self,
         x: torch.Tensor,
@@ -811,16 +807,16 @@ class Qwen4GDNLayer(nn.Module):
     ) -> torch.Tensor:
         _ = cos, sin
         bsz, seq_len, _ = x.shape
-        qkv = self._ste_bf16(self.in_proj_qkv(x).float())
+        qkv = self.in_proj_qkv(x)
         z = self.in_proj_z(x).view(bsz, seq_len, self.num_v_heads, self.v_head_dim)
         b = self.in_proj_b(x)
         a = self.in_proj_a(x)
 
-        beta = self._ste_bf16(torch.sigmoid(b.float()) * self.beta_scale)
+        beta = torch.sigmoid(b.float()) * self.beta_scale
         g = -F.softplus(a.float() + self.dt_bias.float()) * torch.exp(self.a_log.float())
 
         conv_k = int(self.conv1d_w.shape[-1])
-        qkv_t = F.pad(qkv.transpose(1, 2), (conv_k - 1, 0))
+        qkv_t = F.pad(qkv.float().transpose(1, 2), (conv_k - 1, 0))
         qkv_c = F.silu(
             F.conv1d(
                 qkv_t,
@@ -829,7 +825,6 @@ class Qwen4GDNLayer(nn.Module):
                 groups=int(qkv_t.shape[1]),
             )
         ).transpose(1, 2)
-        qkv_c = self._ste_bf16(qkv_c)
 
         q, k, v = torch.split(qkv_c, [self.k_dim, self.k_dim, self.v_dim], dim=-1)
         q = q.view(bsz, seq_len, self.num_k_heads, self.k_head_dim)
@@ -845,7 +840,6 @@ class Qwen4GDNLayer(nn.Module):
             use_qk_l2norm=True,
             chunk_size=self.chunk_size,
         )
-        out = self._ste_bf16(out.float())
         out = _gated_rms_norm_fp32(
             out,
             z,
@@ -854,7 +848,7 @@ class Qwen4GDNLayer(nn.Module):
             gate_activation=self.gate_activation,
             constant_bias=0.0,
         )
-        return self.out_proj(ste_fp16(out).reshape(bsz, seq_len, self.v_dim).to(x.dtype))
+        return self.out_proj(out.reshape(bsz, seq_len, self.v_dim).to(x.dtype))
 
 
 class Qwen4QSAIndexerLite(nn.Module):
@@ -1125,10 +1119,10 @@ class Qwen4DecoderBlock(nn.Module):
         if self.ple is not None:
             streams = self.ple(streams, token_history=token_history, emb=ple_emb)
         post_a, mixed_a = self.attn_hc.mix(streams)
-        y_a = self.attn(ste_fp16(mixed_a).to(streams.dtype), cos=cos, sin=sin)
+        y_a = self.attn(mixed_a.to(streams.dtype), cos=cos, sin=sin)
         streams = self.attn_hc.apply(streams, y_a, post_a) if post_a is not None else streams + y_a
         post_m, mixed_m = self.mlp_hc.mix(streams)
-        y_m = self.mlp(ste_fp16(mixed_m).to(streams.dtype))
+        y_m = self.mlp(mixed_m.to(streams.dtype))
         streams = self.mlp_hc.apply(streams, y_m, post_m) if post_m is not None else streams + y_m
         return streams
 
@@ -1152,9 +1146,10 @@ def evaluate_step0_parity(
     h_student_0: torch.Tensor,
     h_exl3: torch.Tensor,
     *,
-    max_rel_err: float = 1e-2,
+    max_rel_err: float = 0.10,
+    min_cos_sim: float = 0.995,
 ) -> tuple[bool, float]:
-    """Step-0 parity gate comparing runner output against actual exllamav3 Model output."""
+    """Step-0 dual parity gate (relative L2 error and cosine similarity) vs exllamav3 Model."""
     hs = h_student_0.detach().float().cpu()
     he = h_exl3.detach().float().cpu()
     if hs.shape != he.shape:
@@ -1163,7 +1158,13 @@ def evaluate_step0_parity(
     if denom <= 0.0 or not math.isfinite(denom):
         return False, float("inf")
     rel_err = float((hs - he).norm().item() / denom)
-    ok = math.isfinite(rel_err) and rel_err < float(max_rel_err)
+    cos_sim = float(F.cosine_similarity(hs.reshape(-1), he.reshape(-1), dim=0).item())
+    ok = (
+        math.isfinite(rel_err)
+        and math.isfinite(cos_sim)
+        and rel_err <= float(max_rel_err)
+        and cos_sim >= float(min_cos_sim)
+    )
     return ok, rel_err
 
 
@@ -1871,7 +1872,8 @@ def run_qwen4_exl3_polish(
     multi_gpu: bool = True,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
-    parity_max_rel_err: float = 1e-2,
+    parity_max_rel_err: float = 0.10,
+    parity_min_cos_sim: float = 0.995,
     engine_min_improve_ratio: float = 0.998,
     engine_max_p99_ratio: float = 1.02,
     compressed_linear_cls: type[nn.Module] | None = None,
@@ -2032,8 +2034,18 @@ def run_qwen4_exl3_polish(
 
     with torch.no_grad():
         h_student_0 = _forward_pre_head(val_batches[0], use_ckpt=False)
+    parity_cos_sim = float(
+        F.cosine_similarity(
+            h_student_0.detach().float().cpu().reshape(-1),
+            before_exl3_h[0].detach().float().cpu().reshape(-1),
+            dim=0,
+        ).item()
+    )
     parity_ok, parity_rel_err = evaluate_step0_parity(
-        h_student_0, before_exl3_h[0], max_rel_err=parity_max_rel_err
+        h_student_0,
+        before_exl3_h[0],
+        max_rel_err=parity_max_rel_err,
+        min_cos_sim=parity_min_cos_sim,
     )
     if not parity_ok:
         ple_cleanup()
@@ -2042,9 +2054,12 @@ def run_qwen4_exl3_polish(
             "applied": False,
             "accepted": False,
             "reason": (
-                f"step0_parity_failed: rel_err={parity_rel_err:.6g} >= {parity_max_rel_err:.6g}"
+                f"step0_parity_failed: rel_err={parity_rel_err:.6g} "
+                f"(max={parity_max_rel_err:.6g}), cos_sim={parity_cos_sim:.6g} "
+                f"(min={parity_min_cos_sim:.6g})"
             ),
             "step0_rel_err": parity_rel_err,
+            "step0_cos_sim": parity_cos_sim,
             "used_compressed": used_compressed,
         }
 

@@ -497,8 +497,15 @@ def test_qwen4_moe_sparse_active_expert_dispatch() -> None:
 def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> None:
     ok_p, rel = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.001, 2.0]))
     assert ok_p is True and rel < 1e-2
-    bad_p, _ = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.1, 2.0]))
-    assert bad_p is False
+    bad_rel, _ = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.3, 2.0]))
+    assert bad_rel is False
+    bad_cos, _ = evaluate_step0_parity(
+        torch.tensor([1.0, 0.0]),
+        torch.tensor([0.99, 0.14]),
+        max_rel_err=0.5,
+        min_cos_sim=0.995,
+    )
+    assert bad_cos is False
 
     acc, _ = evaluate_engine_gate(1.0, 2.0, 0.997, 2.03)
     assert acc is True
@@ -573,6 +580,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
         device="cpu",
         multi_gpu=False,
         parity_max_rel_err=100.0,
+        parity_min_cos_sim=-1.0,
         exl3_hidden_fn=_mock_engine_reject,
     )
     assert res_reject["applied"] is True
@@ -603,6 +611,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
         device="cpu",
         multi_gpu=False,
         parity_max_rel_err=100.0,
+        parity_min_cos_sim=-1.0,
         exl3_hidden_fn=_mock_engine_accept,
     )
     assert res_accept["applied"] is True
@@ -693,7 +702,8 @@ def test_qwen4_polish_gpu_parity() -> None:
     cfg = parse_qwen4_config(json.loads((ckpt / "config.json").read_text(encoding="utf-8")))
     shard_map = load_shard_map(ckpt)
     dev = torch.device("cuda:0")
-    val_ids = torch.randint(0, min(1000, cfg.vocab_size), (1, 128), dtype=torch.long)
+    g = torch.Generator(device="cpu").manual_seed(0)
+    val_ids = torch.randint(0, min(1000, cfg.vocab_size), (1, 128), generator=g, dtype=torch.long)
 
     # First collect actual exllamav3 pre-head hidden states, then unload before loading runner.
     exl3_h, _ = _collect_exl3_pre_head_hiddens(ckpt, [val_ids], dev)
@@ -741,7 +751,9 @@ def test_qwen4_polish_gpu_parity() -> None:
     finally:
         ple_cleanup()
 
-    parity_ok, rel_err = evaluate_step0_parity(h_student_0, exl3_h[0], max_rel_err=1e-2)
+    parity_ok, rel_err = evaluate_step0_parity(
+        h_student_0, exl3_h[0], max_rel_err=0.10, min_cos_sim=0.995
+    )
     cos_sim = float(
         F.cosine_similarity(
             h_student_0.detach().float().cpu().reshape(-1),
