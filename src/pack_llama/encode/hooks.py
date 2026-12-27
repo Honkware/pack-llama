@@ -11,7 +11,7 @@ from typing import Any
 import torch
 
 from ..cuda_patch import PATCH_MARKER
-from ..hessian import apply_gdn_diag_damping
+from ..hessian import apply_gdn_diag_damping, compute_kronecker_coreq
 from ..specs import ArchTrait
 from .kron import (
     compute_eh14_scales_with_guards,
@@ -38,12 +38,16 @@ class Exl3HookConfig:
     enable_overflow_guard: bool = True
     enable_kron_refit: bool = True
     enable_gdn_out: bool = True
+    enable_gdn_in_guard: bool = True
     enable_sinkhorn_fisher: bool = True
     enforce_gate_up_lockstep: bool = True
     enable_sign_search: bool = True
     sign_search_trials: int = 6
     enable_cholesky_cache: bool = True
     cache_scaled_ldl: bool = True
+    enable_qep: bool = False
+    qep_alpha_attn: float = 0.5
+    qep_alpha_mlp: float = 0.15
     traits: ArchTrait = ArchTrait.NONE
     refit_rounds: int = 2
     overflow_limit: float = FP16_OVERFLOW_LIMIT
@@ -103,46 +107,174 @@ def _coerce_hout_tensor(ho: Any) -> torch.Tensor | None:
     return ho
 
 
+def _is_gdn_in_role(role_or_name: str) -> bool:
+    """Return True for GDN recurrent input projections (`in_proj_qkv`, `in_proj_z`, `gdn_in`)."""
+    r = role_or_name.strip().lower()
+    if not r:
+        return False
+    if r == "gdn_in" or "gdn_in" in r:
+        return True
+    return "in_proj_qkv" in r or "in_proj_z" in r
+
+
+def _extract_role_and_name(
+    kwargs: dict[str, Any],
+    quant_args: dict[str, Any] | None,
+    role_resolver: Callable[[str], str] | None,
+) -> tuple[str, str]:
+    """Extract normalized `(role, name)` hints from call kwargs and `quant_args`."""
+    role = str(kwargs.get("role", "") or "")
+    name = str(kwargs.get("name", "") or "")
+    if quant_args is not None:
+        if not role:
+            role = str(quant_args.get("role", "") or "")
+        if not name:
+            name = str(
+                quant_args.get("name")
+                or quant_args.get("key")
+                or quant_args.get("layer_name")
+                or ""
+            )
+    if not role and role_resolver is not None and name:
+        role = str(role_resolver(name) or "")
+    return role, name
+
+
+def _select_qep_alpha(role_or_name: str, cfg: Exl3HookConfig) -> float:
+    """Select QEP correction scaling factor for attention vs MLP/MoE roles."""
+    low = role_or_name.strip().lower()
+    if any(
+        tok in low
+        for tok in (
+            "attn",
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "qkv",
+            "gdn",
+            "linear_attn",
+            "out_proj",
+            "in_proj",
+        )
+    ):
+        return max(0.0, min(1.0, float(cfg.qep_alpha_attn)))
+    return max(0.0, min(1.0, float(cfg.qep_alpha_mlp)))
+
+
+def _maybe_apply_qep_weight(
+    weight: torch.Tensor,
+    quant_args: dict[str, Any] | None,
+    *,
+    role: str,
+    name: str,
+    is_gdn_in: bool,
+    active_cfg: Exl3HookConfig,
+    kwargs: dict[str, Any] | None = None,
+) -> tuple[torch.Tensor, dict[str, Any] | None]:
+    """Optionally apply Kronecker-CoreQ (GPTAQ/QEP) when dual `(X_q, X_bf16)` buffers exist."""
+    if not active_cfg.enable_qep or weight.ndim != 2:
+        return weight, None
+
+    qa = quant_args or {}
+    kw = kwargs or {}
+    x_q = qa.get("X_q")
+    if x_q is None:
+        x_q = qa.get("x_q", qa.get("X_q_cal"))
+    if x_q is None:
+        x_q = kw.get("X_q", kw.get("x_q", kw.get("X_q_cal")))
+
+    x_bf16 = qa.get("X_bf16")
+    if x_bf16 is None:
+        x_bf16 = qa.get("x_bf16", qa.get("X_n_cal"))
+    if x_bf16 is None:
+        x_bf16 = kw.get("X_bf16", kw.get("x_bf16", kw.get("X_n_cal")))
+
+    if not (isinstance(x_q, torch.Tensor) and isinstance(x_bf16, torch.Tensor)):
+        return weight, None
+    if x_q.shape != x_bf16.shape or x_q.shape[-1] != weight.shape[0]:
+        return weight, None
+
+    ho_raw = (
+        None if is_gdn_in else (qa.get("H_out") if qa.get("H_out") is not None else kw.get("H_out"))
+    )
+    if not is_gdn_in and ho_raw is None:
+        ho_raw = qa.get("out_hessian_diag", kw.get("out_hessian_diag"))
+    ho_t = None if is_gdn_in else _coerce_hout_tensor(ho_raw)
+    if ho_t is not None and ho_t.shape[0] != weight.shape[1]:
+        ho_t = None
+
+    sigma_reg = float(qa.get("sigma_reg", kw.get("sigma_reg", 0.025)))
+    w_corr, alpha_kl, h_qq = compute_kronecker_coreq(
+        x_q.to(device=weight.device),
+        x_bf16.to(device=weight.device),
+        weight,
+        ho_t.to(device=weight.device) if ho_t is not None else None,
+        sigma_reg=sigma_reg,
+    )
+    alpha_role = _select_qep_alpha(role or name, active_cfg)
+    w_base = weight.detach().to(torch.float32)
+    w_qep = (w_base + alpha_role * (w_corr.to(torch.float32) - w_base)).to(weight.dtype)
+    return w_qep, {"alpha_kl": float(alpha_kl), "alpha_role": alpha_role, "h_qq": h_qq}
+
+
 def _record_su_meta(
     su_t: torch.Tensor,
     quant_args: dict[str, Any],
     *,
     k_dim: int,
     n_dim: int,
+    force_h_out_none: bool = False,
 ) -> None:
     """Stash per-tensor H_out / out_hessian_diag / x_max_abs keyed by su data_ptr for batched refit."""
-    h_out = _coerce_hout_tensor(quant_args.get("H_out"))
-    ho_diag = _coerce_hout_tensor(quant_args.get("out_hessian_diag"))
-    if h_out is None and ho_diag is None:
-        h_out = _coerce_hout_tensor(getattr(_TLS, "H_out", None))
     x_max = quant_args.get("x_max_abs")
-    if h_out is None and ho_diag is None:
-        return
-    store: dict[int, tuple[Any, Any, Any, int, int]] | None = getattr(_TLS, "su_meta", None)
+    if force_h_out_none:
+        h_out = None
+        ho_diag = None
+    else:
+        h_out = _coerce_hout_tensor(quant_args.get("H_out"))
+        ho_diag = _coerce_hout_tensor(quant_args.get("out_hessian_diag"))
+        if h_out is None and ho_diag is None:
+            h_out = _coerce_hout_tensor(getattr(_TLS, "H_out", None))
+        if h_out is None and ho_diag is None and x_max is None:
+            return
+    store: dict[int, tuple[Any, Any, Any, int, int, bool]] | None = getattr(_TLS, "su_meta", None)
     if store is None:
         store = {}
         _TLS.su_meta = store
     ptr = int(su_t.data_ptr())
     store.pop(ptr, None)
-    store[ptr] = (h_out, ho_diag, x_max, int(k_dim), int(n_dim))
+    store[ptr] = (h_out, ho_diag, x_max, int(k_dim), int(n_dim), bool(force_h_out_none))
     while len(store) > 32768:
         oldest = next(iter(store))
         store.pop(oldest, None)
 
 
-def _pop_su_meta(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[Any, Any]:
-    """Pop matching (ho, x_max_abs) for su_t if recorded by _wrapped_regularize."""
-    store: dict[int, tuple[Any, Any, Any, int, int]] | None = getattr(_TLS, "su_meta", None)
+def _pop_su_meta_ex(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[bool, Any, Any, bool]:
+    """Pop matching `(found, ho, x_max_abs, force_h_out_none)` for `su_t`."""
+    store: dict[int, tuple[Any, ...]] | None = getattr(_TLS, "su_meta", None)
     if not store:
-        return None, None
+        return False, None, None, False
     rec = store.pop(int(su_t.data_ptr()), None)
     if rec is None:
-        return None, None
-    h_out, ho_diag, x_max, rec_k, rec_n = rec
+        return False, None, None, False
+    if len(rec) >= 6:
+        h_out, ho_diag, x_max, rec_k, rec_n, force_none = rec[:6]
+    else:
+        h_out, ho_diag, x_max, rec_k, rec_n = rec
+        force_none = False
     if rec_k != int(k_dim) or rec_n != int(n_dim):
-        return None, None
+        return False, None, None, False
+    if force_none:
+        return True, None, x_max, True
     ho = h_out if h_out is not None else ho_diag
-    return _coerce_hout_tensor(ho), x_max
+    return True, _coerce_hout_tensor(ho), x_max, False
+
+
+def _pop_su_meta(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[Any, Any]:
+    """Pop matching (ho, x_max_abs) for su_t if recorded by _wrapped_regularize."""
+    _found, ho, x_max, _force_none = _pop_su_meta_ex(su_t, k_dim, n_dim)
+    return ho, x_max
 
 
 def _try_kron_refit_single(
@@ -157,9 +289,11 @@ def _try_kron_refit_single(
     rounds: int,
     active_cfg: Exl3HookConfig,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
-    """Try multiplicative Kronecker FP16 scale refit on one tensor; return None on skip/no-gain."""
+    """Try multiplicative Kronecker FP16 scale refit on one tensor; `ho=None` uses `H_out = I`."""
+    if w_t.numel() * 4 > 1_500_000_000:
+        return None
     ho_t = _coerce_hout_tensor(ho)
-    if ho_t is None or ho_t.shape[0] != w_t.shape[1] or w_t.numel() * 4 > 1_500_000_000:
+    if ho_t is not None and ho_t.shape[0] != w_t.shape[1]:
         return None
     ho = ho_t
     k_dim, n_dim = w_t.shape
@@ -286,10 +420,6 @@ def install_exl3_hooks(
 
             def _wrapped_regularize(*args: Any, **kwargs: Any) -> Any:
                 active_cfg: Exl3HookConfig = entry["config"]
-                role = str(kwargs.get("role", ""))
-                if not role and role_resolver is not None and "name" in kwargs:
-                    role = role_resolver(str(kwargs["name"]))
-
                 # Real stock exllamav3 v1.7.5 positional signature:
                 # regularize(weight, su, sv, quant_args, verbose, H_diag, pb, skip_g_scale=False, q_fallback=False)
                 is_pos_exl3 = (
@@ -298,16 +428,45 @@ def install_exl3_hooks(
                     and isinstance(args[3], dict)
                     and isinstance(args[5], torch.Tensor)
                 )
+                qa_hint = args[3] if is_pos_exl3 else None
+                role, mod_name = _extract_role_and_name(kwargs, qa_hint, role_resolver)
+                is_gdn_in = active_cfg.enable_gdn_in_guard and (
+                    _is_gdn_in_role(role) or _is_gdn_in_role(mod_name)
+                )
+
                 if is_pos_exl3:
                     weight = args[0]
                     su_in = args[1]
                     sv_in = args[2]
                     quant_args = args[3]
-                    if quant_args.get("out_hessian_diag") is not None:
+
+                    if active_cfg.enable_qep:
+                        weight, qep_meta = _maybe_apply_qep_weight(
+                            weight,
+                            quant_args,
+                            role=role,
+                            name=mod_name,
+                            is_gdn_in=is_gdn_in,
+                            active_cfg=active_cfg,
+                            kwargs=kwargs,
+                        )
+                        if qep_meta is not None:
+                            args = (weight, *args[1:])
+                            entry["calls"]["qep_coreq"] = entry["calls"].get("qep_coreq", 0) + 1
+
+                    if is_gdn_in:
+                        # Skip off-diagonal 2-sided hout on GDN recurrent inputs while preserving
+                        # online scaled_hessian + H_out=I Kronecker refit.
+                        _TLS.out_hessian_diag = None
+                        _TLS.H_out = None
+                        if quant_args.get("x_max_abs") is not None:
+                            _TLS.x_max_abs = quant_args.get("x_max_abs")
+                        entry["calls"]["gdn_in_guarded"] = (
+                            entry["calls"].get("gdn_in_guarded", 0) + 1
+                        )
+                    else:
                         _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
-                    if quant_args.get("H_out") is not None:
                         _TLS.H_out = quant_args.get("H_out")
-                    if quant_args.get("x_max_abs") is not None:
                         _TLS.x_max_abs = quant_args.get("x_max_abs")
 
                     had_k = int(getattr(mod, "had_k", 128))
@@ -339,7 +498,7 @@ def install_exl3_hooks(
                             su_in = su_cand
                         sv_in = sv_cand
                         # Propagate sign-searched su_in/sv_in even if falling through to orig_regularize.
-                        args = (args[0], su_in, sv_in, *args[3:])
+                        args = (weight, su_in, sv_in, *args[3:])
                         entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
 
                 if (
@@ -533,6 +692,7 @@ def install_exl3_hooks(
                             quant_args,
                             k_dim=weight.shape[0],
                             n_dim=weight.shape[1],
+                            force_h_out_none=is_gdn_in,
                         )
                         entry["calls"]["regularize_eh14"] += 1
                         return apply_out_scales, weight, g_scale, su, sv
@@ -553,11 +713,26 @@ def install_exl3_hooks(
                     and "su_sign" in kwargs
                     and "sv_sign" in kwargs
                 ):
+                    w_kw = kwargs["W"]
+                    if active_cfg.enable_qep:
+                        w_kw, qep_meta_kw = _maybe_apply_qep_weight(
+                            w_kw,
+                            None,
+                            role=role,
+                            name=mod_name,
+                            is_gdn_in=is_gdn_in,
+                            active_cfg=active_cfg,
+                            kwargs=kwargs,
+                        )
+                        if qep_meta_kw is not None:
+                            kwargs["W"] = w_kw
+                            entry["calls"]["qep_coreq"] = entry["calls"].get("qep_coreq", 0) + 1
+                    ho_kw = None if is_gdn_in else kwargs.get("H_out")
                     x_max = kwargs.get("x_max_abs") if active_cfg.enable_overflow_guard else None
                     su, sv, meta = compute_eh14_scales_with_guards(
-                        kwargs["W"],
+                        w_kw,
                         kwargs["H"],
-                        kwargs.get("H_out"),
+                        ho_kw,
                         kwargs["su_sign"],
                         kwargs["sv_sign"],
                         kwargs.get("had_r_fn"),
@@ -585,6 +760,7 @@ def install_exl3_hooks(
                         args[3],
                         k_dim=args[0].shape[0],
                         n_dim=args[0].shape[1],
+                        force_h_out_none=is_gdn_in,
                     )
                 if (
                     active_cfg.enable_overflow_guard
@@ -616,15 +792,20 @@ def install_exl3_hooks(
 
             def _wrapped_refit_scales(*args: Any, **kwargs: Any) -> Any:
                 active_cfg: Exl3HookConfig = entry["config"]
+                rf_role, rf_name = _extract_role_and_name(kwargs, None, role_resolver)
+                rf_gdn_in = active_cfg.enable_gdn_in_guard and (
+                    _is_gdn_in_role(rf_role) or _is_gdn_in_role(rf_name)
+                )
                 if active_cfg.enable_kron_refit and all(
                     k in kwargs for k in ("W_tgt", "Q", "H_in", "su", "sv")
                 ):
                     entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
+                    ho_kw = None if rf_gdn_in else kwargs.get("H_out")
                     return refit_scales_kronecker_fp16(
                         kwargs["W_tgt"],
                         kwargs["Q"],
                         kwargs["H_in"],
-                        kwargs.get("H_out"),
+                        ho_kw,
                         kwargs["su"],
                         kwargs["sv"],
                         rounds=int(kwargs.get("rounds", active_cfg.refit_rounds)),
@@ -648,32 +829,48 @@ def install_exl3_hooks(
                     and isinstance(args[4], torch.Tensor)
                 ):
                     w_t, q_t, h_t, su_t, sv_t = args[0], args[1], args[2], args[3], args[4]
-                    ho_meta, xm_meta = _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
-                    ho_eff = ho_meta if ho_meta is not None else ho
+                    _found, ho_meta, xm_meta, force_none = _pop_su_meta_ex(
+                        su_t, w_t.shape[0], w_t.shape[1]
+                    )
+                    if rf_gdn_in or force_none:
+                        ho_eff: Any = None
+                    else:
+                        ho_eff = ho_meta if ho_meta is not None else ho
+                        ho_chk = _coerce_hout_tensor(ho_eff)
+                        if (
+                            ho_meta is None
+                            and ho_chk is not None
+                            and ho_chk.shape[0] != w_t.shape[1]
+                        ):
+                            # Ignore stale TLS H_out from a differently shaped layer; run H_out = I.
+                            ho_eff = None
                     xm_eff = xm_meta if xm_meta is not None else x_max_tls
-                    if ho_eff is not None:
-                        rounds = (
-                            int(args[5])
-                            if len(args) >= 6
-                            else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                    rounds = (
+                        int(args[5])
+                        if len(args) >= 6
+                        else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                    )
+                    kron_res = _try_kron_refit_single(
+                        w_t,
+                        q_t,
+                        h_t,
+                        su_t,
+                        sv_t,
+                        ho_eff,
+                        xm_eff,
+                        rounds=rounds,
+                        active_cfg=active_cfg,
+                    )
+                    if kron_res is not None:
+                        entry["calls"]["kron_refit_pos"] = (
+                            entry["calls"].get("kron_refit_pos", 0) + 1
                         )
-                        kron_res = _try_kron_refit_single(
-                            w_t,
-                            q_t,
-                            h_t,
-                            su_t,
-                            sv_t,
-                            ho_eff,
-                            xm_eff,
-                            rounds=rounds,
-                            active_cfg=active_cfg,
-                        )
-                        if kron_res is not None:
-                            entry["calls"]["kron_refit_pos"] = (
-                                entry["calls"].get("kron_refit_pos", 0) + 1
+                        entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
+                        if ho_eff is None:
+                            entry["calls"]["kron_refit_identity"] = (
+                                entry["calls"].get("kron_refit_identity", 0) + 1
                             )
-                            entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
-                            return kron_res
+                        return kron_res
                 return orig_refit(*args, **kwargs)
 
             mod.refit_scales = _wrapped_refit_scales
@@ -714,7 +911,7 @@ def install_exl3_hooks(
                 n_tot = len(w_list)
 
                 kron_1d_groups: dict[tuple[Any, ...], list[tuple[int, torch.Tensor, Any]]] = {}
-                kron_single: list[tuple[int, torch.Tensor, Any]] = []
+                kron_single: list[tuple[int, Any, Any]] = []
                 plain_idx: list[int] = []
 
                 for idx in range(n_tot):
@@ -726,7 +923,13 @@ def install_exl3_hooks(
                     if not all(isinstance(t, torch.Tensor) for t in (w_t, q_t, su_t, sv_t, h_t)):
                         plain_idx.append(idx)
                         continue
-                    ho_i, x_max_i = _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
+                    _found, ho_i, x_max_i, force_none = _pop_su_meta_ex(
+                        su_t, w_t.shape[0], w_t.shape[1]
+                    )
+                    if force_none and w_t.numel() * 4 <= 1_500_000_000:
+                        # GDN recurrent input projection: apply H_out = I Kronecker refit.
+                        kron_single.append((idx, None, x_max_i))
+                        continue
                     if (
                         not isinstance(ho_i, torch.Tensor)
                         or ho_i.shape[0] != w_t.shape[1]

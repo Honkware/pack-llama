@@ -220,6 +220,765 @@ def _import_yaqa_hessians() -> Any:
             ) from exc
 
 
+def is_gdn_recurrent_in_key(name: str) -> bool:
+    """Return True for GDN recurrent input projections that must not get 2-sided hout.
+
+    Matches `linear_attn.in_proj_qkv`, `linear_attn.in_proj_z`, and role `gdn_in`.
+    Leaves `linear_attn.out_proj` (`gdn_out`) and all other projections unguarded.
+    """
+    low = name.strip().lower()
+    if low == "gdn_in" or ".gdn_in" in low:
+        return True
+    if "linear_attn." in low or "gdn" in low:
+        for tok in ("in_proj_qkv", "in_proj_z"):
+            if (
+                low.endswith(tok)
+                or f".{tok}." in low
+                or low.endswith(f"{tok}.weight")
+                or low.endswith(f"{tok}.safetensors")
+            ):
+                return True
+    return False
+
+
+def _is_routed_moe_expert_key(name: str) -> bool:
+    """Return True for routed MoE expert gate/up/down projections handled by collect_routed_moe_hout."""
+    low = name.strip().lower()
+    if ".experts." not in low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            ".down_proj",
+            ".gate_proj",
+            ".up_proj",
+            ".gate_up_proj",
+            ".w1",
+            ".w2",
+            ".w3",
+        )
+    )
+
+
+def _extract_layer_idx_and_prefix(name: str) -> tuple[str, int] | None:
+    """Extract `(key_prefix, layer_idx)` from a module/key containing `.layers.{L}.`."""
+    import re
+
+    m = re.search(r"^(.*?)\.layers\.(\d+)\.", name)
+    if m is None:
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst: Path) -> None:
+    """Atomically write safetensors dict to `dst`."""
+    from safetensors.torch import save_file
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f"{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        save_file(tensors, str(tmp))
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def _replace_relative_symlink(dst: Path, target_name: str) -> None:
+    """Create or replace a relative symlink `dst -> target_name`."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.linktmp"
+    try:
+        os.symlink(target_name, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        raise
+
+
+def _init_moe_accum_state(
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    *,
+    expert_gateup_full_hout: bool = False,
+) -> dict[str, Any]:
+    """Allocate CPU FP32 accumulation state for one MoE layer's routed expert H_out."""
+    full_gu = bool(expert_gateup_full_hout and intermediate_size <= 512)
+    state: dict[str, Any] = {
+        "num_experts": int(num_experts),
+        "hidden_size": int(hidden_size),
+        "intermediate_size": int(intermediate_size),
+        "full_gateup": full_gu,
+        "down_packed": torch.zeros(
+            (hidden_size * (hidden_size + 1) // 2,), dtype=torch.float32, device="cpu"
+        ),
+        "down_diag": torch.zeros((hidden_size,), dtype=torch.float32, device="cpu"),
+        "down_tokens": 0,
+        "gate_diag": torch.zeros(
+            (num_experts, intermediate_size), dtype=torch.float32, device="cpu"
+        ),
+        "up_diag": torch.zeros((num_experts, intermediate_size), dtype=torch.float32, device="cpu"),
+        "counts": torch.zeros((num_experts,), dtype=torch.long, device="cpu"),
+        "gate_hout": None,
+        "up_hout": None,
+    }
+    if full_gu:
+        state["gate_hout"] = torch.zeros(
+            (num_experts, intermediate_size, intermediate_size),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        state["up_hout"] = torch.zeros(
+            (num_experts, intermediate_size, intermediate_size),
+            dtype=torch.float32,
+            device="cpu",
+        )
+    return state
+
+
+def _get_expert_matrix(
+    weights: list[torch.Tensor] | torch.Tensor, expert_idx: int, *, layout: str
+) -> torch.Tensor:
+    """Extract expert `expert_idx` weight matrix oriented as `[hidden_size, intermediate_size]` for down or `[intermediate_size, hidden_size]` for gate/up."""
+    w = weights[expert_idx]
+    if w.ndim != 2:
+        raise ValueError(
+            f"Expected 2D expert weight matrix for expert {expert_idx}, got {tuple(w.shape)}"
+        )
+    return w.T if layout == "in_out" else w
+
+
+def _finalize_moe_accum_state(
+    out_dir: str | Path,
+    layer_idx: int,
+    key_prefix: str,
+    state: dict[str, Any],
+    *,
+    shrink_tau: float = 32.0,
+    save_workers: int = 4,
+) -> dict[str, Any]:
+    """Finalize one MoE layer's accumulated H_out, write shared down file + symlinks + expert gate/up files."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    num_experts = int(state["num_experts"])
+    m_dim = int(state["intermediate_size"])
+    full_gu = bool(state["full_gateup"])
+
+    down_toks = max(1, int(state["down_tokens"]))
+    shared_name = f"_shared_layer_{int(layer_idx)}_experts_down.safetensors"
+    shared_path = out_path / shared_name
+    down_packed = (state["down_packed"] / float(down_toks)).contiguous()
+    down_diag = (state["down_diag"] / float(down_toks)).contiguous()
+    _atomic_save_safetensors({"hout": down_packed, "hout_diag": down_diag}, shared_path)
+
+    prefix = key_prefix.rstrip(".")
+    symlinks: list[Path] = []
+    for e in range(num_experts):
+        link_path = (
+            out_path / f"{prefix}.layers.{int(layer_idx)}.mlp.experts.{e}.down_proj.safetensors"
+        )
+        _replace_relative_symlink(link_path, shared_name)
+        symlinks.append(link_path)
+
+    counts = state["counts"].to(torch.float32)
+    tot_cnt = float(counts.sum().item())
+    gate_sum = state["gate_diag"]
+    up_sum = state["up_diag"]
+    if tot_cnt > 0.0:
+        layer_mean_gate = gate_sum.sum(dim=0) / tot_cnt
+        layer_mean_up = up_sum.sum(dim=0) / tot_cnt
+    else:
+        layer_mean_gate = torch.ones((m_dim,), dtype=torch.float32)
+        layer_mean_up = torch.ones((m_dim,), dtype=torch.float32)
+
+    g_floor = max(1e-12, float(layer_mean_gate.mean().item()) * 1e-6)
+    u_floor = max(1e-12, float(layer_mean_up.mean().item()) * 1e-6)
+    layer_mean_gate = layer_mean_gate.clamp(min=g_floor)
+    layer_mean_up = layer_mean_up.clamp(min=u_floor)
+    tau = max(0.0, float(shrink_tau))
+
+    def _save_expert_gu(e: int) -> tuple[str, str]:
+        cnt_e = float(counts[e].item())
+        lam = cnt_e / (cnt_e + tau) if (cnt_e + tau) > 0.0 else 0.0
+        denom = max(1.0, cnt_e)
+
+        raw_g = (gate_sum[e] / denom) if cnt_e > 0.0 else torch.zeros_like(layer_mean_gate)
+        raw_u = (up_sum[e] / denom) if cnt_e > 0.0 else torch.zeros_like(layer_mean_up)
+        d_gate = (lam * raw_g + (1.0 - lam) * layer_mean_gate).clamp(min=g_floor).contiguous()
+        d_up = (lam * raw_u + (1.0 - lam) * layer_mean_up).clamp(min=u_floor).contiguous()
+
+        g_tensors: dict[str, torch.Tensor] = {"hout_diag": d_gate}
+        u_tensors: dict[str, torch.Tensor] = {"hout_diag": d_up}
+        if full_gu and state["gate_hout"] is not None and state["up_hout"] is not None:
+            hg_raw = (
+                state["gate_hout"][e] / denom
+                if cnt_e > 0.0
+                else torch.zeros((m_dim, m_dim), dtype=torch.float32)
+            )
+            hu_raw = (
+                state["up_hout"][e] / denom
+                if cnt_e > 0.0
+                else torch.zeros((m_dim, m_dim), dtype=torch.float32)
+            )
+            hg = lam * hg_raw + (1.0 - lam) * torch.diag(layer_mean_gate)
+            hu = lam * hu_raw + (1.0 - lam) * torch.diag(layer_mean_up)
+            hg = 0.5 * (hg + hg.T)
+            hu = 0.5 * (hu + hu.T)
+            hg.diagonal().clamp_(min=g_floor)
+            hu.diagonal().clamp_(min=u_floor)
+            g_tensors["hout"] = pack_sym_gpu(hg.contiguous())
+            g_tensors["hout_diag"] = hg.diagonal().contiguous()
+            u_tensors["hout"] = pack_sym_gpu(hu.contiguous())
+            u_tensors["hout_diag"] = hu.diagonal().contiguous()
+
+        g_path = (
+            out_path / f"{prefix}.layers.{int(layer_idx)}.mlp.experts.{e}.gate_proj.safetensors"
+        )
+        u_path = out_path / f"{prefix}.layers.{int(layer_idx)}.mlp.experts.{e}.up_proj.safetensors"
+        _atomic_save_safetensors(g_tensors, g_path)
+        _atomic_save_safetensors(u_tensors, u_path)
+        return str(g_path), str(u_path)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(save_workers))) as pool:
+        saved_gu = list(pool.map(_save_expert_gu, range(num_experts)))
+
+    return {
+        "shared_down_path": str(shared_path),
+        "down_symlinks": [str(p) for p in symlinks],
+        "gate_paths": [g for g, _u in saved_gu],
+        "up_paths": [u for _g, u in saved_gu],
+        "expert_counts": state["counts"].tolist(),
+        "down_tokens": int(state["down_tokens"]),
+        "full_gateup": full_gu,
+    }
+
+
+def collect_routed_moe_hout(
+    out_dir: str | Path,
+    layer_idx: int,
+    *,
+    key_prefix: str,
+    g_mlp: torch.Tensor,
+    num_experts: int,
+    intermediate_size: int,
+    x_mlp: torch.Tensor | None = None,
+    topk_idx: torch.Tensor | None = None,
+    topk_weights: torch.Tensor | None = None,
+    down_weights: list[torch.Tensor] | torch.Tensor | None = None,
+    gate_weights: list[torch.Tensor] | torch.Tensor | None = None,
+    up_weights: list[torch.Tensor] | torch.Tensor | None = None,
+    expert_gateup_full_hout: bool = False,
+    shrink_tau: float = 32.0,
+    accum_state: dict[str, Any] | None = None,
+    finalize: bool = True,
+    save_workers: int = 4,
+    weight_layout: str = "out_in",
+) -> dict[str, Any]:
+    """Accumulate and optionally save routed MoE expert H_out for one decoder layer.
+
+    1. Accumulates layer-level `D x D` packed upper-triangular `hout` + `hout_diag` from
+       `g_mlp` into `_shared_layer_{layer_idx}_experts_down.safetensors`, and symlinks
+       `<key_prefix>.layers.{layer_idx}.mlp.experts.{e}.down_proj.safetensors` to it.
+    2. Pulls `g_mlp` back through `down_weights` and the exact SwiGLU derivative on routed
+       tokens to compute per-expert `hout_diag` (and packed `M x M` `hout` when
+       `expert_gateup_full_hout=True` and `intermediate_size <= 512`) for `gate_proj` and
+       `up_proj`, shrunk toward the layer-mean diagonal so zero experts are rank-deficient.
+    """
+    if weight_layout not in ("out_in", "in_out"):
+        raise ValueError(f"weight_layout must be 'out_in' or 'in_out', got {weight_layout!r}")
+    g2 = g_mlp.detach().reshape(-1, int(g_mlp.shape[-1]))
+    n_tok, hidden_size = int(g2.shape[0]), int(g2.shape[1])
+    if num_experts <= 0 or intermediate_size <= 0:
+        raise ValueError(
+            f"num_experts ({num_experts}) and intermediate_size ({intermediate_size}) must be positive"
+        )
+
+    state = (
+        accum_state
+        if accum_state is not None
+        else _init_moe_accum_state(
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            expert_gateup_full_hout=expert_gateup_full_hout,
+        )
+    )
+    full_gu = bool(state["full_gateup"])
+
+    # Accumulate shared layer-level D x D H_out for all routed experts' down_proj.
+    if n_tok > 0:
+        dev = g2.device
+        g_f32 = g2.float()
+        if dev.type == "cuda":
+            mat = torch.zeros((hidden_size, hidden_size), dtype=torch.float32, device=dev)
+            syrk_upper_cublas_add_(g_f32, mat)
+            packed_delta = pack_sym_gpu(mat).cpu()
+            diag_delta = mat.diagonal().contiguous().cpu()
+            del mat
+        else:
+            mat = g_f32.T @ g_f32
+            packed_delta = pack_sym_gpu(mat)
+            diag_delta = mat.diagonal().contiguous()
+            del mat
+        state["down_packed"].add_(packed_delta)
+        state["down_diag"].add_(diag_delta)
+        state["down_tokens"] += n_tok
+
+    # Compute SwiGLU pullback for routed experts' gate_proj and up_proj.
+    if n_tok > 0 and down_weights is not None:
+        if x_mlp is not None and topk_idx is not None:
+            x2 = x_mlp.detach().reshape(-1, int(x_mlp.shape[-1]))
+            if int(x2.shape[0]) != n_tok:
+                raise ValueError(
+                    f"x_mlp token count ({x2.shape[0]}) != g_mlp token count ({n_tok})"
+                )
+            tk = topk_idx.detach().reshape(n_tok, -1).to(dtype=torch.long)
+            tw = (
+                topk_weights.detach().reshape(n_tok, -1).to(dtype=torch.float32)
+                if topk_weights is not None
+                else torch.ones_like(tk, dtype=torch.float32)
+            )
+            compute_dev = g2.device
+            g_dev = g2.to(device=compute_dev, dtype=torch.float32)
+            x_dev = x2.to(device=compute_dev, dtype=torch.float32)
+            tk_cpu = tk.cpu()
+            tw_dev = tw.to(device=compute_dev, dtype=torch.float32)
+
+            for e in range(num_experts):
+                tok_idx, slot_idx = torch.nonzero(tk_cpu == e, as_tuple=True)
+                n_e = int(tok_idx.numel())
+                if n_e == 0:
+                    continue
+                t_dev = tok_idx.to(device=compute_dev)
+                s_dev = slot_idx.to(device=compute_dev)
+                g_e = g_dev.index_select(0, t_dev)
+                r_e = tw_dev[t_dev, s_dev].unsqueeze(-1)
+                w_down = _get_expert_matrix(down_weights, e, layout=weight_layout).to(
+                    device=compute_dev, dtype=torch.float32
+                )
+                g_h = r_e * (g_e @ w_down)
+
+                if gate_weights is not None and up_weights is not None:
+                    x_e = x_dev.index_select(0, t_dev)
+                    w_gate = _get_expert_matrix(gate_weights, e, layout=weight_layout).to(
+                        device=compute_dev, dtype=torch.float32
+                    )
+                    w_up = _get_expert_matrix(up_weights, e, layout=weight_layout).to(
+                        device=compute_dev, dtype=torch.float32
+                    )
+                    u_e = x_e @ w_gate.T
+                    v_e = x_e @ w_up.T
+                    sig = torch.sigmoid(u_e)
+                    silu_u = u_e * sig
+                    silu_prime = sig * (1.0 + u_e * (1.0 - sig))
+                    g_gate = g_h * silu_prime * v_e
+                    g_up = g_h * silu_u
+                else:
+                    g_gate = g_h
+                    g_up = g_h
+
+                state["gate_diag"][e].add_(g_gate.square().sum(dim=0).cpu())
+                state["up_diag"][e].add_(g_up.square().sum(dim=0).cpu())
+                state["counts"][e] += n_e
+                if full_gu and state["gate_hout"] is not None and state["up_hout"] is not None:
+                    state["gate_hout"][e].add_((g_gate.T @ g_gate).cpu())
+                    state["up_hout"][e].add_((g_up.T @ g_up).cpu())
+        else:
+            # Fallback when routing/input activations are unavailable: direct down_proj pullback.
+            compute_dev = g2.device
+            g_dev = g2.to(device=compute_dev, dtype=torch.float32)
+            for e in range(num_experts):
+                w_down = _get_expert_matrix(down_weights, e, layout=weight_layout).to(
+                    device=compute_dev, dtype=torch.float32
+                )
+                g_h = g_dev @ w_down
+                state["gate_diag"][e].add_(g_h.square().sum(dim=0).cpu())
+                state["up_diag"][e].add_(g_h.square().sum(dim=0).cpu())
+                state["counts"][e] += n_tok
+                if full_gu and state["gate_hout"] is not None and state["up_hout"] is not None:
+                    hh = (g_h.T @ g_h).cpu()
+                    state["gate_hout"][e].add_(hh)
+                    state["up_hout"][e].add_(hh)
+
+    if not finalize:
+        return {"state": state}
+
+    result = _finalize_moe_accum_state(
+        out_dir,
+        layer_idx,
+        key_prefix,
+        state,
+        shrink_tau=shrink_tau,
+        save_workers=save_workers,
+    )
+    result["state"] = state
+    return result
+
+
+def _discover_hf_moe_blocks(
+    model: Any, *, key_prefix: str | None = None
+) -> list[tuple[str, int, Any]]:
+    """Find MoE `mlp` blocks inside a PyTorch/HF causal LM or VLM."""
+    skip_tokens = ("visual", "vision", "mtp", "audio")
+    found: list[tuple[str, int, Any]] = []
+    for name, mod in model.named_modules():
+        if not name.endswith(".mlp"):
+            continue
+        low = name.lower()
+        if any(tok in low for tok in skip_tokens):
+            continue
+        has_experts = hasattr(mod, "experts") or (
+            hasattr(mod, "gates") and hasattr(mod, "ups") and hasattr(mod, "downs")
+        )
+        has_router = hasattr(mod, "gate") or hasattr(mod, "router") or hasattr(mod, "routing_gate")
+        if not (has_experts and has_router):
+            continue
+        parsed = _extract_layer_idx_and_prefix(name)
+        if parsed is None:
+            continue
+        inferred_prefix, layer_idx = parsed
+        eff_prefix = key_prefix if key_prefix is not None else inferred_prefix
+        found.append((eff_prefix, layer_idx, mod))
+    found.sort(key=lambda item: item[1])
+    return found
+
+
+def _extract_hf_moe_expert_tensors(
+    mlp: Any,
+) -> tuple[
+    int,
+    int,
+    str,
+    list[torch.Tensor] | torch.Tensor | None,
+    list[torch.Tensor] | torch.Tensor | None,
+    list[torch.Tensor] | torch.Tensor | None,
+]:
+    """Extract `(num_experts, intermediate_size, layout, down, gate, up)` from an HF or EXL3 MoE MLP."""
+    if hasattr(mlp, "downs") and hasattr(mlp, "gates") and hasattr(mlp, "ups"):
+        downs = list(mlp.downs)
+        gates = list(mlp.gates)
+        ups = list(mlp.ups)
+        n_exp = len(downs)
+        if n_exp == 0:
+            return 0, 0, "in_out", None, None, None
+
+        def _lin_w(m: Any) -> torch.Tensor:
+            inner = getattr(m, "inner", None)
+            if inner is not None and isinstance(getattr(inner, "weight", None), torch.Tensor):
+                return inner.weight
+            w = getattr(m, "weight", None)
+            if isinstance(w, torch.Tensor):
+                return w
+            raise RuntimeError(f"Unsupported exllamav3 MoE linear submodule: {type(m).__name__}")
+
+        dw = [_lin_w(m) for m in downs]
+        gw = [_lin_w(m) for m in gates]
+        uw = [_lin_w(m) for m in ups]
+        # EXL3 Linear stores weight as [in_features, out_features] => down is [M, D].
+        inter = int(dw[0].shape[0])
+        return n_exp, inter, "in_out", dw, gw, uw
+
+    experts = getattr(mlp, "experts", None)
+    if isinstance(experts, torch.nn.ModuleList) and len(experts) > 0:
+        n_exp = len(experts)
+        dw = [e.down_proj.weight for e in experts]
+        gw = [e.gate_proj.weight for e in experts]
+        uw = [e.up_proj.weight for e in experts]
+        inter = int(dw[0].shape[1])
+        return n_exp, inter, "out_in", dw, gw, uw
+
+    if experts is not None and hasattr(experts, "down_proj"):
+        dp = getattr(experts.down_proj, "weight", experts.down_proj)
+        if isinstance(dp, torch.Tensor) and dp.ndim == 3:
+            n_exp = int(dp.shape[0])
+            inter = int(dp.shape[2])
+            gw_t: torch.Tensor | None = None
+            uw_t: torch.Tensor | None = None
+            if hasattr(experts, "gate_proj") and hasattr(experts, "up_proj"):
+                gp = getattr(experts.gate_proj, "weight", experts.gate_proj)
+                up = getattr(experts.up_proj, "weight", experts.up_proj)
+                if isinstance(gp, torch.Tensor) and isinstance(up, torch.Tensor):
+                    gw_t, uw_t = gp, up
+            elif hasattr(experts, "gate_up_proj"):
+                gup = getattr(experts.gate_up_proj, "weight", experts.gate_up_proj)
+                if isinstance(gup, torch.Tensor) and gup.ndim == 3 and gup.shape[1] == 2 * inter:
+                    gw_t = gup[:, :inter, :]
+                    uw_t = gup[:, inter:, :]
+            return n_exp, inter, "out_in", dp, gw_t, uw_t
+
+    return 0, 0, "out_in", None, None, None
+
+
+def _compute_moe_routing(
+    mlp: Any,
+    x_mlp: torch.Tensor,
+    num_experts: int,
+    *,
+    default_top_k: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute `(topk_idx, topk_weights)` from an MoE module's router on `x_mlp`."""
+    router = (
+        getattr(mlp, "gate", None)
+        or getattr(mlp, "router", None)
+        or getattr(mlp, "routing_gate", None)
+    )
+    if router is None:
+        return None
+    x2 = x_mlp.detach().reshape(-1, int(x_mlp.shape[-1]))
+    w_r: torch.Tensor | None = None
+    b_r: torch.Tensor | None = None
+    if isinstance(router, torch.nn.Linear):
+        w_r = router.weight.detach()
+        b_r = router.bias.detach() if router.bias is not None else None
+        logits = torch.nn.functional.linear(
+            x2.to(device=w_r.device, dtype=torch.float32),
+            w_r.float(),
+            b_r.float() if b_r is not None else None,
+        )
+    else:
+        inner = getattr(router, "inner", None)
+        if inner is not None and isinstance(getattr(inner, "weight", None), torch.Tensor):
+            w_r = inner.weight.detach()
+            b_raw = getattr(inner, "bias", None)
+            logits = x2.to(device=w_r.device, dtype=torch.float32) @ w_r.float()
+            if isinstance(b_raw, torch.Tensor):
+                logits = logits + b_raw.detach().to(device=w_r.device, dtype=torch.float32)
+        elif isinstance(getattr(router, "weight", None), torch.Tensor):
+            w_r = router.weight.detach()
+            logits = torch.nn.functional.linear(
+                x2.to(device=w_r.device, dtype=torch.float32), w_r.float()
+            )
+        else:
+            return None
+
+    if logits.shape[-1] < num_experts:
+        return None
+    logits = logits[:, :num_experts]
+    top_k_attr = getattr(mlp, "top_k", None) or getattr(mlp, "num_experts_per_tok", None)
+    k_top = max(1, min(int(top_k_attr or default_top_k), num_experts))
+    probs = torch.softmax(logits, dim=-1)
+    topk_w, topk_idx = torch.topk(probs, k=k_top, dim=-1)
+    topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+    return topk_idx, topk_w
+
+
+def _collect_yaqa_exl3_fallback(
+    model_dir: str | Path,
+    cal_rows: list[torch.Tensor],
+    out_path: Path,
+    *,
+    devices: list[int],
+    skip_gdn_in_hout: bool = True,
+    collect_moe_experts: bool = True,
+    expert_gateup_full_hout: bool = False,
+    expert_shrink_tau: float = 32.0,
+    model_key_prefix: str | None = None,
+    samples: int = 1,
+    temperature: float = 1.0,
+    seed: int = 0,
+    save_workers: int = 4,
+    exl3_model: Any = None,
+) -> int:
+    """ExLlamaV3-backed YAQA/MoE H_out collector when transformers lacks the model class."""
+    owns_model = False
+    model = exl3_model
+    if model is None:
+        from exllamav3 import Config, Model
+
+        cfg = Config.from_directory(str(model_dir))
+        model = Model.from_config(cfg)
+        load_kwargs: dict[str, Any] = {"prefer_cpu": True}
+        if devices:
+            load_kwargs["use_per_device"] = [float(0)] * len(devices)
+        model.load(**load_kwargs)
+        owns_model = True
+
+    try:
+        modules = list(getattr(model, "modules", ()))
+        if not modules:
+            raise RuntimeError("exllamav3 model exposes no modules for H_out collection")
+
+        # Locate embedding, decoder blocks, final norm, and lm_head.
+        logit_idx = int(getattr(model, "logit_layer_idx", len(modules) - 1))
+        head_mod = modules[logit_idx]
+        head_inner = getattr(head_mod, "inner", head_mod)
+        lm_head_w = getattr(head_inner, "weight", None)
+        if not isinstance(lm_head_w, torch.Tensor):
+            raise RuntimeError("exllamav3 lm_head has no readable weight tensor")
+
+        # Collect input activations and final hidden states per layer via forward hooks/stepping.
+        moe_states: dict[int, tuple[str, dict[str, Any], Any]] = {}
+        linear_acc: dict[str, tuple[torch.Tensor, torch.Tensor, int]] = {}
+        x_cache_by_layer: dict[int, list[torch.Tensor]] = {}
+        default_prefix = model_key_prefix or "model.language_model"
+
+        def _acc_linear(key: str, g_mat: torch.Tensor) -> None:
+            if skip_gdn_in_hout and is_gdn_recurrent_in_key(key):
+                return
+            g2 = g_mat.detach().reshape(-1, int(g_mat.shape[-1])).float().cpu()
+            n_dim = int(g2.shape[1])
+            if key not in linear_acc:
+                linear_acc[key] = (
+                    torch.zeros((n_dim * (n_dim + 1) // 2,), dtype=torch.float32),
+                    torch.zeros((n_dim,), dtype=torch.float32),
+                    0,
+                )
+            p_acc, d_acc, cnt = linear_acc[key]
+            m = g2.T @ g2
+            p_acc.add_(pack_sym_gpu(m))
+            d_acc.add_(m.diagonal().contiguous())
+            linear_acc[key] = (p_acc, d_acc, cnt + int(g2.shape[0]))
+
+        def _get_w_in_out(mod: Any) -> torch.Tensor | None:
+            inner = getattr(mod, "inner", None)
+            w = (
+                getattr(inner, "weight", None)
+                if inner is not None
+                else getattr(mod, "weight", None)
+            )
+            return w if isinstance(w, torch.Tensor) else None
+
+        # Run forward per calibration row; compute exact sampled-logit gradient dL/dh at lm_head.
+        saved_files = 0
+        for r_idx, row in enumerate(cal_rows):
+            ids = row.reshape(1, -1) if row.ndim == 1 else row
+            layer_inputs: dict[int, torch.Tensor] = {}
+            hidden: torch.Tensor | None = None
+
+            if hasattr(model, "forward_modules"):
+                hidden = model.forward_modules(ids, layer_inputs)
+            else:
+                state_x = ids
+                for m_idx, mod in enumerate(modules[: logit_idx + 1]):
+                    m_key = str(getattr(mod, "key", ""))
+                    parsed = _extract_layer_idx_and_prefix(f"{m_key}.") if m_key else None
+                    if parsed is not None:
+                        layer_inputs[parsed[1]] = state_x.detach().cpu()
+                    if m_idx == logit_idx:
+                        break
+                    out_m = mod.forward(state_x)
+                    state_x = out_m[0] if isinstance(out_m, tuple) else out_m
+                hidden = state_x
+
+            if hidden is None:
+                continue
+            h2 = hidden.detach().reshape(-1, int(hidden.shape[-1])).float()
+            w_h = lm_head_w.detach().to(device=h2.device, dtype=torch.float32)
+            # EXL3 lm_head weight is [D, V]; HF is [V, D].
+            if int(w_h.shape[0]) == int(h2.shape[-1]):
+                logits = h2 @ w_h
+                w_h_dv = w_h
+            else:
+                logits = h2 @ w_h.T
+                w_h_dv = w_h.T
+
+            gen = torch.Generator(device=logits.device).manual_seed(seed + r_idx)
+            for _k in range(max(1, samples)):
+                probs = torch.softmax(logits / max(1e-6, float(temperature)), dim=-1)
+                toks = torch.multinomial(probs, 1, generator=gen)
+                probs.scatter_add_(-1, toks, torch.full_like(toks, -1.0, dtype=probs.dtype))
+                g_cur = probs @ w_h_dv.T
+                g_rms_ref = g_cur.square().mean().sqrt().clamp(min=1e-12)
+
+                # Reverse-propagate residual gradient across decoder blocks.
+                for mod in reversed(modules[:logit_idx]):
+                    m_key = str(getattr(mod, "key", ""))
+                    parsed = _extract_layer_idx_and_prefix(f"{m_key}.") if m_key else None
+                    if parsed is None:
+                        continue
+                    pref, l_idx = parsed
+                    eff_pref = model_key_prefix or pref or default_prefix
+                    mlp = getattr(mod, "mlp", None)
+                    x_l = layer_inputs.get(l_idx)
+                    if mlp is not None:
+                        n_exp, inter_m, layout, dw, gw, uw = _extract_hf_moe_expert_tensors(mlp)
+                        if collect_moe_experts and n_exp > 0 and dw is not None:
+                            if l_idx not in moe_states:
+                                moe_states[l_idx] = (
+                                    eff_pref,
+                                    _init_moe_accum_state(
+                                        n_exp,
+                                        int(g_cur.shape[-1]),
+                                        inter_m,
+                                        expert_gateup_full_hout=expert_gateup_full_hout,
+                                    ),
+                                    mlp,
+                                )
+                            routing = (
+                                _compute_moe_routing(mlp, x_l, n_exp) if x_l is not None else None
+                            )
+                            tk_i, tk_w = routing if routing is not None else (None, None)
+                            collect_routed_moe_hout(
+                                out_path,
+                                l_idx,
+                                key_prefix=eff_pref,
+                                g_mlp=g_cur,
+                                num_experts=n_exp,
+                                intermediate_size=inter_m,
+                                x_mlp=x_l,
+                                topk_idx=tk_i,
+                                topk_weights=tk_w,
+                                down_weights=dw,
+                                gate_weights=gw,
+                                up_weights=uw,
+                                expert_gateup_full_hout=expert_gateup_full_hout,
+                                shrink_tau=expert_shrink_tau,
+                                accum_state=moe_states[l_idx][1],
+                                finalize=False,
+                                weight_layout=layout,
+                            )
+                        else:
+                            for sub_name in ("down_proj", "gate_proj", "up_proj"):
+                                sub = getattr(mlp, sub_name, None)
+                                if sub is not None and _get_w_in_out(sub) is not None:
+                                    sub_key = str(
+                                        getattr(
+                                            sub, "key", f"{eff_pref}.layers.{l_idx}.mlp.{sub_name}"
+                                        )
+                                    )
+                                    if sub_name == "down_proj":
+                                        _acc_linear(sub_key, g_cur)
+                    attn = getattr(mod, "attn", None) or getattr(mod, "self_attn", None)
+                    if attn is not None:
+                        o_mod = getattr(attn, "o_proj", None) or getattr(attn, "out_proj", None)
+                        if o_mod is not None:
+                            o_key = str(
+                                getattr(o_mod, "key", f"{eff_pref}.layers.{l_idx}.self_attn.o_proj")
+                            )
+                            _acc_linear(o_key, g_cur)
+                    # Keep residual gradient RMS bounded across depth during surrogate pullback.
+                    cur_rms = g_cur.square().mean().sqrt().clamp(min=1e-12)
+                    g_cur = g_cur * (g_rms_ref / cur_rms)
+            x_cache_by_layer.clear()
+
+        for l_idx, (eff_pref, st, _mlp) in sorted(moe_states.items()):
+            _finalize_moe_accum_state(
+                out_path,
+                l_idx,
+                eff_pref,
+                st,
+                shrink_tau=expert_shrink_tau,
+                save_workers=save_workers,
+            )
+            saved_files += 1 + 2 * int(st["num_experts"])
+
+        for key, (p_acc, d_acc, cnt) in linear_acc.items():
+            denom = float(max(1, cnt))
+            _atomic_save_safetensors(
+                {"hout": (p_acc / denom).contiguous(), "hout_diag": (d_acc / denom).contiguous()},
+                out_path / f"{key}.safetensors",
+            )
+            saved_files += 1
+
+        return saved_files
+    finally:
+        if owns_model and hasattr(model, "unload"):
+            model.unload()
+
+
 def collect_yaqa_1pass(
     model_dir: str | Path,
     cal_data: str | Path,
@@ -239,6 +998,12 @@ def collect_yaqa_1pass(
     logit_chunk_tokens: int = 256,
     max_ram_gb: float | None = None,
     resume: bool = True,
+    skip_gdn_in_hout: bool = True,
+    collect_moe_experts: bool = False,
+    expert_gateup_full_hout: bool = False,
+    expert_shrink_tau: float = 32.0,
+    model_key_prefix: str | None = None,
+    backend: str = "auto",
 ) -> int:
     """Collect full FP32 unweighted `Hout` for decoder layers, auto-batching by host RAM.
 
@@ -298,9 +1063,67 @@ def collect_yaqa_1pass(
         log_interval=16,
     )
 
+    if backend not in ("auto", "hf", "exl3"):
+        raise ValueError(f"backend must be 'auto', 'hf', or 'exl3', got {backend!r}")
+
     t0 = time.time()
     cal_rows = yh.load_rows(ns)
-    model = yh.load_model(ns, devices)
+    if backend == "exl3":
+        try:
+            saved_exl3 = _collect_yaqa_exl3_fallback(
+                model_dir,
+                cal_rows,
+                out_path,
+                devices=devices,
+                skip_gdn_in_hout=skip_gdn_in_hout,
+                collect_moe_experts=collect_moe_experts,
+                expert_gateup_full_hout=expert_gateup_full_hout,
+                expert_shrink_tau=expert_shrink_tau,
+                model_key_prefix=model_key_prefix,
+                samples=samples,
+                temperature=temperature,
+                seed=seed,
+                save_workers=save_workers,
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        return saved_exl3
+
+    try:
+        model = yh.load_model(ns, devices)
+    except (ValueError, KeyError, ImportError, OSError, RuntimeError) as exc:
+        if backend == "hf":
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+            raise
+        print(
+            f" -- [yaqa_fast] HF model load failed ({type(exc).__name__}: {exc}); "
+            "falling back to exllamav3 backend",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            saved_exl3 = _collect_yaqa_exl3_fallback(
+                model_dir,
+                cal_rows,
+                out_path,
+                devices=devices,
+                skip_gdn_in_hout=skip_gdn_in_hout,
+                collect_moe_experts=collect_moe_experts,
+                expert_gateup_full_hout=expert_gateup_full_hout,
+                expert_shrink_tau=expert_shrink_tau,
+                model_key_prefix=model_key_prefix,
+                samples=samples,
+                temperature=temperature,
+                seed=seed,
+                save_workers=save_workers,
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        return saved_exl3
+
     gc_active = False
     if grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
         try:
@@ -312,9 +1135,17 @@ def collect_yaqa_1pass(
             try:
                 model.gradient_checkpointing_enable()
                 gc_active = True
-            except Exception:
+            except (TypeError, ValueError, RuntimeError) as exc:
+                print(
+                    f"[yaqa_fast] gradient_checkpointing_enable failed: {exc}",
+                    file=sys.stderr,
+                )
                 gc_active = False
-        except Exception:
+        except (ValueError, RuntimeError) as exc:
+            print(
+                f"[yaqa_fast] gradient_checkpointing_enable failed: {exc}",
+                file=sys.stderr,
+            )
             gc_active = False
     if gc_active:
         # HuggingFace GradientCheckpointingLayer only checkpoints when module.training is True.
@@ -325,9 +1156,44 @@ def collect_yaqa_1pass(
                 sub_m.eval()
     targets, first, _last, _head = yh.find_targets(ns, model)
     targets = {k: v for k, v in targets.items() if v[0] != "lm_head"}
-    if not targets:
+
+    if skip_gdn_in_hout:
+        before_gdn = len(targets)
+        targets = {
+            name: (key, mod)
+            for name, (key, mod) in targets.items()
+            if not (is_gdn_recurrent_in_key(name) or is_gdn_recurrent_in_key(key))
+        }
+        skipped_gdn = before_gdn - len(targets)
+        if skipped_gdn > 0:
+            print(
+                f" -- [yaqa_fast] GDN guard: skipping 2-sided hout on {skipped_gdn} recurrent in_proj tensors",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    moe_blocks: list[tuple[str, int, Any]] = []
+    if collect_moe_experts:
+        moe_blocks = _discover_hf_moe_blocks(model, key_prefix=model_key_prefix)
+        if moe_blocks:
+            before_exp = len(targets)
+            targets = {
+                name: (key, mod)
+                for name, (key, mod) in targets.items()
+                if not (_is_routed_moe_expert_key(name) or _is_routed_moe_expert_key(key))
+            }
+            skipped_exp = before_exp - len(targets)
+            print(
+                f" -- [yaqa_fast] MoE H_out: discovered {len(moe_blocks)} MoE mlp blocks "
+                f"(excluded {skipped_exp} per-expert linear targets from dense buffer)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if not targets and not moe_blocks:
         raise RuntimeError("No decoder linear targets found")
 
+    pending_moe_blocks: list[tuple[str, int, Any]] = []
     if resume:
         pending_targets = {}
         for name, (key, mod) in targets.items():
@@ -342,7 +1208,12 @@ def collect_yaqa_1pass(
                 file=sys.stderr,
                 flush=True,
             )
-        if not pending_targets:
+        for pref, l_idx, mlp_mod in moe_blocks:
+            shared_p = out_path / f"_shared_layer_{l_idx}_experts_down.safetensors"
+            if shared_p.is_file() and shared_p.stat().st_size > 64:
+                continue
+            pending_moe_blocks.append((pref, l_idx, mlp_mod))
+        if not pending_targets and not pending_moe_blocks:
             del model
             torch.cuda.empty_cache()
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
@@ -350,6 +1221,7 @@ def collect_yaqa_1pass(
             return len(targets)
     else:
         pending_targets = dict(targets)
+        pending_moe_blocks = list(moe_blocks)
 
     max_seq_len = max((int(r.numel()) for r in cal_rows), default=int(cols or 2048))
     avail_bytes = (
@@ -363,6 +1235,8 @@ def collect_yaqa_1pass(
         avail_ram_bytes=avail_bytes,
         requested_flush_rows=flush_rows,
     )
+    if not pass_batches and pending_moe_blocks:
+        pass_batches = [[]]
 
     in_device = model.get_input_embeddings().weight.device
     d2h_streams: dict[int, torch.cuda.Stream] = {
@@ -386,11 +1260,14 @@ def collect_yaqa_1pass(
             batch_targets = {name: pending_targets[name] for name in batch_names}
             by_dev: dict[int, list[tuple[str, str, torch.nn.Module]]] = {d: [] for d in devices}
             for name, (key, mod) in batch_targets.items():
-                dev_idx = (
-                    mod.weight.device.index if mod.weight.device.type == "cuda" else devices[0]
-                )
+                if mod.weight.device.type == "cuda":
+                    dev_idx = (
+                        int(mod.weight.device.index) if mod.weight.device.index is not None else 0
+                    )
+                else:
+                    dev_idx = int(devices[0]) if devices else -1
                 by_dev.setdefault(dev_idx, []).append((name, key, mod))
-                if dev_idx not in d2h_streams:
+                if dev_idx >= 0 and dev_idx not in d2h_streams:
                     d2h_streams[dev_idx] = torch.cuda.Stream(device=torch.device(f"cuda:{dev_idx}"))
 
             hout_packed: dict[str, torch.Tensor] = {}
@@ -452,6 +1329,91 @@ def collect_yaqa_1pass(
             for _name, (key, mod) in batch_targets.items():
                 hooks.append(mod.register_forward_hook(_make_fwd_hook(key)))
 
+            moe_accum: dict[int, tuple[str, dict[str, Any]]] = {}
+            moe_x_cache: dict[int, torch.Tensor] = {}
+            if pass_idx == 1 and pending_moe_blocks:
+
+                def _make_moe_pre_hook(layer_idx: int, _moe_x=moe_x_cache):
+                    def _pre(_mod, args):
+                        if args and isinstance(args[0], torch.Tensor):
+                            _moe_x[layer_idx] = args[0].detach().to(torch.bfloat16)
+
+                    return _pre
+
+                def _make_moe_fwd_hook(
+                    pref: str,
+                    layer_idx: int,
+                    mlp_mod: Any,
+                    _cur_step=cur_step,
+                    _seen_bwd=seen_bwd,
+                    _seen_lock=seen_lock,
+                    _moe_accum=moe_accum,
+                    _moe_x=moe_x_cache,
+                ):
+                    def _fwd(_mod, _inp, mod_out):
+                        y = mod_out[0] if isinstance(mod_out, tuple) else mod_out
+                        if not isinstance(y, torch.Tensor) or not y.requires_grad:
+                            return
+
+                        def _bwd_moe(grad: torch.Tensor):
+                            tag = (_cur_step[0], _cur_step[1], f"__moe_mlp_{layer_idx}")
+                            with _seen_lock:
+                                if tag in _seen_bwd:
+                                    return
+                                _seen_bwd.add(tag)
+                            n_exp, inter_m, layout, dw, gw, uw = _extract_hf_moe_expert_tensors(
+                                mlp_mod
+                            )
+                            if n_exp <= 0 or dw is None:
+                                return
+                            g2 = grad.detach().reshape(-1, int(grad.shape[-1]))
+                            if layer_idx not in _moe_accum:
+                                _moe_accum[layer_idx] = (
+                                    pref,
+                                    _init_moe_accum_state(
+                                        n_exp,
+                                        int(g2.shape[-1]),
+                                        inter_m,
+                                        expert_gateup_full_hout=expert_gateup_full_hout,
+                                    ),
+                                )
+                            x_l = _moe_x.get(layer_idx)
+                            routing = (
+                                _compute_moe_routing(mlp_mod, x_l, n_exp)
+                                if x_l is not None
+                                else None
+                            )
+                            tk_i, tk_w = routing if routing is not None else (None, None)
+                            collect_routed_moe_hout(
+                                out_path,
+                                layer_idx,
+                                key_prefix=pref,
+                                g_mlp=g2,
+                                num_experts=n_exp,
+                                intermediate_size=inter_m,
+                                x_mlp=x_l,
+                                topk_idx=tk_i,
+                                topk_weights=tk_w,
+                                down_weights=dw,
+                                gate_weights=gw,
+                                up_weights=uw,
+                                expert_gateup_full_hout=expert_gateup_full_hout,
+                                shrink_tau=expert_shrink_tau,
+                                accum_state=_moe_accum[layer_idx][1],
+                                finalize=False,
+                                weight_layout=layout,
+                            )
+
+                        y.register_hook(_bwd_moe)
+
+                    return _fwd
+
+                for pref, l_idx, mlp_mod in pending_moe_blocks:
+                    hooks.append(mlp_mod.register_forward_pre_hook(_make_moe_pre_hook(l_idx)))
+                    hooks.append(
+                        mlp_mod.register_forward_hook(_make_moe_fwd_hook(pref, l_idx, mlp_mod))
+                    )
+
             def _start_graph(_mod, a, kw):
                 if len(a):
                     return (a[0].detach().requires_grad_(True),) + tuple(a[1:]), kw
@@ -470,6 +1432,24 @@ def collect_yaqa_1pass(
                 _hout_diag=hout_diag,
                 _tok_counts=tok_counts,
             ) -> None:
+                if dev_idx < 0:
+                    items = _by_dev.get(dev_idx, [])
+                    for _name, key, _mod in items:
+                        bufs = _d_buffers[key]
+                        if not bufs:
+                            continue
+                        n = _out_dims[key]
+                        mat = torch.zeros((n, n), dtype=torch.float32)
+                        n_tok = 0
+                        for buf in bufs:
+                            sub = buf.float()
+                            n_tok += int(sub.shape[0])
+                            mat.addmm_(sub.T, sub)
+                        bufs.clear()
+                        _hout_packed[key].add_(pack_sym_gpu(mat))
+                        _hout_diag[key].add_(mat.diagonal().contiguous())
+                        _tok_counts[key] += n_tok
+                    return
                 dev = torch.device(f"cuda:{dev_idx}")
                 torch.cuda.set_device(dev)
                 d2h_streams[dev_idx].synchronize()
@@ -554,6 +1534,7 @@ def collect_yaqa_1pass(
                             grad_flat.reshape(logits.shape), retain_graph=(k < samples - 1)
                         )
                         del grad_flat
+                    moe_x_cache.clear()
                     del out, logits, logits_flat
 
                     if (r + 1) % eff_flush_rows == 0 or (r + 1) == len(cal_rows):
@@ -568,6 +1549,29 @@ def collect_yaqa_1pass(
             finally:
                 for h in hooks:
                     h.remove()
+
+            if moe_accum:
+                t_moe = time.time()
+                moe_saved = 0
+                for l_idx, (pref, st) in sorted(moe_accum.items()):
+                    _finalize_moe_accum_state(
+                        out_path,
+                        l_idx,
+                        pref,
+                        st,
+                        shrink_tau=expert_shrink_tau,
+                        save_workers=save_workers,
+                    )
+                    moe_saved += 1 + 2 * int(st["num_experts"])
+                saved_total += moe_saved
+                print(
+                    f" -- [yaqa_fast] Finalized {len(moe_accum)} MoE layers "
+                    f"({moe_saved} files+symlinks) in {time.time() - t_moe:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                moe_accum.clear()
+                moe_x_cache.clear()
 
             ts = time.time()
 
@@ -613,6 +1617,60 @@ def collect_yaqa_1pass(
     return saved_total
 
 
+def run_fast_yaqa_hessians(
+    model_dir: str | Path,
+    cal_data: str | Path,
+    out_dir: str | Path,
+    *,
+    devices: list[int],
+    reserve_vram: list[float] | None = None,
+    rows: int | None = None,
+    cols: int | None = None,
+    flush_rows: int = 16,
+    samples: int = 1,
+    temperature: float = 1.0,
+    seed: int = 0,
+    tf32: bool = True,
+    save_workers: int = 8,
+    grad_ckpt: bool = True,
+    logit_chunk_tokens: int = 256,
+    max_ram_gb: float | None = None,
+    resume: bool = True,
+    skip_gdn_in_hout: bool = True,
+    collect_moe_experts: bool = True,
+    expert_gateup_full_hout: bool = False,
+    expert_shrink_tau: float = 32.0,
+    model_key_prefix: str | None = None,
+    backend: str = "auto",
+) -> int:
+    """High-level entry point for fast YAQA H_out collection with GDN guard and routed MoE support."""
+    return collect_yaqa_1pass(
+        model_dir,
+        cal_data,
+        out_dir,
+        devices=devices,
+        reserve_vram=reserve_vram,
+        rows=rows,
+        cols=cols,
+        flush_rows=flush_rows,
+        samples=samples,
+        temperature=temperature,
+        seed=seed,
+        tf32=tf32,
+        save_workers=save_workers,
+        grad_ckpt=grad_ckpt,
+        logit_chunk_tokens=logit_chunk_tokens,
+        max_ram_gb=max_ram_gb,
+        resume=resume,
+        skip_gdn_in_hout=skip_gdn_in_hout,
+        collect_moe_experts=collect_moe_experts,
+        expert_gateup_full_hout=expert_gateup_full_hout,
+        expert_shrink_tau=expert_shrink_tau,
+        model_key_prefix=model_key_prefix,
+        backend=backend,
+    )
+
+
 def _cli() -> None:
     parser = argparse.ArgumentParser(description="RAM-safe YAQA Hessian collector & linear blender")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -634,6 +1692,12 @@ def _cli() -> None:
     p_col.add_argument("--tf32", action="store_true", default=True)
     p_col.add_argument("--no-grad-ckpt", action="store_true", default=False)
     p_col.add_argument("--logit-chunk-tokens", type=int, default=256)
+    p_col.add_argument("--include-gdn-in-hout", action="store_true", default=False)
+    p_col.add_argument("--collect-moe-experts", action="store_true", default=False)
+    p_col.add_argument("--expert-gateup-full-hout", action="store_true", default=False)
+    p_col.add_argument("--expert-shrink-tau", type=float, default=32.0)
+    p_col.add_argument("--model-key-prefix", default=None)
+    p_col.add_argument("--backend", choices=("auto", "hf", "exl3"), default="auto")
 
     p_mix = sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
     p_mix.add_argument("--a", required=True)
@@ -665,6 +1729,12 @@ def _cli() -> None:
             logit_chunk_tokens=int(args.logit_chunk_tokens),
             max_ram_gb=args.max_ram_gb,
             resume=not bool(args.no_resume),
+            skip_gdn_in_hout=not bool(args.include_gdn_in_hout),
+            collect_moe_experts=bool(args.collect_moe_experts),
+            expert_gateup_full_hout=bool(args.expert_gateup_full_hout),
+            expert_shrink_tau=float(args.expert_shrink_tau),
+            model_key_prefix=args.model_key_prefix,
+            backend=str(args.backend),
         )
     elif args.cmd == "mix":
         n = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)

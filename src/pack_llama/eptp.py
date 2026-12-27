@@ -1,12 +1,18 @@
 """Stage 4.5 / EPTP: Selective E2E-Proximal Trellis Re-Packing (100% stock exllamav3 mul1 compatible).
 
-Tier 2 module: imports only `hessian` and stdlib/torch.
+Tier 4 module: imports only `hessian`, `polish` (for StreamedBlockOffloader), and stdlib/torch.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
 import math
+import os
+import sys
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -288,8 +294,6 @@ def _atomic_update_shard(
 
 def _load_hout_for_key(hessians_dir: Any, key: str) -> torch.Tensor | None:
     """Load optional hout_diag (preferred) or unpacked hout matrix for a tensor key."""
-    from pathlib import Path
-
     if hessians_dir is None:
         return None
     hpath = Path(hessians_dir) / f"{key}.safetensors"
@@ -309,9 +313,265 @@ def _load_hout_for_key(hessians_dir: Any, key: str) -> torch.Tensor | None:
                 n = int(round((math.sqrt(1.0 + 8.0 * packed.numel()) - 1.0) / 2.0))
                 if n * (n + 1) // 2 == packed.numel():
                     return unpack_upper_tri(packed, n)
-    except Exception:
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        print(f"[eptp] Failed to load hout for {key} from {hpath}: {exc}", file=sys.stderr)
         return None
     return None
+
+
+def _load_hin_for_key(
+    hessians_dir: Any, key: str, expected_dim: int | None = None
+) -> torch.Tensor | None:
+    """Load optional full 2D `hin` (packed upper-tri or square) for a tensor key."""
+    if hessians_dir is None:
+        return None
+    hpath = Path(hessians_dir) / f"{key}.safetensors"
+    if not hpath.is_file():
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(hpath), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            if "hin" not in keys:
+                return None
+            raw = f.get_tensor("hin").float()
+        if raw.ndim == 2 and raw.shape[0] == raw.shape[1]:
+            mat = 0.5 * (raw + raw.T)
+        elif raw.ndim == 1:
+            from .hessian import unpack_upper_tri
+
+            n = int(round((math.sqrt(1.0 + 8.0 * raw.numel()) - 1.0) / 2.0))
+            if n * (n + 1) // 2 != raw.numel():
+                return None
+            mat = unpack_upper_tri(raw, n)
+        else:
+            return None
+        if expected_dim is not None and int(mat.shape[0]) != int(expected_dim):
+            return None
+        return mat.contiguous()
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        print(f"[eptp] Failed to load hin for {key} from {hpath}: {exc}", file=sys.stderr)
+        return None
+
+
+def _resolve_hin_for_repack(
+    key: str,
+    d_in: int,
+    *,
+    h_in_acc: dict[str, torch.Tensor] | None = None,
+    h_in_obs: dict[str, int] | None = None,
+    x_sq_acc: dict[str, torch.Tensor] | None = None,
+    x_obs: dict[str, int] | None = None,
+    hessians_dir: Any = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Resolve full 2D `H_in` when available, falling back to `torch.diag(h_in_d)` only if absent."""
+    disk_hin = _load_hin_for_key(hessians_dir, key, expected_dim=d_in)
+    if disk_hin is not None:
+        return disk_hin.to(device=device, dtype=torch.float32) if device is not None else disk_hin
+
+    if h_in_acc is not None and key in h_in_acc:
+        h_raw = h_in_acc[key]
+        if h_raw.ndim == 2 and h_raw.shape == (d_in, d_in):
+            denom = float(max(1, (h_in_obs or {}).get(key, 1)))
+            h_2d = (h_raw / denom).float()
+            h_2d = 0.5 * (h_2d + h_2d.T)
+            return h_2d.to(device=device, dtype=torch.float32) if device is not None else h_2d
+
+    if x_sq_acc is not None and key in x_sq_acc:
+        h_in_d = (x_sq_acc[key] / float(max(1, (x_obs or {}).get(key, 1)))).clamp(min=1e-12)
+    else:
+        h_in_d = torch.ones((d_in,), dtype=torch.float32)
+    h_mat = torch.diag(h_in_d.float())
+    return h_mat.to(device=device, dtype=torch.float32) if device is not None else h_mat
+
+
+def _estimate_safetensors_bytes(model_dir: Any) -> int:
+    """Estimate model weight footprint in bytes from safetensors shards on disk."""
+    root = Path(model_dir)
+    if not root.is_dir():
+        return 0
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+            wmap = data.get("weight_map", {})
+            if isinstance(wmap, dict) and wmap:
+                shards = sorted({str(v) for v in wmap.values()})
+                return sum((root / s).stat().st_size for s in shards if (root / s).is_file())
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[eptp] Failed to read {idx_path}: {exc}", file=sys.stderr)
+    return sum(p.stat().st_size for p in root.glob("*.safetensors") if p.is_file())
+
+
+def should_stream_hf_model(
+    ref_dir: Any,
+    device: torch.device,
+    *,
+    headroom_gb: float = 6.0,
+) -> bool:
+    """Return True when single-GPU resident HF loading would exceed usable free VRAM."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    weight_bytes = _estimate_safetensors_bytes(ref_dir)
+    if weight_bytes <= 0:
+        return False
+    dev_idx = device.index if device.index is not None else 0
+    free_bytes, _total_bytes = torch.cuda.mem_get_info(dev_idx)
+    usable_bytes = max(0, int(free_bytes) - int(float(headroom_gb) * (1024**3)))
+    return weight_bytes > usable_bytes
+
+
+def load_teacher_pre_head_cache(
+    cache_path: Any,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]] | None:
+    """Load pre-cached `(teacher_train_h, teacher_val_h)` hidden states from a `.pt` file."""
+    if cache_path is None:
+        return None
+    p = Path(cache_path)
+    if not p.is_file():
+        return None
+    obj = torch.load(str(p), map_location="cpu", weights_only=True)
+    if isinstance(obj, dict):
+        tr = obj.get("train", obj.get("teacher_train_h"))
+        va = obj.get("val", obj.get("teacher_val_h"))
+    elif isinstance(obj, tuple) and len(obj) == 2:
+        tr, va = obj
+    else:
+        raise ValueError(
+            f"Unsupported teacher pre-head cache structure in {p}: {type(obj).__name__}"
+        )
+    if not isinstance(tr, list) or not isinstance(va, list):
+        raise ValueError(f"Teacher pre-head cache in {p} must contain train/val tensor lists")
+    return (
+        [t.detach().to(torch.float16).cpu() for t in tr],
+        [t.detach().to(torch.float16).cpu() for t in va],
+    )
+
+
+def save_teacher_pre_head_cache(
+    cache_path: Any,
+    teacher_train_h: list[torch.Tensor],
+    teacher_val_h: list[torch.Tensor],
+) -> Path:
+    """Atomically save `(teacher_train_h, teacher_val_h)` CPU FP16 hidden states to a `.pt` file."""
+    dst = Path(cache_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".teacher_pre_head_", suffix=".pt", dir=str(dst.parent))
+    os.close(fd)
+    try:
+        payload = {
+            "train": [t.detach().to(torch.float16).cpu().contiguous() for t in teacher_train_h],
+            "val": [t.detach().to(torch.float16).cpu().contiguous() for t in teacher_val_h],
+        }
+        torch.save(payload, tmp_name)
+        os.replace(tmp_name, str(dst))
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return dst
+
+
+def _forward_hf_layers_streamed(
+    model: torch.nn.Module,
+    batch: torch.Tensor,
+    *,
+    device: torch.device,
+    offloader: Any,
+) -> torch.Tensor:
+    """Run an HF causal LM forward layer-by-layer with `StreamedBlockOffloader`."""
+    from .polish import TemporaryDeviceContext
+
+    ids = batch if batch.ndim == 2 else batch.unsqueeze(0)
+    base = getattr(model, "model", getattr(model, "transformer", None))
+    if base is None:
+        return model(
+            input_ids=ids.to(device), output_hidden_states=True, use_cache=False
+        ).hidden_states[-1]
+    layers = getattr(base, "layers", getattr(base, "h", None))
+    embed = getattr(base, "embed_tokens", getattr(base, "wte", None))
+    norm = getattr(base, "norm", getattr(base, "ln_f", None))
+    if layers is None or embed is None:
+        return base(input_ids=ids.to(device), use_cache=False).last_hidden_state
+
+    with TemporaryDeviceContext(embed, device):
+        h = embed(ids.to(device))
+
+    seq_len = int(h.shape[1])
+    position_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+    rotary = getattr(base, "rotary_emb", None)
+    pos_emb: Any = None
+    if rotary is not None:
+        with TemporaryDeviceContext(rotary, device):
+            pos_emb = rotary(h, position_ids)
+
+    n_layers = len(layers)
+    try:
+        if n_layers > 0:
+            offloader.prefetch(0)
+        for idx, layer in enumerate(layers):
+            if idx + 1 < n_layers:
+                offloader.prefetch(idx + 1)
+            offloader.activate(idx)
+            sig_params = inspect.signature(layer.forward).parameters
+            call_kw: dict[str, Any] = {}
+            if "use_cache" in sig_params:
+                call_kw["use_cache"] = False
+            if "position_ids" in sig_params:
+                call_kw["position_ids"] = position_ids
+            if pos_emb is not None and "position_embeddings" in sig_params:
+                call_kw["position_embeddings"] = pos_emb
+            out = layer(h, **call_kw)
+            h = out[0] if isinstance(out, tuple) else out
+            offloader.evict(idx)
+    finally:
+        offloader.evict_all()
+
+    if norm is not None:
+        with TemporaryDeviceContext(norm, device):
+            h = norm(h)
+    return h
+
+
+def cache_teacher_pre_head_streamed(
+    model: torch.nn.Module,
+    batches: list[torch.Tensor],
+    *,
+    device: torch.device,
+    offloader: Any = None,
+    min_offload_bytes: int = 65536,
+) -> list[torch.Tensor]:
+    """Compute teacher pre-head hidden states one transformer block at a time via `StreamedBlockOffloader`."""
+    from .polish import StreamedBlockOffloader
+
+    base = getattr(model, "model", getattr(model, "transformer", None))
+    layers = getattr(base, "layers", getattr(base, "h", None)) if base is not None else None
+    if layers is None:
+        with torch.no_grad():
+            return [
+                model(
+                    input_ids=(b if b.ndim == 2 else b.unsqueeze(0)).to(device),
+                    output_hidden_states=True,
+                    use_cache=False,
+                )
+                .hidden_states[-1]
+                .detach()
+                .to(torch.float16)
+                .cpu()
+                for b in batches
+            ]
+
+    eff_offloader = offloader or StreamedBlockOffloader(
+        list(layers), device, min_offload_bytes=min_offload_bytes
+    )
+    out_states: list[torch.Tensor] = []
+    with torch.no_grad():
+        for b in batches:
+            h = _forward_hf_layers_streamed(model, b, device=device, offloader=eff_offloader)
+            out_states.append(h.detach().to(torch.float16).cpu())
+    return out_states
 
 
 def run_exl3_eptp_job(
@@ -326,15 +586,19 @@ def run_exl3_eptp_job(
     eta: float = 1.0,
     trust_ratio: float = 0.35,
     chunk_size: int = 4096,
+    teacher_pre_head_cache: Any = None,
+    stream_layers: bool | None = None,
+    headroom_gb: float = 6.0,
+    max_full_hin_dim: int = 8192,
 ) -> dict[str, Any]:
     """Run selective Stage 4.5 EPTP re-packing on a stock EXL3 checkpoint with strict val rollback."""
     import gc
-    from pathlib import Path
 
     from safetensors import safe_open
     from transformers import AutoModelForCausalLM
 
     from .polish import (
+        StreamedBlockOffloader,
         _chunked_kl_per_token,
         _extract_logit_scaling,
         _reconstruct_exl3_unit_weight,
@@ -366,28 +630,61 @@ def run_exl3_eptp_job(
                 shard_cache[rel] = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
         return shard_cache[rel].get(key)
 
+    use_stream = (
+        should_stream_hf_model(ref_dir, dev, headroom_gb=headroom_gb)
+        if stream_layers is None
+        else bool(stream_layers)
+    )
+    load_dev_map: dict[str, Any] = {"": "cpu"} if use_stream else {"": dev}
     model = AutoModelForCausalLM.from_pretrained(
         str(ref_dir),
         torch_dtype=torch.float16,
-        device_map={"": dev},
+        device_map=load_dev_map,
         trust_remote_code=True,
     )
     model.eval()
     eff_out_mult, eff_softcap = _extract_logit_scaling(getattr(model, "config", None))
     lm_head_w = model.get_output_embeddings().weight.detach().to(torch.float16).to(dev).clone()
 
+    base_mod = getattr(model, "model", getattr(model, "transformer", None))
+    hf_layers = (
+        getattr(base_mod, "layers", getattr(base_mod, "h", None)) if base_mod is not None else None
+    )
+    stream_offloader: StreamedBlockOffloader | None = None
+    if use_stream and hf_layers is not None:
+        stream_offloader = StreamedBlockOffloader(list(hf_layers), dev)
+
     def _get_pre_head(batch: torch.Tensor) -> torch.Tensor:
+        if stream_offloader is not None:
+            return _forward_hf_layers_streamed(model, batch, device=dev, offloader=stream_offloader)
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)
-        base = getattr(model, "model", getattr(model, "transformer", None))
-        if base is not None:
-            out = base(input_ids=ids, use_cache=False)
+        if base_mod is not None:
+            out = base_mod(input_ids=ids, use_cache=False)
             return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
         out = model(input_ids=ids, output_hidden_states=True, use_cache=False)
         return out.hidden_states[-1]
 
-    with torch.no_grad():
-        teacher_train_h = [_get_pre_head(b).detach().to(torch.float16).cpu() for b in train_batches]
-        teacher_val_h = [_get_pre_head(b).detach().to(torch.float16).cpu() for b in val_batches]
+    cached_teacher = load_teacher_pre_head_cache(teacher_pre_head_cache)
+    if cached_teacher is not None:
+        teacher_train_h, teacher_val_h = cached_teacher
+    else:
+        if stream_offloader is not None:
+            teacher_train_h = cache_teacher_pre_head_streamed(
+                model, train_batches, device=dev, offloader=stream_offloader
+            )
+            teacher_val_h = cache_teacher_pre_head_streamed(
+                model, val_batches, device=dev, offloader=stream_offloader
+            )
+        else:
+            with torch.no_grad():
+                teacher_train_h = [
+                    _get_pre_head(b).detach().to(torch.float16).cpu() for b in train_batches
+                ]
+                teacher_val_h = [
+                    _get_pre_head(b).detach().to(torch.float16).cpu() for b in val_batches
+                ]
+        if teacher_pre_head_cache is not None:
+            save_teacher_pre_head_cache(teacher_pre_head_cache, teacher_train_h, teacher_val_h)
 
     # Swap quantized EXL3 weights into the reference model, saving BF16/FP16 originals on CPU.
     orig_w_cpu: dict[str, torch.Tensor] = {}
@@ -420,10 +717,15 @@ def run_exl3_eptp_job(
             w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(
                 mod.weight.dtype
             )
-            mod.weight.data.copy_(w_q)
+            mod.weight.data.copy_(w_q.to(mod.weight.device))
+
+    if stream_offloader is not None and hf_layers is not None:
+        stream_offloader = StreamedBlockOffloader(list(hf_layers), dev)
 
     if not linears:
         shard_cache.clear()
+        if stream_offloader is not None:
+            stream_offloader.evict_all()
         gc.collect()
         return {
             "applied": False,
@@ -492,6 +794,40 @@ def run_exl3_eptp_job(
 
     selected = select_top_kl_tensors(tensor_kl, max_tensors=max_tensors, min_kl_share=min_kl_share)
 
+    # Accumulate exact full 2D H_in = (x^T x) / T strictly for selected tensors lacking disk `hin`.
+    h_in_acc: dict[str, torch.Tensor] = {}
+    h_in_obs: dict[str, int] = {}
+    need_full_hin = [
+        key
+        for key in selected
+        if _load_hin_for_key(hessians_dir, key, expected_dim=int(linears[key].in_features)) is None
+        and int(linears[key].in_features) <= int(max_full_hin_dim)
+    ]
+    if need_full_hin:
+        hin_hooks: list[Any] = []
+        for key in need_full_hin:
+
+            def _make_full_hin_hook(lname: str):
+                def _hook(_m: Any, inputs: tuple[Any, ...], _out: Any) -> None:
+                    if inputs and isinstance(inputs[0], torch.Tensor):
+                        x = inputs[0].detach().to(torch.float32).reshape(-1, inputs[0].shape[-1])
+                        gram = (x.T @ x).cpu()
+                        h_in_acc[lname] = (
+                            gram if lname not in h_in_acc else (h_in_acc[lname] + gram)
+                        )
+                        h_in_obs[lname] = h_in_obs.get(lname, 0) + int(x.shape[0])
+
+                return _hook
+
+            hin_hooks.append(linears[key].register_forward_hook(_make_full_hin_hook(key)))
+        try:
+            with torch.no_grad():
+                for b in train_batches:
+                    _get_pre_head(b)
+        finally:
+            for h in hin_hooks:
+                h.remove()
+
     def _eval_val_kld() -> float:
         vals: list[float] = []
         with torch.no_grad():
@@ -517,25 +853,35 @@ def run_exl3_eptp_job(
         w_orig = orig_w_cpu[key].T.contiguous().float()
         w_hat = mod.weight.detach().to(torch.float32).cpu().T.contiguous()
         g_e2e = grad_acc[key].T.contiguous().float()
-        h_in_d = (
-            (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12)
-            if key in x_sq_acc
-            else None
+        d_in = int(w_orig.shape[0])
+        h_in = _resolve_hin_for_repack(
+            key,
+            d_in,
+            h_in_acc=h_in_acc,
+            h_in_obs=h_in_obs,
+            x_sq_acc=x_sq_acc,
+            x_obs=x_obs,
+            hessians_dir=hessians_dir,
+            device=torch.device("cpu"),
         )
         h_out = _load_hout_for_key(hessians_dir, key)
-        return w_orig, w_hat, g_e2e, h_in_d, h_out
+        return w_orig, w_hat, g_e2e, h_in, h_out
 
     def _repack(key: str, w_star: torch.Tensor):
         mod = linears[key]
         prev_w = mod.weight.data.detach().clone()
         k_bits, mcg, mul1 = q_meta[key]
         d_in = int(w_star.shape[0])
-        h_in_d = (
-            (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12)
-            if key in x_sq_acc
-            else torch.ones((d_in,), dtype=torch.float32)
+        h_mat = _resolve_hin_for_repack(
+            key,
+            d_in,
+            h_in_acc=h_in_acc,
+            h_in_obs=h_in_obs,
+            x_sq_acc=x_sq_acc,
+            x_obs=x_obs,
+            hessians_dir=hessians_dir,
+            device=dev,
         )
-        h_mat = torch.diag(h_in_d).to(device=dev, dtype=torch.float32)
         h_data = {"H": h_mat, "count": 1, "finalized": False, "device": dev}
         quant_args: dict[str, Any] = {
             "K": int(round(k_bits)) if abs(k_bits - round(k_bits)) < 1e-6 else float(k_bits),
@@ -560,7 +906,7 @@ def run_exl3_eptp_job(
             return_weight_q=True,
         )
         with torch.no_grad():
-            mod.weight.data.copy_(w_q_kn.T.to(device=dev, dtype=mod.weight.dtype))
+            mod.weight.data.copy_(w_q_kn.T.to(device=mod.weight.device, dtype=mod.weight.dtype))
 
         rel = shard_map[f"{key}.trellis"]
         shard_path = root / rel
@@ -588,6 +934,9 @@ def run_exl3_eptp_job(
         )
     finally:
         shard_cache.clear()
+        h_in_acc.clear()
+        if stream_offloader is not None:
+            stream_offloader.evict_all()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -596,13 +945,18 @@ def run_exl3_eptp_job(
         "applied": bool(res["accepted_keys"]),
         "reason": "improved" if res["accepted_keys"] else "no_improvement",
         "selected_count": len(selected),
+        "streamed": bool(stream_offloader is not None),
         **res,
     }
 
 
 __all__ = [
+    "cache_teacher_pre_head_streamed",
     "compute_eptp_target_weight",
+    "load_teacher_pre_head_cache",
     "run_exl3_eptp_job",
     "run_selective_eptp_repack",
+    "save_teacher_pre_head_cache",
     "select_top_kl_tensors",
+    "should_stream_hf_model",
 ]
