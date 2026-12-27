@@ -91,7 +91,9 @@ def test_reversible_pack_llama_hooks_and_pre_ldl_order() -> None:
 
         # 4. prepare_H_out enforces sigma_reg_out >= 0.05 and two-sided refit + RMS balance fire.
         ho = torch.eye(32, dtype=torch.float32)
-        _, reg_used = fake_q.prepare_H_out(ho, torch.ones((32,)), {"sigma_reg_out": 0.01}, False, "cpu")
+        _, reg_used = fake_q.prepare_H_out(
+            ho, torch.ones((32,)), {"sigma_reg_out": 0.01}, False, "cpu"
+        )
         assert reg_used >= 0.05
         wq_ref, su_ref, sv_ref, _, _ = fake_q.refit_scales(
             w, w * 0.9, torch.eye(256), torch.full((256,), 0.02), torch.full((32,), 1.5)
@@ -331,9 +333,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
                 "model.layers.0.self_attn.index_qk_proj.svh": torch.ones(
                     (128,), dtype=torch.float16
                 ),
-                "model.layers.0.self_attn.index_qk_proj.mul1": torch.tensor(
-                    [1], dtype=torch.int32
-                ),
+                "model.layers.0.self_attn.index_qk_proj.mul1": torch.tensor([1], dtype=torch.int32),
             },
             str(Path(in_args.out_dir) / "model.safetensors"),
         )
@@ -374,6 +374,7 @@ def test_shared_moe_yaqa_exporter(tmp_path: Path) -> None:
     loaded = load_file(str(tmp_path / "hess" / "model.layers.0.ffn.experts.1.w2.safetensors"))
     assert torch.allclose(loaded["hout"], packed)
     assert torch.allclose(loaded["hout_diag"], torch.diagonal(hout))
+
 
 def test_cli_new_sota_flags_parse_into_config() -> None:
     from pack_llama.cli import build_parser
@@ -468,7 +469,9 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
         had_k=128,
         had_n=128,
         codebook_scale=1.24371088,
-        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(
+            x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+        ),
         blockwise_preapply_had_r_=lambda x, n: x,
         blockwise_preapply_had_l_=lambda x, k: x,
         g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
@@ -515,14 +518,18 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
     def _mock_main(in_args, _state):
         o_p = Path(in_args.out_dir)
         o_p.mkdir(parents=True, exist_ok=True)
-        (o_p / "config.json").write_text((in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (o_p / "config.json").write_text(
+            (in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
         (o_p / "quantization_config.json").write_text(
             json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 2.5, "head_bits": 8}),
             encoding="utf-8",
         )
         save_file(
             {
-                "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 40), dtype=torch.int16),
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
                 "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
@@ -532,9 +539,19 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
         # Call regularize inside main to verify hook_stats['salience_suh_calls'] stays 0 (no double wrap).
         h_d = torch.ones(128)
         h_d[0] = 2000.0
-        q_mod2.regularize(torch.randn((128, 128)), torch.ones((128, 1)), torch.ones((1, 128)), {"apply_out_scales": True}, False, h_d, None)
+        q_mod2.regularize(
+            torch.randn((128, 128)),
+            torch.ones((128, 1)),
+            torch.ones((1, 128)),
+            {"apply_out_scales": True},
+            False,
+            h_d,
+            None,
+        )
 
-    mock_conv = SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main)
+    mock_conv = SimpleNamespace(
+        parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+    )
     cfg = QuantJobConfig(
         in_dir=in_dir,
         work_dir=work_dir,
@@ -544,7 +561,9 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
         enable_eptp=True,
         eptp_max_tensors=16,
     )
-    summary = run_quant_job(cfg, convert_mod=mock_conv, exl3_quant_mod=q_mod2, exl3_linear_mod=SimpleNamespace())
+    summary = run_quant_job(
+        cfg, convert_mod=mock_conv, exl3_quant_mod=q_mod2, exl3_linear_mod=SimpleNamespace()
+    )
     assert summary["hook_stats"]["salience_suh_calls"] == 0
     assert summary["hook_stats"]["two_sided_refit_calls"] == 0
     assert summary["eptp_result"]["applied"] is True
@@ -575,7 +594,9 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
     assert l_bat.shape == h_stack.shape
     assert bool((info == 0).all())
     mean_d0 = float(torch.diagonal(h_stack[0]).mean().item())
-    l_ref0 = torch.linalg.cholesky(h_stack[0] + max(mean_d0 * 0.05, 1e-4) * torch.eye(8, dtype=torch.float64))
+    l_ref0 = torch.linalg.cholesky(
+        h_stack[0] + max(mean_d0 * 0.05, 1e-4) * torch.eye(8, dtype=torch.float64)
+    )
     assert torch.allclose(l_bat[0], l_ref0, atol=1e-10, rtol=1e-10)
 
     # 2. quantize_moe_experts_parallel shards round-robin across devices and preserves order.
@@ -583,7 +604,10 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
     items = [(i, i * 10) for i in range(6)]
     out = quantize_moe_experts_parallel(
         items,
-        lambda e_id, payload, dev: (seen_devs.__setitem__(e_id, str(dev)), (e_id, payload, str(dev)))[1],
+        lambda e_id, payload, dev: (
+            seen_devs.__setitem__(e_id, str(dev)),
+            (e_id, payload, str(dev)),
+        )[1],
         devices=["cuda:0", "cuda:1"],
     )
     assert [r[0] for r in out] == [0, 1, 2, 3, 4, 5]
@@ -648,7 +672,12 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
         }
         cap_h = {"shared": {"H": torch.eye(8), "count": 1}}
         rem = aff_mod.quantize_gate_up(
-            [moe_mod], [g0, u0], cap_h, store, lambda sub, local: captured_calls.append(len(sub)), "cpu"
+            [moe_mod],
+            [g0, u0],
+            cap_h,
+            store,
+            lambda sub, local: captured_calls.append(len(sub)),
+            "cpu",
         )
         assert rem == []
         assert stats["eb_shared_hessian_calls"] == 1
@@ -872,14 +901,18 @@ def test_run_quant_job_receipt_and_user_recipe_provenance(tmp_path: Path, capsys
     def _mock_main(in_args, _state):
         o_p = Path(in_args.out_dir)
         o_p.mkdir(parents=True, exist_ok=True)
-        (o_p / "config.json").write_text((in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (o_p / "config.json").write_text(
+            (in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
         (o_p / "quantization_config.json").write_text(
             json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 4.0, "head_bits": 5}),
             encoding="utf-8",
         )
         save_file(
             {
-                "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 40), dtype=torch.int16),
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
                 "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
@@ -895,7 +928,9 @@ def test_run_quant_job_receipt_and_user_recipe_provenance(tmp_path: Path, capsys
             target_bpw=4.0,
             recipe_path=rcp,
         ),
-        convert_mod=SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main),
+        convert_mod=SimpleNamespace(
+            parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+        ),
         exl3_quant_mod=SimpleNamespace(),
         exl3_linear_mod=SimpleNamespace(),
     )
@@ -937,7 +972,10 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
         "model.layers.0.self_attn.o_proj",
     ]
     for tn in t_names:
-        save_file({"hout_diag": torch.ones((128,), dtype=torch.float32)}, str(hout_dir / f"{tn}.safetensors"))
+        save_file(
+            {"hout_diag": torch.ones((128,), dtype=torch.float32)},
+            str(hout_dir / f"{tn}.safetensors"),
+        )
     (prep_root / "block_kl.json").write_text(
         json.dumps({"probe_bpw": 2.5, "block_kl": {"model.layers.0.self_attn": 1.0}}),
         encoding="utf-8",
@@ -1109,9 +1147,7 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
         ),
         encoding="utf-8",
     )
-    yaml_text, bits_map = compile_recipe_from_sc_measure(
-        sc_json, 4.0, topo, default_head_bits=6
-    )
+    yaml_text, bits_map = compile_recipe_from_sc_measure(sc_json, 4.0, topo, default_head_bits=6)
     parsed = yaml.safe_load(yaml_text)
     assert parsed["target_bpw"] == 4
     assert parsed["head_bits"] == 6
@@ -1194,7 +1230,9 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
 
     # Preflight shows probe-free shaped MILP when alloc_mode=auto/shaped and cache hit when file exists.
     host = HostProfile(
-        gpus=(GpuInfo(index=0, name="RTX 4090", vram_gb=24.0, vram_free_gb=23.5, compute_cap="8.9"),),
+        gpus=(
+            GpuInfo(index=0, name="RTX 4090", vram_gb=24.0, vram_free_gb=23.5, compute_cap="8.9"),
+        ),
         ram_gb=64.0,
         ram_available_gb=58.0,
         shm_free_gb=32.0,
@@ -1211,22 +1249,49 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
         num_q_heads=32,
         num_kv_heads=8,
     )
-    fp = {"has_weights": True, "bf16_gb": 55.0, "est_exl3_gb": 16.0, "max_layer_bf16_gb": 1.8, "head_bf16_gb": 1.6, "embed_bf16_gb": 1.6}
-    plan_shaped = plan_preflight(replace_cfg := QuantJobConfig(in_dir=tmp_path, work_dir=tmp_path / "w", out_dir=tmp_path / "o", target_bpw=4.0, effort="max", alloc_mode="auto"), topo, host, fp)
+    fp = {
+        "has_weights": True,
+        "bf16_gb": 55.0,
+        "est_exl3_gb": 16.0,
+        "max_layer_bf16_gb": 1.8,
+        "head_bf16_gb": 1.6,
+        "embed_bf16_gb": 1.6,
+    }
+    plan_shaped = plan_preflight(
+        replace_cfg := QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=4.0,
+            effort="max",
+            alloc_mode="auto",
+        ),
+        topo,
+        host,
+        fp,
+    )
     assert "probe-free" in plan_shaped["recipe_action"]
 
     prep = tmp_path / "w" / "prep"
     prep.mkdir(parents=True)
     (prep / "shaped_sens.json").write_text("{}", encoding="utf-8")
     plan_cached = plan_preflight(replace_cfg, topo, host, fp)
-    assert "cached" in plan_cached["recipe_action"] and "shaped_sens.json" in plan_cached["recipe_action"]
+    assert (
+        "cached" in plan_cached["recipe_action"]
+        and "shaped_sens.json" in plan_cached["recipe_action"]
+    )
 
     plan_probe = plan_preflight(
-        QuantJobConfig(in_dir=tmp_path, work_dir=tmp_path / "w2", out_dir=tmp_path / "o", target_bpw=4.0, effort="max", alloc_mode="probe"),
+        QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w2",
+            out_dir=tmp_path / "o",
+            target_bpw=4.0,
+            effort="max",
+            alloc_mode="probe",
+        ),
         topo,
         host,
         fp,
     )
     assert "probe_2.5bpw" in plan_probe["recipe_action"]
-
-

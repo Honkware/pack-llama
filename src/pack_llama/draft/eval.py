@@ -363,8 +363,8 @@ def _build_draft_convert_argv(
         if hreg_val is None:
             meta = _load_hess_meta(cfg.hess_dir)
             summary = meta.get("_summary") if isinstance(meta.get("_summary"), dict) else {}
-            if summary.get("recommended_hreg") is not None:
-                hreg_val = float(summary["recommended_hreg"])
+            if (summary or {}).get("recommended_hreg") is not None:
+                hreg_val = float((summary or {})["recommended_hreg"])
             elif meta:
                 hreg_val = recommend_hreg(meta)
         if hreg_val is not None:
@@ -462,7 +462,9 @@ def run_draft_job(
             max_rows=cfg.cal_rows,
             max_cols=cfg.cal_cols,
             max_bytes=cfg.cache_max_bytes,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}" if torch.cuda.is_available() else "cpu",
+            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
+            if torch.cuda.is_available()
+            else "cpu",
             capture_fn=capture_fn,
         )
 
@@ -473,6 +475,7 @@ def run_draft_job(
     if convert_mod is None:
         from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
 
+    assert convert_mod is not None
     parsed = convert_mod.parser.parse_args(argv)
     in_args, job_state, ok, err = convert_mod.prepare(parsed)
     if not ok:
@@ -485,7 +488,9 @@ def run_draft_job(
             cfg.out_dir,
             cfg.draft_dir,
             target_cache,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}" if torch.cuda.is_available() else "cpu",
+            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
+            if torch.cuda.is_available()
+            else "cpu",
             polish_fn=polish_fn,
         )
     else:
@@ -506,7 +511,9 @@ def run_draft_job(
             bf16_draft_dir=cfg.draft_dir,
             compare_draft_dir=cfg.compare_draft,
             eval_suite=cfg.eval_suite,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}" if torch.cuda.is_available() else "cpu",
+            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
+            if torch.cuda.is_available()
+            else "cpu",
             out_json=bench_path,
             eval_fn=bench_fn,
         )
@@ -589,10 +596,7 @@ def run_draft_batch(
     if not rates:
         raise ValueError("bitrates must be non-empty")
     run_one = job_fn or run_draft_job
-    jobs = [
-        replace(cfg, target_bpw=b, out_dir=cfg.out_dir / f"{b:g}bpw")
-        for b in rates
-    ]
+    jobs = [replace(cfg, target_bpw=b, out_dir=cfg.out_dir / f"{b:g}bpw") for b in rates]
     if cfg.dry_run:
         return {
             "dry_run": True,

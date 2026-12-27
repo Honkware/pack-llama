@@ -172,7 +172,9 @@ def test_refit_scales_kronecker_fp16_improves_loss_and_respects_guards() -> None
     true_su = torch.linspace(0.5, 2.0, in_dim)
     true_sv = torch.linspace(0.5, 1.5, out_dim)
     true_sv[0] = 0.0
-    w_tgt = (true_su.unsqueeze(1) * q) * true_sv.unsqueeze(0) + 0.05 * torch.randn((in_dim, out_dim), generator=g)
+    w_tgt = (true_su.unsqueeze(1) * q) * true_sv.unsqueeze(0) + 0.05 * torch.randn(
+        (in_dim, out_dim), generator=g
+    )
 
     a_in = torch.randn((in_dim, in_dim), generator=g)
     h_in = (a_in.T @ a_in) / in_dim + 0.1 * torch.eye(in_dim)
@@ -193,8 +195,12 @@ def test_refit_scales_kronecker_fp16_improves_loss_and_respects_guards() -> None
     assert float(sv_refit[0].item()) == 0.0
     assert float(su_refit.abs().to(torch.float32).max().item()) <= 1.75 + 1e-3
 
-    e0 = (init_su.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * init_sv.to(torch.float64).unsqueeze(0) - w_tgt.to(torch.float64)
-    e1 = (su_refit.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * sv_refit.to(torch.float64).unsqueeze(0) - w_tgt.to(torch.float64)
+    e0 = (init_su.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * init_sv.to(
+        torch.float64
+    ).unsqueeze(0) - w_tgt.to(torch.float64)
+    e1 = (su_refit.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * sv_refit.to(
+        torch.float64
+    ).unsqueeze(0) - w_tgt.to(torch.float64)
     l0 = float(((h_in.to(torch.float64) @ e0) * (e0 @ h_out.to(torch.float64))).sum().item())
     l1 = float(((h_in.to(torch.float64) @ e1) * (e1 @ h_out.to(torch.float64))).sum().item())
     assert l1 < 0.25 * l0
@@ -257,7 +263,9 @@ def test_install_exl3_hooks_stock_positional_regularize() -> None:
     mock_mod.had_k = 16
     mock_mod.had_n = 16
     mock_mod.codebook_scale = 1.24371088
-    mock_mod.block_rms = lambda x, dim, keepdim=False: x.float().square().mean(dim=dim, keepdim=keepdim).sqrt()
+    mock_mod.block_rms = lambda x, dim, keepdim=False: (
+        x.float().square().mean(dim=dim, keepdim=keepdim).sqrt()
+    )
     mock_mod.blockwise_preapply_had_r_ = lambda x, n: x
     mock_mod.blockwise_preapply_had_l_ = lambda x, k: x
     mock_mod.g_scale_gss = lambda w, flag, qa, pb=None: (0.75, torch.tensor(0.01))
@@ -305,11 +313,20 @@ def test_apply_block_vo_diagonal_transform_invariance() -> None:
     x_o = torch.randn((32, n_q_dim), dtype=torch.float32) * scales.unsqueeze(0)
     h_o_orig = (x_o.T @ x_o) / 32.0
 
-    v_lin = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
-    o_lin = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    v_lin = types.SimpleNamespace(
+        key="layers.0.self_attn.v_proj",
+        inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None),
+    )
+    o_lin = types.SimpleNamespace(
+        key="layers.0.self_attn.o_proj",
+        qmap="block.attn.o",
+        inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None),
+    )
     capture_h = {"block.attn.o": {"H": h_o_orig.clone()}}
 
-    ok = apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_ATTN_GATE)
+    ok = apply_block_vo_diagonal_transform(
+        [v_lin, o_lin], capture_h, traits=ArchTrait.HAS_ATTN_GATE
+    )
     assert ok is True
 
     # Check exact functional invariance on GQA expanded V -> O
@@ -321,8 +338,10 @@ def test_apply_block_vo_diagonal_transform_invariance() -> None:
     assert torch.allclose(y_ref, y_new, atol=1e-5, rtol=1e-4)
 
     # Verify HAS_V_NORM skips cleanly
-    assert apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_V_NORM) is False
-
+    assert (
+        apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_V_NORM)
+        is False
+    )
 
 
 def test_sinkhorn_fisher_positional_refit_and_hout_vo() -> None:
@@ -355,14 +374,19 @@ def test_sinkhorn_fisher_positional_refit_and_hout_vo() -> None:
     mock_mod.had_k = 128
     mock_mod.had_n = 128
     mock_mod.codebook_scale = 1.24371088
-    mock_mod.block_rms = lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12)
+    mock_mod.block_rms = lambda x, dim, keepdim=True: torch.sqrt(
+        x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+    )
     mock_mod.blockwise_preapply_had_r_ = lambda x, n: x
     mock_mod.blockwise_preapply_had_l_ = lambda x, k: x
     mock_mod.g_scale_gss = lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01))
     mock_mod.regularize = lambda *a, **kw: ("orig",)
     mock_mod.refit_scales = lambda *a, **kw: ("orig_refit",)
 
-    install_exl3_hooks(Exl3HookConfig(enable_eh14=True, enable_kron_refit=True, enable_sinkhorn_fisher=True), target_module=mock_mod)
+    install_exl3_hooks(
+        Exl3HookConfig(enable_eh14=True, enable_kron_refit=True, enable_sinkhorn_fisher=True),
+        target_module=mock_mod,
+    )
     try:
         wt = torch.randn((32, 32), dtype=torch.float32)
         qt = wt + 0.05 * torch.randn_like(wt)
@@ -396,9 +420,24 @@ def test_sinkhorn_fisher_positional_refit_and_hout_vo() -> None:
     w_o_orig = torch.randn((n_q_dim, d_model), dtype=torch.float32)
     h_o = torch.eye(n_q_dim, dtype=torch.float32)
     o_ho = torch.linspace(0.2, 8.0, d_model)
-    v_lin = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
-    o_lin = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
-    assert apply_block_vo_diagonal_transform([v_lin, o_lin], {"block.attn.o": {"H": h_o}}, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
+    v_lin = types.SimpleNamespace(
+        key="layers.0.self_attn.v_proj",
+        inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None),
+    )
+    o_lin = types.SimpleNamespace(
+        key="layers.0.self_attn.o_proj",
+        qmap="block.attn.o",
+        inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None),
+    )
+    assert (
+        apply_block_vo_diagonal_transform(
+            [v_lin, o_lin],
+            {"block.attn.o": {"H": h_o}},
+            traits=ArchTrait.HAS_ATTN_GATE,
+            o_hout_diag=o_ho,
+        )
+        is True
+    )
     x_in = torch.randn((4, d_model))
     v_ref = (x_in @ w_v_orig).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
     v_new = (x_in @ v_lin.inner.weight).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
@@ -415,8 +454,12 @@ def test_select_low_kurtosis_hadamard_signs_and_hook_wiring() -> None:
     su = torch.ones((128, 1), dtype=torch.float32)
     sv = torch.ones((1, 128), dtype=torch.float32)
 
-    su1, sv1, m1 = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11)
-    su2, sv2, m2 = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11)
+    su1, sv1, m1 = select_low_kurtosis_hadamard_signs(
+        w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11
+    )
+    su2, sv2, m2 = select_low_kurtosis_hadamard_signs(
+        w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11
+    )
     assert torch.equal(su1, su2) and torch.equal(sv1, sv2)
     assert m1 == m2
     assert su1.shape == su.shape and sv1.shape == sv.shape
@@ -435,7 +478,9 @@ def test_select_low_kurtosis_hadamard_signs_and_hook_wiring() -> None:
         had_k=128,
         had_n=128,
         codebook_scale=1.24371088,
-        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(
+            x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+        ),
         blockwise_preapply_had_r_=lambda x, n: x,
         blockwise_preapply_had_l_=lambda x, k: x,
         g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
@@ -476,7 +521,12 @@ def test_refit_scales_kronecker_fp16_ulp_monotonic_and_cholesky_cache() -> None:
         w_tgt, q, h_in, h_out, su0, sv0, rounds=2, enable_ulp_quadratic_refit=True
     )
     l_plain = _kronecker_loss(
-        w_tgt.double(), q.double(), h_in.double(), h_out.double(), su_plain.double(), sv_plain.double()
+        w_tgt.double(),
+        q.double(),
+        h_in.double(),
+        h_out.double(),
+        su_plain.double(),
+        sv_plain.double(),
     )
     l_ulp = _kronecker_loss(
         w_tgt.double(), q.double(), h_in.double(), h_out.double(), su_ulp.double(), sv_ulp.double()
@@ -564,20 +614,49 @@ def test_apply_block_vo_diagonal_transform_packed64_matches_dense() -> None:
     h_o_packed = _pack_block64_upper(h_o_dense)
     o_ho = torch.linspace(0.5, 4.0, d_model)
 
-    v_dense = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
-    o_dense = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="blk.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    v_dense = types.SimpleNamespace(
+        key="layers.0.self_attn.v_proj",
+        inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None),
+    )
+    o_dense = types.SimpleNamespace(
+        key="layers.0.self_attn.o_proj",
+        qmap="blk.o",
+        inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None),
+    )
     cap_dense = {"blk.o": {"H": h_o_dense.clone()}}
 
-    v_pack = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
-    o_pack = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="blk.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    v_pack = types.SimpleNamespace(
+        key="layers.0.self_attn.v_proj",
+        inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None),
+    )
+    o_pack = types.SimpleNamespace(
+        key="layers.0.self_attn.o_proj",
+        qmap="blk.o",
+        inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None),
+    )
     cap_pack = {"blk.o": {"H": h_o_packed}}
 
-    assert apply_block_vo_diagonal_transform([v_dense, o_dense], cap_dense, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
-    assert apply_block_vo_diagonal_transform([v_pack, o_pack], cap_pack, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
+    assert (
+        apply_block_vo_diagonal_transform(
+            [v_dense, o_dense], cap_dense, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho
+        )
+        is True
+    )
+    assert (
+        apply_block_vo_diagonal_transform(
+            [v_pack, o_pack], cap_pack, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho
+        )
+        is True
+    )
 
     assert torch.allclose(v_pack.inner.weight, v_dense.inner.weight, atol=1e-5, rtol=1e-5)
     assert torch.allclose(o_pack.inner.weight, o_dense.inner.weight, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(_unpack_block64_upper(cap_pack["blk.o"]["H"], n_q_dim), cap_dense["blk.o"]["H"], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(
+        _unpack_block64_upper(cap_pack["blk.o"]["H"], n_q_dim),
+        cap_dense["blk.o"]["H"],
+        atol=1e-4,
+        rtol=1e-4,
+    )
 
 
 def test_select_low_kurtosis_hadamard_signs_outlier_finite_and_scaled_ldl_cache() -> None:
@@ -592,7 +671,9 @@ def test_select_low_kurtosis_hadamard_signs_outlier_finite_and_scaled_ldl_cache(
         w[15, 31] = -300.0
         su = torch.ones((128, 1), dtype=dt)
         sv = torch.ones((1, 128), dtype=dt)
-        su_out, sv_out, meta = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=4, seed=5)
+        su_out, sv_out, meta = select_low_kurtosis_hadamard_signs(
+            w, su, sv, had_k=128, had_n=128, num_trials=4, seed=5
+        )
         assert math.isfinite(meta["score_before"])
         assert math.isfinite(meta["score_after"])
         assert torch.isfinite(su_out).all()
@@ -602,7 +683,9 @@ def test_select_low_kurtosis_hadamard_signs_outlier_finite_and_scaled_ldl_cache(
     # scaled_ldl cache key must isolate distinct su vectors sharing the same H_orig.
     calls = 0
 
-    def _mock_scaled_ldl(h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict) -> torch.Tensor:
+    def _mock_scaled_ldl(
+        h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict
+    ) -> torch.Tensor:
         nonlocal calls
         calls += 1
         s = su_t.reshape(-1).float()
@@ -648,7 +731,9 @@ def test_refit_scales_batch_hook_per_tensor_meta_and_fallback() -> None:
     sentinel_su1 = torch.full((k_dim, 1), 1.25, dtype=torch.float32)
     sentinel_sv1 = torch.full((1, n_dim), 0.75, dtype=torch.float32)
 
-    def _mock_refit_batch(w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0):
+    def _mock_refit_batch(
+        w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0
+    ):
         return (
             [su_list[0].clone(), sentinel_su1.clone()],
             [sv_list[0].clone(), sentinel_sv1.clone()],
@@ -659,7 +744,9 @@ def test_refit_scales_batch_hook_per_tensor_meta_and_fallback() -> None:
         had_k=32,
         had_n=32,
         codebook_scale=1.24371088,
-        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(
+            x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+        ),
         blockwise_preapply_had_r_=lambda x, n: x,
         blockwise_preapply_had_l_=lambda x, k: x,
         g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
@@ -749,8 +836,15 @@ def test_block_vo_external_hin_hook_invariance_and_disk_immutability(tmp_path: P
     save_file({"hin": hin_packed, "hout_diag": ho_diag}, str(st_path))
     raw_bytes_before = st_path.read_bytes()
 
-    v_lin = SimpleNamespace(key=v_key, qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
-    o_lin = SimpleNamespace(key=o_key, qmap="block.attn.o", in_features=n_q, inner=SimpleNamespace(weight=w_o.clone(), bias=None))
+    v_lin = SimpleNamespace(
+        key=v_key, qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None)
+    )
+    o_lin = SimpleNamespace(
+        key=o_key,
+        qmap="block.attn.o",
+        in_features=n_q,
+        inner=SimpleNamespace(weight=w_o.clone(), bias=None),
+    )
     x_in = torch.randn((4, d_model), dtype=torch.float32)
     v_ref = (x_in @ w_v).view(4, 1, n_kv).expand(4, 2, n_kv).reshape(4, n_q)
     y_ref = v_ref @ w_o
@@ -764,8 +858,12 @@ def test_block_vo_external_hin_hook_invariance_and_disk_immutability(tmp_path: P
         hd, _ = convert_mod.get_H_data(in_args, o_lin, capture_H, None)
         seen_h["o"] = hd["H"].clone()
 
-    def _orig_quantize_parallel(in_args, linears, config, strategy, idx, devices, ratios, capture_H):
-        return _orig_quantize_single(in_args, linears, config, strategy, idx, devices, ratios, capture_H)
+    def _orig_quantize_parallel(
+        in_args, linears, config, strategy, idx, devices, ratios, capture_H
+    ):
+        return _orig_quantize_single(
+            in_args, linears, config, strategy, idx, devices, ratios, capture_H
+        )
 
     convert_mod = SimpleNamespace(
         get_H_data=_orig_get_h_data,
@@ -804,12 +902,35 @@ def test_block_vo_skips_v_proj_ctx_has_v_norm_and_missing_hin(tmp_path: Path) ->
     w_v = torch.randn((128, 64), dtype=torch.float32)
     w_o = torch.randn((128, 128), dtype=torch.float32)
     h_o = torch.eye(128, dtype=torch.float32) * 2.0
-    v_lin = SimpleNamespace(key="layers.0.self_attn.v_proj", qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
-    v_ctx = SimpleNamespace(key="layers.0.self_attn.v_proj_ctx", qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
-    o_lin = SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", in_features=128, inner=SimpleNamespace(weight=w_o.clone(), bias=None))
+    v_lin = SimpleNamespace(
+        key="layers.0.self_attn.v_proj",
+        qmap="block.attn.input",
+        inner=SimpleNamespace(weight=w_v.clone(), bias=None),
+    )
+    v_ctx = SimpleNamespace(
+        key="layers.0.self_attn.v_proj_ctx",
+        qmap="block.attn.input",
+        inner=SimpleNamespace(weight=w_v.clone(), bias=None),
+    )
+    o_lin = SimpleNamespace(
+        key="layers.0.self_attn.o_proj",
+        qmap="block.attn.o",
+        in_features=128,
+        inner=SimpleNamespace(weight=w_o.clone(), bias=None),
+    )
 
-    assert apply_block_vo_diagonal_transform([v_lin, v_ctx, o_lin], {"block.attn.o": {"H": h_o.clone()}}) is False
-    assert apply_block_vo_diagonal_transform([v_lin, o_lin], None, traits=ArchTrait.HAS_V_NORM, o_hin=h_o.clone()) is False
+    assert (
+        apply_block_vo_diagonal_transform(
+            [v_lin, v_ctx, o_lin], {"block.attn.o": {"H": h_o.clone()}}
+        )
+        is False
+    )
+    assert (
+        apply_block_vo_diagonal_transform(
+            [v_lin, o_lin], None, traits=ArchTrait.HAS_V_NORM, o_hin=h_o.clone()
+        )
+        is False
+    )
     assert torch.equal(v_lin.inner.weight, w_v)
 
     convert_mod = SimpleNamespace(
@@ -818,7 +939,9 @@ def test_block_vo_skips_v_proj_ctx_has_v_norm_and_missing_hin(tmp_path: Path) ->
     )
     handle = install_block_vo_hooks(convert_mod, traits=ArchTrait.NONE)
     try:
-        convert_mod.quantize_linears_single({}, [v_lin, o_lin], SimpleNamespace(head_dim=64), {}, 0, [0], [1.0], None)
+        convert_mod.quantize_linears_single(
+            {}, [v_lin, o_lin], SimpleNamespace(head_dim=64), {}, 0, [0], [1.0], None
+        )
         assert handle["stats"]["vo_applied"] == 0
     finally:
         remove_block_vo_hooks(convert_mod, handle)

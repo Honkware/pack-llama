@@ -112,8 +112,10 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
                 cc = parts[4] if len(parts) >= 5 else ""
                 bdf = parts[5] if len(parts) >= 6 else ""
                 # Heuristic relative throughput weight refined when micro-benchmark runs on GPU.
-                tps = 1.6 if "5090" in name or "b200" in name.lower() else (
-                    1.3 if "h100" in name.lower() or "h200" in name.lower() else 1.0
+                tps = (
+                    1.6
+                    if "5090" in name or "b200" in name.lower()
+                    else (1.3 if "h100" in name.lower() or "h200" in name.lower() else 1.0)
                 )
                 parsed_gpus.append(
                     GpuInfo(
@@ -166,12 +168,12 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
 
     shm_free_gb = 0.0
     if Path("/dev/shm").exists():
-        shm_free_gb = round(shutil.disk_usage("/dev/shm").free / (1024.0 ** 3), 2)
+        shm_free_gb = round(shutil.disk_usage("/dev/shm").free / (1024.0**3), 2)
 
     target = Path(work_dir).expanduser()
     while not target.exists() and target != target.parent:
         target = target.parent
-    disk_free_gb = round(shutil.disk_usage(target).free / (1024.0 ** 3), 2)
+    disk_free_gb = round(shutil.disk_usage(target).free / (1024.0**3), 2)
 
     has_xet = importlib.util.find_spec("hf_xet") is not None
     return HostProfile(
@@ -322,7 +324,11 @@ def _schedule_ready(state: PoolState, now: float) -> tuple[PoolState, list[PoolE
             continue
         # When G > R on quant tasks, give surplus GPUs to heaviest (LPT-first) rungs from second 0.
         alloc = task.min_gpus
-        if task.stage == "quant" and ready_quant_count > 0 and len(free) > ready_quant_count * task.min_gpus:
+        if (
+            task.stage == "quant"
+            and ready_quant_count > 0
+            and len(free) > ready_quant_count * task.min_gpus
+        ):
             share = (len(free) + ready_quant_count - 1) // ready_quant_count
             alloc = min(task.max_gpus, max(task.min_gpus, share))
             ready_quant_count -= 1
@@ -332,7 +338,9 @@ def _schedule_ready(state: PoolState, now: float) -> tuple[PoolState, list[PoolE
         chosen, free = _pick_gpus(free, alloc, gpu_map, task.prefer_fast_gpu)
         active[task.task_id] = ActiveJob(task=task, gpus=chosen, started_at=now)
         pending.remove(task)
-        effects.append(PoolEffect(kind="launch", task_id=task.task_id, gpus=chosen, note=task.stage))
+        effects.append(
+            PoolEffect(kind="launch", task_id=task.task_id, gpus=chosen, note=task.stage)
+        )
 
     # Tail-Split: when no runnable task can use remaining free GPUs, donate them to slowest active quant.
     still_runnable = any(
@@ -341,11 +349,16 @@ def _schedule_ready(state: PoolState, now: float) -> tuple[PoolState, list[PoolE
     )
     if free and not still_runnable and active:
         donatable = [
-            job for job in active.values()
-            if job.task.stage == "quant" and len(job.gpus) < job.task.max_gpus and job.progress < 0.85
+            job
+            for job in active.values()
+            if job.task.stage == "quant"
+            and len(job.gpus) < job.task.max_gpus
+            and job.progress < 0.85
         ]
         # Highest remaining work first.
-        donatable.sort(key=lambda j: (-(j.task.est_cost * (1.0 - j.progress)), j.task.bits, j.task.task_id))
+        donatable.sort(
+            key=lambda j: (-(j.task.est_cost * (1.0 - j.progress)), j.task.bits, j.task.task_id)
+        )
         for job in donatable:
             while free and len(job.gpus) < job.task.max_gpus:
                 chosen, free = _pick_gpus(free, 1, gpu_map, prefer_fast=True)
@@ -457,7 +470,7 @@ def write_tail_split_manifest(path: Path, donated_gpus: dict[str, list[int]]) ->
 class ShmLayerRing:
     """Bounded refcounted /dev/shm layer buffer with POSIX_FADV_DONTNEED page-cache hygiene."""
 
-    def __init__(self, root: Path, max_slots: int = 6, max_bytes: int = 32 * 1024 ** 3) -> None:
+    def __init__(self, root: Path, max_slots: int = 6, max_bytes: int = 32 * 1024**3) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_slots = max(1, max_slots)
@@ -478,7 +491,9 @@ class ShmLayerRing:
             raise ValueError("consumers must be >= 1")
         size = src_path.stat().st_size
         if not self.can_stage(size):
-            raise RuntimeError(f"ring full: slots={len(self._refs)}/{self.max_slots}, bytes={self.active_bytes}+{size}")
+            raise RuntimeError(
+                f"ring full: slots={len(self._refs)}/{self.max_slots}, bytes={self.active_bytes}+{size}"
+            )
         dst = self.root / f"layer_{layer_idx:04d}.safetensors"
         fd_src = os.open(src_path, os.O_RDONLY)
         try:

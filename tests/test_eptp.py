@@ -47,8 +47,20 @@ def test_compute_eptp_target_weight_zero_drift_and_trust_region() -> None:
 def test_run_selective_eptp_repack_monotonic_rollback() -> None:
     torch.manual_seed(19)
     state = {
-        "k1": (torch.zeros((8, 8)), torch.ones((8, 8)) * 0.1, torch.ones((8, 8)), torch.eye(8), None),
-        "k2": (torch.zeros((8, 8)), torch.ones((8, 8)) * 0.1, torch.ones((8, 8)), torch.eye(8), None),
+        "k1": (
+            torch.zeros((8, 8)),
+            torch.ones((8, 8)) * 0.1,
+            torch.ones((8, 8)),
+            torch.eye(8),
+            None,
+        ),
+        "k2": (
+            torch.zeros((8, 8)),
+            torch.ones((8, 8)) * 0.1,
+            torch.ones((8, 8)),
+            torch.eye(8),
+            None,
+        ),
     }
     val_kld = [0.10]
     applied_w: dict[str, torch.Tensor] = {}

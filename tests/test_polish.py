@@ -111,7 +111,9 @@ def test_chunked_skewed_fkl_matches_full_vocab_autograd_exact() -> None:
     for alpha in (0.0, 0.1, 0.25):
         for temp in (1.0, 1.5):
             h_c = h_s.detach().clone().requires_grad_(True)
-            loss_c = chunked_skewed_fkl(h_c, h_t, w_vd, alpha=alpha, temperature=temp, chunk_size=19)
+            loss_c = chunked_skewed_fkl(
+                h_c, h_t, w_vd, alpha=alpha, temperature=temp, chunk_size=19
+            )
             (grad_c,) = torch.autograd.grad(loss_c, h_c)
 
             h_ref = h_s.detach().clone().requires_grad_(True)
@@ -165,7 +167,9 @@ def test_diagonal_fisher_tr_roco_projection_and_rollback_gate() -> None:
         opt.step()
         # Verify exact FP16 representability and trust-region bound.
         assert torch.equal(svh.detach(), svh.detach().half().float())
-        step_rel = float(torch.linalg.norm(svh.detach() - prev).item()) / max(float(torch.linalg.norm(prev).item()), 1e-6)
+        step_rel = float(torch.linalg.norm(svh.detach() - prev).item()) / max(
+            float(torch.linalg.norm(prev).item()), 1e-6
+        )
         assert step_rel <= 0.035
 
     loss1 = float((p_t * (lp_t - F.log_softmax((x @ w) * svh, dim=-1))).sum(dim=-1).mean().item())
@@ -176,7 +180,9 @@ def test_diagonal_fisher_tr_roco_projection_and_rollback_gate() -> None:
     ok, msg = evaluate_polish_rollback(before, {"mean": 0.017, "med": 0.007, "p99": 0.102})
     assert ok is True and "accepted" in msg
 
-    ok_p99, msg_p99 = evaluate_polish_rollback(before, {"mean": 0.017, "med": 0.007, "p99": 0.105}, max_p99_regress=0.03)
+    ok_p99, msg_p99 = evaluate_polish_rollback(
+        before, {"mean": 0.017, "med": 0.007, "p99": 0.105}, max_p99_regress=0.03
+    )
     assert ok_p99 is False and "p99" in msg_p99
 
     ok_med, msg_med = evaluate_polish_rollback(before, {"mean": 0.018, "med": 0.009, "p99": 0.095})
@@ -242,7 +248,9 @@ def test_load_shard_map_from_index(tmp_path) -> None:
 
     from pack_llama.polish import load_shard_map
 
-    idx = {"weight_map": {"model.layers.0.self_attn.q_proj.svh": "model-00001-of-00002.safetensors"}}
+    idx = {
+        "weight_map": {"model.layers.0.self_attn.q_proj.svh": "model-00001-of-00002.safetensors"}
+    }
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(idx), encoding="utf-8")
     smap = load_shard_map(tmp_path)
     assert smap["model.layers.0.self_attn.q_proj.svh"] == "model-00001-of-00002.safetensors"
@@ -294,7 +302,12 @@ def test_chunked_skewed_fkl_softcap_huber_conf_and_ulp_snap() -> None:
 
     # Softcap eval parity
     kl_eval = _chunked_kl_per_token(
-        h_s.detach(), h_t, w_vd, chunk_size=17, output_multiplier=out_mult, final_logit_softcapping=softcap
+        h_s.detach(),
+        h_t,
+        w_vd,
+        chunk_size=17,
+        output_multiplier=out_mult,
+        final_logit_softcapping=softcap,
     )
     kl_ref = (p * (lp - F.log_softmax(ls.detach(), dim=-1))).sum(dim=-1).clamp(min=0.0)
     assert torch.allclose(kl_eval, kl_ref, atol=1e-5)
@@ -314,9 +327,13 @@ def test_chunked_skewed_fkl_softcap_huber_conf_and_ulp_snap() -> None:
     next_16 = torch.nextafter(base_16, torch.tensor([2.0], dtype=torch.float16))
     x_mid = torch.tensor([0.5 * (float(base_16) + float(next_16)) - 1e-5], dtype=torch.float32)
     # Positive grad wants smaller value -> stays at base_16
-    assert float(snap_fp16_with_grad(x_mid, torch.tensor([1.0]), midpoint_band=0.5)) == float(base_16)
+    assert float(snap_fp16_with_grad(x_mid, torch.tensor([1.0]), midpoint_band=0.5)) == float(
+        base_16
+    )
     # Negative grad wants larger value -> snaps up to next_16
-    assert float(snap_fp16_with_grad(x_mid, torch.tensor([-1.0]), midpoint_band=0.5)) == float(next_16)
+    assert float(snap_fp16_with_grad(x_mid, torch.tensor([-1.0]), midpoint_band=0.5)) == float(
+        next_16
+    )
 
 
 def test_exl3_bilateral_autograd_matches_explicit_oracle() -> None:
@@ -353,7 +370,9 @@ def test_exl3_bilateral_autograd_matches_explicit_oracle() -> None:
 
     # Non-128-aligned slice_cols must be rejected.
     with pytest.raises(ValueError):
-        EXL3BilateralAutograd.apply(x.detach(), suh.detach(), svh.detach(), w_rot, None, 64, 0.0, None)
+        EXL3BilateralAutograd.apply(
+            x.detach(), suh.detach(), svh.detach(), w_rot, None, 64, 0.0, None
+        )
 
 
 def test_run_exl3_torch_polish_speedup_defaults() -> None:
@@ -391,7 +410,13 @@ def test_closed_form_block_ridge_fp16_and_rollback() -> None:
     y_q_val = y_ref_val / true_drift.unsqueeze(0)
 
     new_s, meta = solve_diagonal_ridge_fp16(
-        y_q, y_ref, base_s, ridge_lambda=1e-4, max_rel_step=0.05, eval_y_quant=y_q_val, eval_y_ref=y_ref_val
+        y_q,
+        y_ref,
+        base_s,
+        ridge_lambda=1e-4,
+        max_rel_step=0.05,
+        eval_y_quant=y_q_val,
+        eval_y_ref=y_ref_val,
     )
     assert meta["accepted"] == 1.0
     assert new_s.dtype == torch.float16
@@ -399,7 +424,13 @@ def test_closed_form_block_ridge_fp16_and_rollback() -> None:
 
     # Rollback rejects shift that worsens held-out val set.
     bad_s, bad_meta = solve_diagonal_ridge_fp16(
-        y_q, y_ref, base_s, ridge_lambda=1e-4, max_rel_step=0.05, eval_y_quant=y_ref_val * true_drift, eval_y_ref=y_ref_val
+        y_q,
+        y_ref,
+        base_s,
+        ridge_lambda=1e-4,
+        max_rel_step=0.05,
+        eval_y_quant=y_ref_val * true_drift,
+        eval_y_ref=y_ref_val,
     )
     assert bad_meta["accepted"] == 0.0
     assert torch.equal(bad_s, base_s)
@@ -446,7 +477,14 @@ def test_align_moe_router_ridge_and_recommend_stage5_tuning() -> None:
     x_q_va = x_ref_va @ drift_mat
 
     w_aligned, meta = align_moe_router_ridge(
-        w_router, x_q_tr, x_ref_tr, x_quant_val=x_q_va, x_ref_val=x_ref_va, top_k=2, ridge_lambda=1e-2, max_rel_frob=0.2
+        w_router,
+        x_q_tr,
+        x_ref_tr,
+        x_quant_val=x_q_va,
+        x_ref_val=x_ref_va,
+        top_k=2,
+        ridge_lambda=1e-2,
+        max_rel_frob=0.2,
     )
     assert meta["accepted"] == 1.0
     assert meta["topk_agreement_after"] >= meta["topk_agreement_before"]
@@ -454,15 +492,21 @@ def test_align_moe_router_ridge_and_recommend_stage5_tuning() -> None:
     assert w_aligned.shape == w_router.shape
 
     # Zero-drift case rejects noisy / non-improving update cleanly.
-    w_same, meta_same = align_moe_router_ridge(w_router, x_ref_tr, x_ref_tr, x_quant_val=x_ref_va, x_ref_val=x_ref_va)
+    w_same, meta_same = align_moe_router_ridge(
+        w_router, x_ref_tr, x_ref_tr, x_quant_val=x_ref_va, x_ref_val=x_ref_va
+    )
     assert meta_same["accepted"] == 0.0
     assert torch.equal(w_same, w_router)
 
     t24 = recommend_stage5_tuning(vram_gib=24.0, model_vram_gib=10.5)
     t32 = recommend_stage5_tuning(vram_gib=32.0, model_vram_gib=10.5)
     t80 = recommend_stage5_tuning(vram_gib=80.0, model_vram_gib=15.0)
-    assert t24["slice_cols"] == 2048 and t24["checkpoint_stride"] == 1 and t24["micro_batch_size"] == 2
-    assert t32["slice_cols"] == 4096 and t32["checkpoint_stride"] == 2 and t32["micro_batch_size"] == 2
+    assert (
+        t24["slice_cols"] == 2048 and t24["checkpoint_stride"] == 1 and t24["micro_batch_size"] == 2
+    )
+    assert (
+        t32["slice_cols"] == 4096 and t32["checkpoint_stride"] == 2 and t32["micro_batch_size"] == 2
+    )
     assert t80["slice_cols"] == 4096 and t80["checkpoint_stride"] == 2
     t_tight = recommend_stage5_tuning(vram_gib=18.0, model_vram_gib=10.5)
     assert t_tight["micro_batch_size"] == 1
@@ -531,7 +575,9 @@ def test_streamed_layer_stage5_step_matches_full_autograd_exact() -> None:
     for b_ref, b_str in zip(blocks_ref, blocks_str, strict=True):
         assert b_str.w_frozen.device.type == "cpu"
         assert b_str.inner.trellis.device.type == "cpu"
-        for (n_r, p_r), (n_s, p_s) in zip(b_ref.named_parameters(), b_str.named_parameters(), strict=True):
+        for (n_r, p_r), (n_s, p_s) in zip(
+            b_ref.named_parameters(), b_str.named_parameters(), strict=True
+        ):
             assert n_r == n_s
             assert p_r.grad is not None and p_s.grad is not None
             assert torch.allclose(p_s.grad, p_r.grad, atol=1e-5, rtol=1e-4)
@@ -625,7 +671,10 @@ def test_run_exl3_block_ridge_polish_disables_and_restores_int8_prefill(
     ref_dir = tmp_path / "ref"
     out_dir.mkdir()
     ref_dir.mkdir()
-    save_file({"model.layers.0.mlp.down_proj.svh": torch.ones((16,), dtype=torch.float16)}, str(out_dir / "model.safetensors"))
+    save_file(
+        {"model.layers.0.mlp.down_proj.svh": torch.ones((16,), dtype=torch.float16)},
+        str(out_dir / "model.safetensors"),
+    )
 
     fake_exl3_pkg = ModuleType("exllamav3")
     fake_mods = ModuleType("exllamav3.modules")
@@ -662,7 +711,3 @@ def test_run_exl3_block_ridge_polish_disables_and_restores_int8_prefill(
     assert res["total_blocks"] == 0
     assert seen_modes and all(m == 0 for m in seen_modes)
     assert fake_exl3_q.int8_prefill_mode == 1
-
-
-
-

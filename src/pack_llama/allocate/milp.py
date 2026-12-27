@@ -211,7 +211,9 @@ def ga_eb_anchor(
     diff = log_sc - log_gp
 
     interior_mask = layers >= interior_min_layer
-    offset = float(np.median(diff[interior_mask])) if np.any(interior_mask) else float(np.median(diff))
+    offset = (
+        float(np.median(diff[interior_mask])) if np.any(interior_mask) else float(np.median(diff))
+    )
     residual = diff - offset
     clipped = np.clip(residual, -abs(huber_delta), abs(huber_delta))
     return np.exp(log_gp + offset + clipped)
@@ -629,7 +631,9 @@ def solve_joint_milp(
     body_numel = sum(g.numel for g in groups if not g.is_head and g.pinned_bits is None)
     head_numel = sum(g.numel for g in groups if g.is_head and g.pinned_bits is None)
     pinned_bits_total = sum(g.numel * g.pinned_bits for g in groups if g.pinned_bits is not None)
-    total_budget = body_numel * target_bpw + head_numel * float(default_head_bits) + pinned_bits_total
+    total_budget = (
+        body_numel * target_bpw + head_numel * float(default_head_bits) + pinned_bits_total
+    )
     flat_short, flat_long = _flat_baseline_kl(groups, target_bpw, default_head_bits)
     has_long = any(g.long_kl_by_bits is not None for g in groups)
 
@@ -659,7 +663,9 @@ def solve_joint_milp(
             raise ValueError(f"group {bad_m.name!r} has no valid rates in kl_by_bits")
         common_b = sorted(set.intersection(*(set(v) for v in v_lists)))
         if not common_b:
-            raise RuntimeError(f"HiGHS MILP failed: coupled_group {cname!r} has empty rate intersection")
+            raise RuntimeError(
+                f"HiGHS MILP failed: coupled_group {cname!r} has empty rate intersection"
+            )
         can_collapse = (
             polish_budget <= 0.0
             or all(m.pinned_bits is not None for m in members)
@@ -672,12 +678,12 @@ def solve_joint_milp(
     expand_map: list[list[int]] = []
     emitted_cgroups: set[str] = set()
     for gi, g in enumerate(groups):
-        cname = g.coupled_group
-        if cname is not None and cname in collapsible_cgroups:
-            if cname in emitted_cgroups:
+        cname_g = g.coupled_group
+        if cname_g is not None and cname_g in collapsible_cgroups:
+            if cname_g in emitted_cgroups:
                 continue
-            emitted_cgroups.add(cname)
-            idxs = raw_coupled[cname]
+            emitted_cgroups.add(cname_g)
+            idxs = raw_coupled[cname_g]
             members = [groups[i] for i in idxs]
             common_b = collapsible_cgroups[cname]
             kl_sum = {b: sum(m.kl_by_bits[b] for m in members) for b in common_b}
@@ -692,7 +698,11 @@ def solve_joint_milp(
                 if has_long
                 else None
             )
-            pinned_val = common_b[0] if (len(common_b) == 1 and any(m.pinned_bits is not None for m in members)) else None
+            pinned_val = (
+                common_b[0]
+                if (len(common_b) == 1 and any(m.pinned_bits is not None for m in members))
+                else None
+            )
             solve_groups.append(
                 TensorGroupSens(
                     name=f"__coupled__:{cname}",
@@ -749,14 +759,14 @@ def solve_joint_milp(
         if g.coupled_group is not None:
             coupled_members.setdefault(g.coupled_group, []).append(gi)
     coupling_rows: list[tuple[int, int, float]] = []
-    for members in coupled_members.values():
-        if len(members) < 2:
+    for c_members in coupled_members.values():
+        if len(c_members) < 2:
             continue
-        ref = members[0]
-        all_rates = sorted({b for m in members for b in group_rate_vars[m]})
-        for other in members[1:]:
+        c_ref = c_members[0]
+        all_rates = sorted({b for m in c_members for b in group_rate_vars[m]})
+        for c_other in c_members[1:]:
             for b in all_rates:
-                coupling_rows.append((ref, other, b))
+                coupling_rows.append((c_ref, c_other, b))
 
     n_vars = len(vars_meta)
     c = np.asarray(c_obj, dtype=np.float64)
@@ -800,12 +810,12 @@ def solve_joint_milp(
         ub[row] = polish_budget
         row += 1
 
-    for ref, other, b in coupling_rows:
-        for idx in group_rate_vars[ref].get(b, ()):
+    for c_ref, c_other, b in coupling_rows:
+        for idx in group_rate_vars[c_ref].get(b, ()):
             a_rows.append(row)
             a_cols.append(idx)
             a_vals.append(1.0)
-        for idx in group_rate_vars[other].get(b, ()):
+        for idx in group_rate_vars[c_other].get(b, ()):
             a_rows.append(row)
             a_cols.append(idx)
             a_vals.append(-1.0)
@@ -813,7 +823,13 @@ def solve_joint_milp(
         ub[row] = 0.0
         row += 1
 
-    A = csc_matrix((np.asarray(a_vals, dtype=np.float64), (np.asarray(a_rows, dtype=np.int32), np.asarray(a_cols, dtype=np.int32))), shape=(n_rows, n_vars))
+    A = csc_matrix(
+        (
+            np.asarray(a_vals, dtype=np.float64),
+            (np.asarray(a_rows, dtype=np.int32), np.asarray(a_cols, dtype=np.int32)),
+        ),
+        shape=(n_rows, n_vars),
+    )
     res = milp(c=c, integrality=integrality, bounds=bounds, constraints=LinearConstraint(A, lb, ub))
     if (not res.success or res.x is None) and long_row_idx >= 0:
         keep = np.arange(n_rows) != long_row_idx
@@ -848,7 +864,9 @@ def solve_joint_milp(
                 polish_groups.append(g.name)
             scale = (1.0 - g.polish_discount) if p == 1 else 1.0
             pred_short += g.kl_by_bits[b] * scale
-            pred_long += (g.long_kl_by_bits[b] if g.long_kl_by_bits is not None else g.kl_by_bits[b]) * scale
+            pred_long += (
+                g.long_kl_by_bits[b] if g.long_kl_by_bits is not None else g.kl_by_bits[b]
+            ) * scale
             used_bits += g.numel * b
 
     total_numel = max(1, sum(g.numel for g in groups))
@@ -907,7 +925,10 @@ def decide_sc_auto(
     """James-Stein minimax --sc auto gate with parametric bootstrap LCB95 and SNR guard."""
     body = [g for g in groups if not g.is_head and g.pinned_bits is None]
     densities = np.array(
-        [g.kl_by_bits[_flat_rate(g, target_bpw, default_head_bits)] / max(1, g.numel) for g in body],
+        [
+            g.kl_by_bits[_flat_rate(g, target_bpw, default_head_bits)] / max(1, g.numel)
+            for g in body
+        ],
         dtype=np.float64,
     )
     rel_vars = np.array([g.row_rel_var for g in body], dtype=np.float64)
@@ -973,20 +994,22 @@ def decide_sc_auto(
         if use_sc
         else {g.name: _flat_rate(g, target_bpw, default_head_bits) for g in groups}
     )
-    polish_mask = select_post_sc_polish_mask(shrunk_groups, active_bits) if target_bpw <= 3.0 else ()
+    polish_mask = (
+        select_post_sc_polish_mask(shrunk_groups, active_bits) if target_bpw <= 3.0 else ()
+    )
     use_h_ref = target_bpw >= 4.0
     sigma_floor = 0.025 + 0.06 * (4.0 ** (-(target_bpw - 2.0))) if use_h_ref else 0.025
     polish_mode = "deep" if target_bpw <= 2.5 else ("full" if target_bpw <= 3.0 else "off")
 
     plan = RungPlan(
         bits=target_bpw,
-        alloc_mode=mode,
+        alloc_mode=mode,  # type: ignore[arg-type]
         head_bits=sol.head_bits if use_sc else default_head_bits,
         codebook=CODEBOOK_LOCK,
         use_h_ref=use_h_ref,
         sigma_reg_floor=sigma_floor,
         use_spinquant_r1=_allow_global_r1(topo),
-        polish_mode=polish_mode,
+        polish_mode=polish_mode,  # type: ignore[arg-type]
         polish_mask=polish_mask,
         predicted_sc_gain=sol.rel_gain,
         snr_sc=snr_sc if math.isfinite(snr_sc) else 999.0,
@@ -1049,7 +1072,7 @@ def plan_rung(
         use_h_ref=use_h_ref,
         sigma_reg_floor=sigma_floor,
         use_spinquant_r1=_allow_global_r1(topo),
-        polish_mode=polish_mode,
+        polish_mode=polish_mode,  # type: ignore[arg-type]
         recipe_path=recipe_path,
     )
 
@@ -1089,7 +1112,7 @@ def generate_recipe(
     # Enforce hard K_gate == K_up lockstep (exllamav3 Issue #502) for gate_proj/up_proj and w1/w3.
     for key in list(overrides.keys()):
         if key.endswith(".gate_proj") and ".self_attn." not in key:
-            mate = key[:-len("gate_proj")] + "up_proj"
+            mate = key[: -len("gate_proj")] + "up_proj"
         elif key.endswith(".w1"):
             mate = key[:-3] + ".w3"
         else:
@@ -1105,9 +1128,15 @@ def generate_recipe(
             overrides[mate] = locked
 
     # Enforce GDP3 / GatedDeltaNetSplit lockstep: {q_proj, k_proj, v_proj, o_gate_proj} share identical EXL3 K.
-    gdp3_parents = {k.rsplit(".", 1)[0] for k in overrides if k.endswith(".o_gate_proj") and "." in k}
+    gdp3_parents = {
+        k.rsplit(".", 1)[0] for k in overrides if k.endswith(".o_gate_proj") and "." in k
+    }
     for parent in sorted(gdp3_parents):
-        sibs = [f"{parent}.{leaf}" for leaf in ("q_proj", "k_proj", "v_proj", "o_gate_proj") if f"{parent}.{leaf}" in overrides]
+        sibs = [
+            f"{parent}.{leaf}"
+            for leaf in ("q_proj", "k_proj", "v_proj", "o_gate_proj")
+            if f"{parent}.{leaf}" in overrides
+        ]
         if len(sibs) > 1:
             locked = max(overrides[s] for s in sibs)
             for s in sibs:

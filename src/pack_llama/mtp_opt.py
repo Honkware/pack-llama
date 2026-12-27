@@ -26,36 +26,132 @@ from .traits import inspect_topology
 # Held-out multi-domain calibration prompts (disjoint from exllamav3 eval/spec_decode.py).
 DEFAULT_MTP_CAL_PROMPTS: tuple[tuple[str, bool, str], ...] = (
     # Coding (Python, Rust, TS, SQL, C++)
-    ("code", False, "Write a Python function implementing an LRU cache with O(1) get and put using collections.OrderedDict, plus brief unit tests."),
-    ("code", False, "Implement a lock-free single-producer single-consumer ring buffer in Rust with atomic Acquire/Release ordering."),
-    ("code", False, "Write a TypeScript async retry helper with exponential backoff, jitter, and AbortSignal cancellation support."),
-    ("code", False, "Write a PostgreSQL query using window functions and CTEs to compute 7-day rolling revenue retention per cohort."),
-    ("code", False, "Write a C++20 coroutine generator yielding prime numbers lazily via a segmented sieve."),
+    (
+        "code",
+        False,
+        "Write a Python function implementing an LRU cache with O(1) get and put using collections.OrderedDict, plus brief unit tests.",
+    ),
+    (
+        "code",
+        False,
+        "Implement a lock-free single-producer single-consumer ring buffer in Rust with atomic Acquire/Release ordering.",
+    ),
+    (
+        "code",
+        False,
+        "Write a TypeScript async retry helper with exponential backoff, jitter, and AbortSignal cancellation support.",
+    ),
+    (
+        "code",
+        False,
+        "Write a PostgreSQL query using window functions and CTEs to compute 7-day rolling revenue retention per cohort.",
+    ),
+    (
+        "code",
+        False,
+        "Write a C++20 coroutine generator yielding prime numbers lazily via a segmented sieve.",
+    ),
     # Agentic / JSON / shell / debugging
-    ("agentic", True, "You are debugging a Kubernetes pod stuck in CrashLoopBackOff with exit code 137. Outline the exact kubectl commands and JSON patch to diagnose and fix memory limits."),
-    ("agentic", True, "Convert this incident timeline into a structured JSON report with fields: summary, root_cause, affected_services, timeline_events, remediation_steps. Service auth-api spiked to 99% p99 latency at 14:02 UTC after deploy v2.14.0 enabled a synchronous Redis scan."),
-    ("agentic", False, "Write a safe bash script using jq and curl that paginates a REST API using Link headers and writes deduplicated records to NDJSON."),
-    ("agentic", False, "Given a systemd unit failing with status=203/EXEC on /opt/app/run.sh, list the exact checks for permissions, shebang, SELinux/AppArmor, and EnvironmentFile syntax."),
+    (
+        "agentic",
+        True,
+        "You are debugging a Kubernetes pod stuck in CrashLoopBackOff with exit code 137. Outline the exact kubectl commands and JSON patch to diagnose and fix memory limits.",
+    ),
+    (
+        "agentic",
+        True,
+        "Convert this incident timeline into a structured JSON report with fields: summary, root_cause, affected_services, timeline_events, remediation_steps. Service auth-api spiked to 99% p99 latency at 14:02 UTC after deploy v2.14.0 enabled a synchronous Redis scan.",
+    ),
+    (
+        "agentic",
+        False,
+        "Write a safe bash script using jq and curl that paginates a REST API using Link headers and writes deduplicated records to NDJSON.",
+    ),
+    (
+        "agentic",
+        False,
+        "Given a systemd unit failing with status=203/EXEC on /opt/app/run.sh, list the exact checks for permissions, shebang, SELinux/AppArmor, and EnvironmentFile syntax.",
+    ),
     # Math and technical reasoning
-    ("math", True, "Prove that the eigenvalues of a real symmetric positive-definite matrix are strictly positive, and explain why Cholesky factorization requires it."),
-    ("math", True, "Derive the optimal ridge regression shrinkage scalar minimizing expected MSE when estimating a high-dimensional covariance matrix from limited samples."),
-    ("math", True, "Solve the recurrence T(n) = 2T(n/2) + n log n using a recursion tree and verify with the Master Theorem generalization."),
-    ("math", True, "Explain why rotary position embeddings (RoPE) preserve relative token distances in attention dot products, including the 2x2 rotation block algebra."),
+    (
+        "math",
+        True,
+        "Prove that the eigenvalues of a real symmetric positive-definite matrix are strictly positive, and explain why Cholesky factorization requires it.",
+    ),
+    (
+        "math",
+        True,
+        "Derive the optimal ridge regression shrinkage scalar minimizing expected MSE when estimating a high-dimensional covariance matrix from limited samples.",
+    ),
+    (
+        "math",
+        True,
+        "Solve the recurrence T(n) = 2T(n/2) + n log n using a recursion tree and verify with the Master Theorem generalization.",
+    ),
+    (
+        "math",
+        True,
+        "Explain why rotary position embeddings (RoPE) preserve relative token distances in attention dot products, including the 2x2 rotation block algebra.",
+    ),
     # Systems / ML engineering
-    ("tech", False, "Compare flash attention online softmax tiling with standard materialized attention in terms of HBM reads/writes and numerical stability."),
-    ("tech", False, "Explain how TCP BBR estimates bottleneck bandwidth and minimum RTT compared to CUBIC packet-loss congestion control."),
-    ("tech", False, "Summarize the trade-offs between WAL journaling modes DELETE, TRUNCATE, and WAL in SQLite under concurrent readers."),
-    ("tech", False, "How does KV-cache paging avoid external fragmentation during batched LLM decoding with variable-length sequences?"),
+    (
+        "tech",
+        False,
+        "Compare flash attention online softmax tiling with standard materialized attention in terms of HBM reads/writes and numerical stability.",
+    ),
+    (
+        "tech",
+        False,
+        "Explain how TCP BBR estimates bottleneck bandwidth and minimum RTT compared to CUBIC packet-loss congestion control.",
+    ),
+    (
+        "tech",
+        False,
+        "Summarize the trade-offs between WAL journaling modes DELETE, TRUNCATE, and WAL in SQLite under concurrent readers.",
+    ),
+    (
+        "tech",
+        False,
+        "How does KV-cache paging avoid external fragmentation during batched LLM decoding with variable-length sequences?",
+    ),
     # Creative / prose
-    ("creative", False, "Write a vivid two-paragraph opening scene about a lighthouse keeper noticing that the foghorn echo arrives two seconds too early."),
-    ("creative", True, "Draft a concise, grounded short story excerpt set inside an orbital salvage dock where two mechanics argue over an obsolete star chart."),
+    (
+        "creative",
+        False,
+        "Write a vivid two-paragraph opening scene about a lighthouse keeper noticing that the foghorn echo arrives two seconds too early.",
+    ),
+    (
+        "creative",
+        True,
+        "Draft a concise, grounded short story excerpt set inside an orbital salvage dock where two mechanics argue over an obsolete star chart.",
+    ),
     # Translation / multilingual
-    ("translate", False, "Translate the following technical note into crisp, natural Spanish and French: 'Quantization shrinks memory footprint by storing weights in low-bit trellis blocks while keeping sensitive scaling vectors in full precision.'"),
-    ("translate", False, "Translate into natural Japanese and German: 'The speculative drafter predicts seven tokens per step and shares the target model key-value cache without extra memory overhead.'"),
-    ("translate", True, "Explain the nuance between the German terms 'Genauigkeit' and 'Praezision' in statistical modeling, with English examples."),
+    (
+        "translate",
+        False,
+        "Translate the following technical note into crisp, natural Spanish and French: 'Quantization shrinks memory footprint by storing weights in low-bit trellis blocks while keeping sensitive scaling vectors in full precision.'",
+    ),
+    (
+        "translate",
+        False,
+        "Translate into natural Japanese and German: 'The speculative drafter predicts seven tokens per step and shares the target model key-value cache without extra memory overhead.'",
+    ),
+    (
+        "translate",
+        True,
+        "Explain the nuance between the German terms 'Genauigkeit' and 'Praezision' in statistical modeling, with English examples.",
+    ),
     # Structured repetition / diff / config editing
-    ("struct", False, "Generate a clean GitHub Actions YAML workflow that runs ruff, mypy, and pytest on Python 3.11 and 3.12 with pip caching."),
-    ("struct", False, "Write an OpenAPI 3.1 YAML snippet describing POST /v1/embeddings with bearer auth, request schema, 200 response, and 429 rate-limit response."),
+    (
+        "struct",
+        False,
+        "Generate a clean GitHub Actions YAML workflow that runs ruff, mypy, and pytest on Python 3.11 and 3.12 with pip caching.",
+    ),
+    (
+        "struct",
+        False,
+        "Write an OpenAPI 3.1 YAML snippet describing POST /v1/embeddings with bearer auth, request schema, 200 response, and 429 rate-limit response.",
+    ),
 )
 
 
@@ -200,7 +296,9 @@ def build_mtp_h_data(
 ) -> dict[str, Any]:
     """Wrap an already-normalized mean-covariance Hessian into exllamav3 h_data format."""
     if tuple(h_in.shape) != (in_features, in_features):
-        raise ValueError(f"{key}: expected H_in shape ({in_features}, {in_features}), got {tuple(h_in.shape)}")
+        raise ValueError(
+            f"{key}: expected H_in shape ({in_features}, {in_features}), got {tuple(h_in.shape)}"
+        )
     dev = torch.device(device)
     return {
         "H": h_in.to(dev, dtype=torch.float32).contiguous(),
@@ -219,7 +317,11 @@ def _list_quantizable_linears(mtp_model: Any, linear_cls: type) -> list[Any]:
     linears: list[Any] = []
     for module in mtp_model.modules:
         for m in module:
-            if isinstance(m, linear_cls) and getattr(m, "qmap", None) and getattr(m, "device", None) is not None:
+            if (
+                isinstance(m, linear_cls)
+                and getattr(m, "qmap", None)
+                and getattr(m, "device", None) is not None
+            ):
                 linears.append(m)
     return linears
 
@@ -292,7 +394,9 @@ def calibrate_dfly_mtp(
 
     for lin in linears:
         k = lin.key
-        h_in_acc[k] = torch.zeros((lin.in_features, lin.in_features), dtype=torch.float32, device=h_in_dev)
+        h_in_acc[k] = torch.zeros(
+            (lin.in_features, lin.in_features), dtype=torch.float32, device=h_in_dev
+        )
         n_tok[k] = 0
         snap_x[k] = []
         snap_y[k] = []
@@ -379,8 +483,14 @@ def calibrate_dfly_mtp(
                             corrected.append(sl)
                             if s + 1 < win:
                                 tok_s = sl.argmax(dim=-1)
-                                te_dev = te.device if getattr(te, "device", None) is not None else torch.device("cpu")
-                                prev_emb = te.forward(tok_s.to(te_dev), {}, out_dtype=torch.half).to(lc_head.device)
+                                te_dev = (
+                                    te.device
+                                    if getattr(te, "device", None) is not None
+                                    else torch.device("cpu")
+                                )
+                                prev_emb = te.forward(
+                                    tok_s.to(te_dev), {}, out_dtype=torch.half
+                                ).to(lc_head.device)
                         return torch.cat(corrected, dim=1)
                     return bl
 
@@ -424,7 +534,11 @@ def calibrate_dfly_mtp(
         out = orig_mtp_fwd(input_ids, params, **kwargs)
         if not in_probe:
             round_counter += 1
-            if capture_enabled and probe_rounds_done < max_probe_rounds and (round_counter % 25 == 1):
+            if (
+                capture_enabled
+                and probe_rounds_done < max_probe_rounds
+                and (round_counter % 25 == 1)
+            ):
                 run_live_round_probe(input_ids, params, out)
         return out
 
@@ -456,7 +570,9 @@ def calibrate_dfly_mtp(
                     raise res["error"]
         if (p_idx + 1) % 6 == 0 or (p_idx + 1) == len(prompts):
             avg_n = sum(n_tok.values()) / max(1, len(n_tok))
-            log_fn(f"[mtp_opt] calib {p_idx + 1}/{len(prompts)} ({dom}): avg_tok={avg_n:.0f}, probes={probe_rounds_done}")
+            log_fn(
+                f"[mtp_opt] calib {p_idx + 1}/{len(prompts)} ({dom}): avg_tok={avg_n:.0f}, probes={probe_rounds_done}"
+            )
 
     mtp_model.forward = orig_mtp_fwd
     for lin in linears:
@@ -467,14 +583,20 @@ def calibrate_dfly_mtp(
     if getattr(mtp_model, "use_logit_correction", False):
         lc = mtp_model.head
         lc_out_w = lc.out_proj.inner.get_weight_tensor().float().to(lc.device)
-        slot_w = float(lc.slot_scale.float().square().mean().item()) if lc.slot_scale is not None else 1.0
+        slot_w = (
+            float(lc.slot_scale.float().square().mean().item())
+            if lc.slot_scale is not None
+            else 1.0
+        )
         r_dim = int(lc.down_proj.out_features)
         if lc_out_w.shape == (r_dim, lc_out_w.shape[1]):
             ho = (lc_out_w @ lc_out_w.T) * slot_w
         elif lc_out_w.shape == (lc_out_w.shape[0], r_dim):
             ho = (lc_out_w.T @ lc_out_w) * slot_w
         else:
-            raise RuntimeError(f"Unexpected lc.out_proj shape {tuple(lc_out_w.shape)} for rank={r_dim}")
+            raise RuntimeError(
+                f"Unexpected lc.out_proj shape {tuple(lc_out_w.shape)} for rank={r_dim}"
+            )
         ho = 0.5 * (ho + ho.T)
         ho = ho / ho.diagonal().mean().clamp_min(1e-30)
         h_out_map[lc.down_proj.key] = ho.cpu().contiguous()
@@ -493,17 +615,25 @@ def calibrate_dfly_mtp(
             hess_meta_all[k] = shrink_info
         else:
             h_shr = torch.eye(lin.in_features, dtype=torch.float32)
-            hess_meta_all[k] = {"dim": lin.in_features, "n_tokens": int(n_tok[k]), "condition_number": 1.0}
+            hess_meta_all[k] = {
+                "dim": lin.in_features,
+                "n_tokens": int(n_tok[k]),
+                "condition_number": 1.0,
+            }
         h_in_shrunk[k] = h_shr.float().contiguous()
         pvals = probe_results[k]
         raw_sens = float(sum(pvals) / len(pvals)) if pvals else 1e-4
         sens_map[k] = max(raw_sens, 1e-9)
 
-    global_hreg = float(recommend_hreg(hess_meta_all, base_hreg=0.025, min_hreg=0.015, max_hreg=0.15))
+    global_hreg = float(
+        recommend_hreg(hess_meta_all, base_hreg=0.025, min_hreg=0.015, max_hreg=0.15)
+    )
     hreg_rec: dict[str, float] = {}
     for lin in linears:
         k = lin.key
-        local_hreg = float(recommend_hreg({k: hess_meta_all[k]}, base_hreg=0.025, min_hreg=0.015, max_hreg=0.15))
+        local_hreg = float(
+            recommend_hreg({k: hess_meta_all[k]}, base_hreg=0.025, min_hreg=0.015, max_hreg=0.15)
+        )
         hreg_rec[k] = round(0.5 * (global_hreg + local_hreg), 4)
 
     snaps_out: dict[str, dict[str, torch.Tensor]] = {}
@@ -584,10 +714,14 @@ def quantize_dfly_mtp(
     recipe_ks = recipe["tensors"]
 
     for module in mtp_model.modules:
-        module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else dev, keep_source_weights=True)
+        module.load(
+            torch.device("cpu") if module.caps.get("prefer_cpu") else dev, keep_source_weights=True
+        )
         try:
             module.config.stc.close()
-            linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
+            linears = [
+                m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None
+            ]
             for lin in linears:
                 lin.inner.swap_cpu()
 
@@ -618,18 +752,32 @@ def quantize_dfly_mtp(
                     "sigma_reg_out": hreg,
                     "key": k,
                 }
-                if k in h_out_map and tuple(h_out_map[k].shape) == (lin.out_features, lin.out_features):
+                if k in h_out_map and tuple(h_out_map[k].shape) == (
+                    lin.out_features,
+                    lin.out_features,
+                ):
                     quant_args["H_out"] = h_out_map[k].to(dev, dtype=torch.float32).contiguous()
 
                 lin.convert_exl3(h_data, quant_args=quant_args, verbose=False)
                 assert isinstance(lin.inner, LinearEXL3)
 
-                if polish_svh and k in snaps and snaps[k]["x"].shape[0] >= 64 and getattr(lin.inner, "svh", None) is not None:
+                if (
+                    polish_svh
+                    and k in snaps
+                    and snaps[k]["x"].shape[0] >= 64
+                    and getattr(lin.inner, "svh", None) is not None
+                ):
                     sx = snaps[k]["x"]
                     sy = snaps[k]["y"]
                     n_tr = max(32, int(sx.shape[0] * 0.75))
-                    x_tr, y_tr = sx[:n_tr].to(dev, dtype=torch.half), sy[:n_tr].to(dev, dtype=torch.float32)
-                    x_va, y_va = sx[n_tr:].to(dev, dtype=torch.half), sy[n_tr:].to(dev, dtype=torch.float32)
+                    x_tr, y_tr = (
+                        sx[:n_tr].to(dev, dtype=torch.half),
+                        sy[:n_tr].to(dev, dtype=torch.float32),
+                    )
+                    x_va, y_va = (
+                        sx[n_tr:].to(dev, dtype=torch.half),
+                        sy[n_tr:].to(dev, dtype=torch.float32),
+                    )
                     with torch.inference_mode():
                         yq_tr = lin.inner.forward(x_tr, {})
                         yq_va = lin.inner.forward(x_va, {})
@@ -660,7 +808,9 @@ def quantize_dfly_mtp(
     out_file.parent.mkdir(parents=True, exist_ok=True)
     exl3_save_file(q_tensors, out_file)
     size_mb = round(out_file.stat().st_size / 1e6, 2)
-    log_fn(f"[mtp_opt] saved {out_file.name}: {size_mb:.2f} MB (polish={polish_stats['polished']} improved, {polish_stats['reverted']} skipped)")
+    log_fn(
+        f"[mtp_opt] saved {out_file.name}: {size_mb:.2f} MB (polish={polish_stats['polished']} improved, {polish_stats['reverted']} skipped)"
+    )
     return {"file": str(out_file), "size_mb": size_mb, "polish": polish_stats}
 
 

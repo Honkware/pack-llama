@@ -96,7 +96,11 @@ def _load_rfn_probe_map(
 def _sc_allowed_bits(target_bpw: float) -> tuple[float, ...]:
     """Widened EXL3 candidate bitrates matching EXL3-SCP headroom (2.0..8.0 at 4.0 bpw)."""
     tb = float(target_bpw)
-    pool = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0) if tb <= 1.85 else (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
+    pool = (
+        (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
+        if tb <= 1.85
+        else (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
+    )
     lo = max(pool[0], round((tb - 2.0) * 2.0) / 2.0)
     bits = tuple(b for b in pool if lo <= b <= 8.0)
     return bits if len(bits) >= 2 else default_allowed_bits(tb)
@@ -180,9 +184,7 @@ def compile_recipe_from_sc_measure(
         if members:
             members_by_key[key] = members
 
-        alpha_t = shrink_per_tensor_alpha(
-            raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6
-        )
+        alpha_t = shrink_per_tensor_alpha(raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6)
         alpha_low = max(alpha_t, 2.35)
         log_s = [
             math.log(lv["kld"] / (lv["rfn_actual"] ** alpha_t))
@@ -223,7 +225,7 @@ def compile_recipe_from_sc_measure(
         pinned = 8.0 if (topo.has_qsa_indexer and is_idx) else None
 
         if pinned is not None:
-            allowed = (pinned,)
+            allowed: tuple[float, ...] = (pinned,)
         elif is_head:
             if optimize_head_bits:
                 allowed = (4.0, 5.0, 6.0, 7.0, 8.0)
@@ -299,7 +301,7 @@ def compile_recipe_from_sc_measure(
         head_bits=float(sol.head_bits),
         target_bpw=float(target_bpw),
         mtp_bits=mtp_bits,
-        vision_bits=vision_bits,
+        vision_bits=int(vision_bits) if vision_bits is not None else None,
         comment_header=(
             f"pack-llama v2 HiGHS MILP recipe ({topo.arch}, target={target_bpw:g} bpw, "
             f"med_alpha={median_alpha:.3f}, shrink={eff_shrink:.2f})"
@@ -334,7 +336,9 @@ def build_launch_recipe(
         entries.append(("*.index_qk_proj", 8.0))
 
     if topo.is_moe:
-        attn_floor = _snap_valid_exl3_bit(min(8.0, max(3.5 if target_bpw < 2.0 else 4.0, target_bpw + 2.0)))
+        attn_floor = _snap_valid_exl3_bit(
+            min(8.0, max(3.5 if target_bpw < 2.0 else 4.0, target_bpw + 2.0))
+        )
         if target_bpw <= 1.85:
             gu_b, dn_b = 1.5, 1.5
         elif target_bpw <= 2.0:
@@ -545,7 +549,9 @@ def _build_resume_convert_argv(cfg: QuantJobConfig) -> list[str]:
     return argv
 
 
-def _resolve_cached_ngram_file(prep_dir: Path | None, target_bpw: float, ngram_bits: int | None) -> Path | None:
+def _resolve_cached_ngram_file(
+    prep_dir: Path | None, target_bpw: float, ngram_bits: int | None
+) -> Path | None:
     """Look up a previously quantized Engram table in prep_dir/ngram_cache for the same K."""
     if prep_dir is None:
         return None
@@ -554,7 +560,9 @@ def _resolve_cached_ngram_file(prep_dir: Path | None, target_bpw: float, ngram_b
     return cand if cand.is_file() and cand.stat().st_size > 0 else None
 
 
-def _store_cached_ngram_file(out_dir: Path, prep_dir: Path | None, target_bpw: float, ngram_bits: int | None) -> Path | None:
+def _store_cached_ngram_file(
+    out_dir: Path, prep_dir: Path | None, target_bpw: float, ngram_bits: int | None
+) -> Path | None:
     """Hardlink (or copy) out_dir/ngram_embedding.safetensors into prep_dir/ngram_cache for cross-bitrate reuse."""
     if prep_dir is None:
         return None
@@ -630,8 +638,10 @@ def _build_mixed_sc_cal_pack(
         ids = next(iter(sc_t.values()))
     n_total, seq_len = int(ids.shape[0]), int(ids.shape[1])
     n_gen = max(1, min(n_total - 1, int(round(n_total * frac))))
-    _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-    _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+    _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+    _fn__load_auto_cal_rows = getattr(
+        _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+    )
     gen_rows = _fn__load_auto_cal_rows(in_dir, None, max_rows=n_gen, max_cols=seq_len)
     if not gen_rows:
         return sc_trace_path

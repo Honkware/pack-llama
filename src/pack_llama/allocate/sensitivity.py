@@ -63,7 +63,9 @@ def measure_adjoint_sensitivities(
     if not input_batches:
         raise ValueError("input_batches must be non-empty")
     if fisher_mode not in ("model_stratified", "empirical"):
-        raise ValueError(f"Unsupported fisher_mode={fisher_mode!r}; expected 'model_stratified' or 'empirical'")
+        raise ValueError(
+            f"Unsupported fisher_mode={fisher_mode!r}; expected 'model_stratified' or 'empirical'"
+        )
 
     x_sq_acc: dict[str, torch.Tensor] = {}
     g_sq_acc: dict[str, torch.Tensor] = {}
@@ -148,7 +150,11 @@ def measure_adjoint_sensitivities(
         emb_mods = [m for m in model.modules() if isinstance(m, torch.nn.Embedding)]
 
     def _enable_out_grad(_mod: Any, _inputs: Any, output: Any) -> Any:
-        if isinstance(output, torch.Tensor) and output.is_floating_point() and not output.requires_grad:
+        if (
+            isinstance(output, torch.Tensor)
+            and output.is_floating_point()
+            and not output.requires_grad
+        ):
             output.requires_grad_(True)
         return output
 
@@ -163,7 +169,11 @@ def measure_adjoint_sensitivities(
 
     try:
         for batch in input_batches:
-            ids = batch if isinstance(batch, torch.Tensor) else torch.as_tensor(batch, dtype=torch.long)
+            ids = (
+                batch
+                if isinstance(batch, torch.Tensor)
+                else torch.as_tensor(batch, dtype=torch.long)
+            )
             if ids.ndim == 1:
                 ids = ids.unsqueeze(0)
             dev = next(model.parameters()).device
@@ -179,7 +189,9 @@ def measure_adjoint_sensitivities(
                 if softcap > 0.0:
                     sh = softcap * torch.tanh(sh / softcap)
                 flat = sh.view(-1, sh.shape[-1])
-                return flat, F.log_softmax(flat, dim=-1) if fisher_mode == "model_stratified" else flat
+                return flat, F.log_softmax(
+                    flat, dim=-1
+                ) if fisher_mode == "model_stratified" else flat
 
             if fisher_mode == "model_stratified":
                 flat_logits, log_p = _fwd_log_probs(ids)
@@ -258,8 +270,14 @@ def measure_adjoint_sensitivities(
                 if name in g_cov_acc:
                     cov_mean = g_cov_acc[name] / float(n_tok)
                     if apply_lw_qis:
-                        n_eff_val = max(float(n_tok), 20.0) if fisher_mode == "model_stratified" else max(float(n_tok * 32), 20.0)
-                        cov_mean = shrink_lw_qis(cov_mean, n_eff=n_eff_val, rank_guard=float(rank_guard))
+                        n_eff_val = (
+                            max(float(n_tok), 20.0)
+                            if fisher_mode == "model_stratified"
+                            else max(float(n_tok * 32), 20.0)
+                        )
+                        cov_mean = shrink_lw_qis(
+                            cov_mean, n_eff=n_eff_val, rank_guard=float(rank_guard)
+                        )
                     payload["hout"] = _pack_upper_tri_f32(cov_mean)
                 save_file(payload, str(hout_root / f"{name}.safetensors"))
         else:
@@ -369,7 +387,7 @@ def _is_non_text_module_name(name: str) -> bool:
 def _init_empty_parameters():
     """Instantiate a PyTorch/HF module with all parameters on meta while preserving real CPU buffers."""
     try:
-        from accelerate import init_empty_weights  # type: ignore[import-not-found]
+        from accelerate import init_empty_weights
     except Exception:
         init_empty_weights = None
 
@@ -390,11 +408,11 @@ def _init_empty_parameters():
             )
         orig_register_parameter(self, name, param)
 
-    torch.nn.Module.register_parameter = _meta_register_parameter  # type: ignore[method-assign]
+    torch.nn.Module.register_parameter = _meta_register_parameter
     try:
         yield
     finally:
-        torch.nn.Module.register_parameter = orig_register_parameter  # type: ignore[method-assign]
+        torch.nn.Module.register_parameter = orig_register_parameter
 
 
 def _hf_auto_model_classes() -> list[Any]:
@@ -568,12 +586,18 @@ def _materialize_module_weights(
         if loaded is not None:
             _set_nested_attr(mod, pname, torch.nn.Parameter(loaded, requires_grad=False))
         elif getattr(param, "is_meta", False):
-            zeros = torch.zeros(param.shape, dtype=dtype if param.is_floating_point() else param.dtype, device=device)
+            zeros = torch.zeros(
+                param.shape,
+                dtype=dtype if param.is_floating_point() else param.dtype,
+                device=device,
+            )
             _set_nested_attr(mod, pname, torch.nn.Parameter(zeros, requires_grad=False))
         elif param.device != torch.device(device) or (
             param.is_floating_point() and param.dtype != dtype
         ):
-            moved = param.detach().to(device=device, dtype=dtype if param.is_floating_point() else param.dtype)
+            moved = param.detach().to(
+                device=device, dtype=dtype if param.is_floating_point() else param.dtype
+            )
             _set_nested_attr(mod, pname, torch.nn.Parameter(moved, requires_grad=False))
 
     for bname, buf in list(mod.named_buffers(recurse=True)):
@@ -623,7 +647,12 @@ def _find_decoder_layer_list(model: Any) -> tuple[str, Any] | None:
         if not isinstance(mod, torch.nn.ModuleList) or len(mod) == 0:
             continue
         low_name = name.lower()
-        if _is_non_text_module_name(name) or "mtp" in low_name or "dfly_layers" in low_name or ".dfly." in low_name:
+        if (
+            _is_non_text_module_name(name)
+            or "mtp" in low_name
+            or "dfly_layers" in low_name
+            or ".dfly." in low_name
+        ):
             continue
         if not any(isinstance(sub, torch.nn.Linear) for sub in mod[0].modules()):
             continue
@@ -704,8 +733,6 @@ def _find_final_norm(model: Any) -> Any | None:
         if ok:
             return cur
     return None
-
-
 
 
 def _make_evict_autograd_fn():
@@ -801,7 +828,9 @@ def measure_adjoint_sensitivities_streamed(
     if not input_batches:
         raise ValueError("input_batches must be non-empty")
     if fisher_mode not in ("model_stratified", "empirical"):
-        raise ValueError(f"Unsupported fisher_mode={fisher_mode!r}; expected 'model_stratified' or 'empirical'")
+        raise ValueError(
+            f"Unsupported fisher_mode={fisher_mode!r}; expected 'model_stratified' or 'empirical'"
+        )
 
     dev = (
         torch.device(device)
@@ -862,7 +891,9 @@ def measure_adjoint_sensitivities_streamed(
                 )
                 _set_nested_attr(model, pname, torch.nn.Parameter(zeros, requires_grad=False))
             elif param.device != dev or (param.is_floating_point() and param.dtype != load_dt):
-                moved = param.detach().to(device=dev, dtype=load_dt if param.is_floating_point() else param.dtype)
+                moved = param.detach().to(
+                    device=dev, dtype=load_dt if param.is_floating_point() else param.dtype
+                )
                 _set_nested_attr(model, pname, torch.nn.Parameter(moved, requires_grad=False))
 
         for bname, buf in list(model.named_buffers(recurse=True)):
@@ -939,7 +970,9 @@ def measure_adjoint_sensitivities_streamed(
                         g_sq_acc[lname] = sq if lname not in g_sq_acc else (g_sq_acc[lname] + sq)
                         if do_full:
                             cov = (g.T @ g).cpu()
-                            g_cov_acc[lname] = cov if lname not in g_cov_acc else (g_cov_acc[lname] + cov)
+                            g_cov_acc[lname] = (
+                                cov if lname not in g_cov_acc else (g_cov_acc[lname] + cov)
+                            )
                         if count_toks[0]:
                             tok_acc[lname] = tok_acc.get(lname, 0) + n_tok
                     else:
@@ -947,17 +980,22 @@ def measure_adjoint_sensitivities_streamed(
                         g_sq_acc[lname] = sq if lname not in g_sq_acc else (g_sq_acc[lname] + sq)
                         if do_full:
                             cov = ((g.T @ g) / float(n_tok)).cpu()
-                            g_cov_acc[lname] = cov if lname not in g_cov_acc else (g_cov_acc[lname] + cov)
+                            g_cov_acc[lname] = (
+                                cov if lname not in g_cov_acc else (g_cov_acc[lname] + cov)
+                            )
                         tok_acc[lname] = tok_acc.get(lname, 0) + 1
 
                 return _hook
 
             handles.append(mod.register_forward_hook(_make_fwd_hook(name)))
-            handles.append(mod.register_full_backward_hook(_make_bwd_hook(name, int(mod.out_features))))
+            handles.append(
+                mod.register_full_backward_hook(_make_bwd_hook(name, int(mod.out_features)))
+            )
 
         # Stream input embedding just for the lookup and enable grad at its output so backward
         # never touches embed_tokens.weight.
         if emb_mod is not None and emb_prefix is not None:
+
             def _emb_pre(_m: Any, _inp: Any) -> None:
                 _materialize_module_weights(
                     emb_mod,
@@ -970,15 +1008,25 @@ def measure_adjoint_sensitivities_streamed(
 
             def _emb_post(_m: Any, _inp: Any, output: Any) -> Any:
                 _evict_module_weights_to_meta(emb_mod)
-                if isinstance(output, torch.Tensor) and output.is_floating_point() and not output.requires_grad:
+                if (
+                    isinstance(output, torch.Tensor)
+                    and output.is_floating_point()
+                    and not output.requires_grad
+                ):
                     output.requires_grad_(True)
                 return output
 
             handles.append(emb_mod.register_forward_pre_hook(_emb_pre))
             handles.append(emb_mod.register_forward_hook(_emb_post))
         elif len(layer_list) > 0:
+
             def _first_layer_grad(_m: Any, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-                if inputs and isinstance(inputs[0], torch.Tensor) and inputs[0].is_floating_point() and not inputs[0].requires_grad:
+                if (
+                    inputs
+                    and isinstance(inputs[0], torch.Tensor)
+                    and inputs[0].is_floating_point()
+                    and not inputs[0].requires_grad
+                ):
                     return (inputs[0].requires_grad_(True), *inputs[1:])
                 return inputs
 
@@ -1010,7 +1058,9 @@ def measure_adjoint_sensitivities_streamed(
 
             def _make_streamed_fwd(idx: int, blk: Any, blk_prefix: str, ofn: Any):
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                    use_kw = "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor)
+                    use_kw = "hidden_states" in kwargs and isinstance(
+                        kwargs["hidden_states"], torch.Tensor
+                    )
                     if use_kw:
                         h_raw = kwargs["hidden_states"]
                         other_args = args
@@ -1129,17 +1179,17 @@ def measure_adjoint_sensitivities_streamed(
                 _exec()
 
         for batch in run_batches:
-            ids = batch if isinstance(batch, torch.Tensor) else torch.as_tensor(batch, dtype=torch.long)
+            ids = (
+                batch
+                if isinstance(batch, torch.Tensor)
+                else torch.as_tensor(batch, dtype=torch.long)
+            )
             if ids.ndim == 1:
                 ids = ids.unsqueeze(0)
             try:
                 _run_one_batch(ids)
             except RuntimeError as exc:
-                if (
-                    dev.type == "cuda"
-                    and ids.shape[0] > 1
-                    and "out of memory" in str(exc).lower()
-                ):
+                if dev.type == "cuda" and ids.shape[0] > 1 and "out of memory" in str(exc).lower():
                     torch.cuda.empty_cache()
                     for r in range(ids.shape[0]):
                         _run_one_batch(ids[r : r + 1])
@@ -1189,7 +1239,9 @@ def measure_adjoint_sensitivities_streamed(
                                 if fisher_mode == "model_stratified"
                                 else max(float(n_tok * 32), 20.0)
                             )
-                            cov_mean = shrink_lw_qis(cov_mean, n_eff=n_eff_val, rank_guard=float(rank_guard))
+                            cov_mean = shrink_lw_qis(
+                                cov_mean, n_eff=n_eff_val, rank_guard=float(rank_guard)
+                            )
                         payload["hout"] = _pack_upper_tri_f32(cov_mean)
                     save_file(payload, str(hout_root / f"{name}.safetensors"))
             else:
@@ -1263,8 +1315,11 @@ def build_adjoint_milp_recipe_streamed(
         allowed_bits = default_allowed_bits(target_bpw)
     try:
         import sys as _sys
-        _pkg = _sys.modules.get('pack_llama.allocate')
-        _adj_fn = getattr(_pkg, 'measure_adjoint_sensitivities_streamed', measure_adjoint_sensitivities_streamed)
+
+        _pkg = _sys.modules.get("pack_llama.allocate")
+        _adj_fn = getattr(
+            _pkg, "measure_adjoint_sensitivities_streamed", measure_adjoint_sensitivities_streamed
+        )
         groups = _adj_fn(
             ref_dir,
             input_batches,
@@ -1284,8 +1339,9 @@ def build_adjoint_milp_recipe_streamed(
             file=_sys.stderr,
         )
         import sys as _sys
-        _pkg = _sys.modules.get('pack_llama.allocate')
-        _nat_fn = getattr(_pkg, 'measure_hout_diag_exl3_native', measure_hout_diag_exl3_native)
+
+        _pkg = _sys.modules.get("pack_llama.allocate")
+        _nat_fn = getattr(_pkg, "measure_hout_diag_exl3_native", measure_hout_diag_exl3_native)
         groups = _nat_fn(
             ref_dir,
             input_batches,

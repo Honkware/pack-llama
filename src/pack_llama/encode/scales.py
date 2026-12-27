@@ -15,7 +15,10 @@ from ..specs import ArchTrait
 FP16_OVERFLOW_LIMIT = 16376.0
 _HAD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
 
-def _get_normalized_hadamard(block_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+
+def _get_normalized_hadamard(
+    block_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
     """Return cached orthonormal Sylvester Walsh-Hadamard matrix [B, B] (FP16-overflow-free)."""
     if block_size <= 0 or (block_size & (block_size - 1)) != 0:
         raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
@@ -102,12 +105,12 @@ def select_low_kurtosis_hadamard_signs(
     rng_dev = weight.device if weight.is_cuda else "cpu"
     for t in range(1, n_trials):
         gen = torch.Generator(device=rng_dev).manual_seed(int(seed) + t * 1009)
-        sg_u = (torch.randint(0, 2, (k_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
-            device=weight.device, dtype=work_dt
-        )
-        sg_v = (torch.randint(0, 2, (n_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
-            device=weight.device, dtype=work_dt
-        )
+        sg_u = (
+            torch.randint(0, 2, (k_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1
+        ).to(device=weight.device, dtype=work_dt)
+        sg_v = (
+            torch.randint(0, 2, (n_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1
+        ).to(device=weight.device, dtype=work_dt)
         cand_signs.append((sg_u, sg_v))
         w_cand = (sg_u.view(-1, 1) * w_base) * sg_v.view(1, -1)
         scores[t] = _score_tensor(w_cand)
@@ -124,22 +127,30 @@ def select_low_kurtosis_hadamard_signs(
             best_trial = t
 
     if best_trial == 0:
-        return su, sv, {
-            "improved": 0.0,
-            "score_before": score_before,
-            "score_after": score_before,
-            "best_trial": 0.0,
-        }
+        return (
+            su,
+            sv,
+            {
+                "improved": 0.0,
+                "score_before": score_before,
+                "score_after": score_before,
+                "best_trial": 0.0,
+            },
+        )
 
     best_sign_u, best_sign_v = cand_signs[best_trial - 1]
     su_out = (su.detach().reshape(k_dim) * best_sign_u.to(dtype=su.dtype)).reshape(su_orig_shape)
     sv_out = (sv.detach().reshape(n_dim) * best_sign_v.to(dtype=sv.dtype)).reshape(sv_orig_shape)
-    return su_out, sv_out, {
-        "improved": 1.0,
-        "score_before": score_before,
-        "score_after": best_score,
-        "best_trial": float(best_trial),
-    }
+    return (
+        su_out,
+        sv_out,
+        {
+            "improved": 1.0,
+            "score_before": score_before,
+            "score_after": best_score,
+            "best_trial": float(best_trial),
+        },
+    )
 
 
 def _select_optimal_fp16_ulp_1d(
@@ -194,11 +205,15 @@ class CholeskyCache:
             return sum(self._estimate_bytes(v) for v in val)
         return 0
 
-    def _make_key(self, H: torch.Tensor, sigma_reg: float, extra_key: Any = None) -> tuple[Any, ...]:
+    def _make_key(
+        self, H: torch.Tensor, sigma_reg: float, extra_key: Any = None
+    ) -> tuple[Any, ...]:
         diag = torch.diagonal(H)
-        stats = torch.stack(
-            (diag.sum(), diag.square().sum(), H[0, 0], H[-1, -1])
-        ).to(torch.float64).tolist()
+        stats = (
+            torch.stack((diag.sum(), diag.square().sum(), H[0, 0], H[-1, -1]))
+            .to(torch.float64)
+            .tolist()
+        )
         return (
             H.data_ptr(),
             tuple(H.shape),
@@ -267,6 +282,7 @@ def cached_cholesky_ex(
     cache: CholeskyCache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (and optionally cache) Cholesky factorization of a symmetrized damped Hessian."""
+
     def _compute() -> tuple[torch.Tensor, torch.Tensor]:
         h_work = 0.5 * (H + H.T)
         if sigma_reg > 0.0 and h_work.shape[0] > 0:
@@ -279,7 +295,9 @@ def cached_cholesky_ex(
     return cache.get_or_compute(H, sigma_reg, _compute)
 
 
-def _clamp_slab_1d(vec: torch.Tensor, slab_size: int = 128, vmin: float = 0.25, vmax: float = 4.0) -> torch.Tensor:
+def _clamp_slab_1d(
+    vec: torch.Tensor, slab_size: int = 128, vmin: float = 0.25, vmax: float = 4.0
+) -> torch.Tensor:
     """Normalize each contiguous slab by its RMS and clamp to [vmin, vmax]."""
     out = vec.clone()
     n = int(out.numel())
@@ -318,7 +336,9 @@ def compute_joint_sinkhorn_fisher_scales(
     eps = 1e-12
 
     h_in = H_in_diag.detach().to(device=device, dtype=torch.float64).reshape(in_dim).clamp(min=eps)
-    h_out = H_out_diag.detach().to(device=device, dtype=torch.float64).reshape(out_dim).clamp(min=eps)
+    h_out = (
+        H_out_diag.detach().to(device=device, dtype=torch.float64).reshape(out_dim).clamp(min=eps)
+    )
     h_in_n = h_in / h_in.mean().clamp(min=eps)
     h_out_n = h_out / h_out.mean().clamp(min=eps)
 
@@ -326,7 +346,9 @@ def compute_joint_sinkhorn_fisher_scales(
     zero_col = w64.abs().amax(dim=0) == 0.0
     alive_col = ~zero_col
     e_row0 = (w2 * h_out_n.unsqueeze(0)).mean(dim=1)
-    dead_row = (H_in_diag.detach().to(device=device, dtype=torch.float64).reshape(in_dim) <= eps) | (e_row0 <= eps)
+    dead_row = (
+        H_in_diag.detach().to(device=device, dtype=torch.float64).reshape(in_dim) <= eps
+    ) | (e_row0 <= eps)
     alive_row = ~dead_row
 
     def _proxy(u: torch.Tensor, v: torch.Tensor) -> float:
@@ -355,14 +377,18 @@ def compute_joint_sinkhorn_fisher_scales(
         row_e = (w2 / sv_mag.square().clamp(min=eps).unsqueeze(0)).mean(dim=1).clamp(min=eps)
         su_next = (row_e / h_in_n).pow(0.25)
         if bool(alive_row.any()):
-            su_next = su_next / torch.exp(torch.log(su_next[alive_row].clamp(min=eps)).mean()).clamp(min=eps)
+            su_next = su_next / torch.exp(
+                torch.log(su_next[alive_row].clamp(min=eps)).mean()
+            ).clamp(min=eps)
         su_mag = _clamp_slab_1d(su_next, slab_size=slab_size, vmin=slab_min, vmax=slab_max)
 
         # Update sv given su
         col_e = (w2 / su_mag.square().clamp(min=eps).unsqueeze(1)).mean(dim=0).clamp(min=eps)
         sv_next = (col_e / h_out_n).pow(0.25)
         if bool(alive_col.any()):
-            sv_next = sv_next / torch.exp(torch.log(sv_next[alive_col].clamp(min=eps)).mean()).clamp(min=eps)
+            sv_next = sv_next / torch.exp(
+                torch.log(sv_next[alive_col].clamp(min=eps)).mean()
+            ).clamp(min=eps)
         sv_next = _clamp_slab_1d(sv_next, slab_size=slab_size, vmin=slab_min, vmax=slab_max)
         sv_mag = torch.where(alive_col, sv_next, torch.ones_like(sv_next))
 
@@ -377,13 +403,19 @@ def compute_joint_sinkhorn_fisher_scales(
     # Dead-row / dead-col 0.10 relative floor & exact zero-col sv = 0
     if bool(alive_row.any()):
         u_floor = 0.10 * float(torch.median(su_mag[alive_row]).item())
-        su_mag = torch.where(dead_row, torch.full_like(su_mag, max(u_floor, eps)), su_mag.clamp(min=max(u_floor, eps)))
+        su_mag = torch.where(
+            dead_row,
+            torch.full_like(su_mag, max(u_floor, eps)),
+            su_mag.clamp(min=max(u_floor, eps)),
+        )
     else:
         su_mag = torch.ones_like(su_mag)
 
     if bool(alive_col.any()):
         v_floor = 0.10 * float(torch.median(sv_mag[alive_col]).item())
-        sv_mag = torch.where(alive_col, sv_mag.clamp(min=max(v_floor, eps)), torch.zeros_like(sv_mag))
+        sv_mag = torch.where(
+            alive_col, sv_mag.clamp(min=max(v_floor, eps)), torch.zeros_like(sv_mag)
+        )
         rms_u = max(float(torch.sqrt((su_mag * su_mag).mean()).item()), eps)
         rms_v = max(float(torch.sqrt((sv_mag[alive_col] * sv_mag[alive_col]).mean()).item()), eps)
         g = math.sqrt(rms_v / rms_u)
@@ -412,7 +444,12 @@ def compute_joint_sinkhorn_fisher_scales(
         xmax32 = x_max_abs.detach().to(device=device, dtype=torch.float32).reshape(in_dim).abs()
         over16 = su_fp16.abs().to(torch.float32) * xmax32 >= FP16_OVERFLOW_LIMIT
         if bool(over16.any()):
-            safe_mag = torch.floor((FP16_OVERFLOW_LIMIT * 0.995) / xmax32[over16].clamp(min=1e-12) * 1024.0) / 1024.0
+            safe_mag = (
+                torch.floor(
+                    (FP16_OVERFLOW_LIMIT * 0.995) / xmax32[over16].clamp(min=1e-12) * 1024.0
+                )
+                / 1024.0
+            )
             su_fp16[over16] = (safe_mag * s_u[over16].to(torch.float32)).to(torch.float16)
 
     meta = {
@@ -439,7 +476,9 @@ def _walsh_hadamard(n: int, device: torch.device, dtype: torch.dtype) -> torch.T
     return h / math.sqrt(float(n))
 
 
-def _resolve_orth_matrix(h_mat: torch.Tensor | None, d_h: int, device: torch.device) -> torch.Tensor:
+def _resolve_orth_matrix(
+    h_mat: torch.Tensor | None, d_h: int, device: torch.device
+) -> torch.Tensor:
     if h_mat is None:
         return _walsh_hadamard(d_h, device=device, dtype=torch.float64)
     r64 = h_mat.detach().to(device=device, dtype=torch.float64)
@@ -448,7 +487,9 @@ def _resolve_orth_matrix(h_mat: torch.Tensor | None, d_h: int, device: torch.dev
         col_norm = torch.linalg.vector_norm(r64[:, 0])
         if abs(float(col_norm.item()) - 1.0) > 1e-3 and float(col_norm.item()) > 1e-12:
             r64 = r64 / col_norm
-        gram_err = float((r64.T @ r64 - torch.eye(d_h, dtype=torch.float64, device=device)).abs().max().item())
+        gram_err = float(
+            (r64.T @ r64 - torch.eye(d_h, dtype=torch.float64, device=device)).abs().max().item()
+        )
         if gram_err > 1e-4:
             q, _ = torch.linalg.qr(r64)
             return q
@@ -507,7 +548,11 @@ def compute_vo_equivalence_transform(
         raise ValueError(f"W_O in_dim {W_O.shape[0]} != n_q * d_h ({n_q * d_h})")
 
     if ArchTrait.HAS_V_NORM in traits:
-        return W_V.detach().clone(), W_O.detach().clone(), {"mode": "skip_v_norm", "transforms": None}
+        return (
+            W_V.detach().clone(),
+            W_O.detach().clone(),
+            {"mode": "skip_v_norm", "transforms": None},
+        )
 
     device = W_V.device
     wv64 = W_V.detach().to(torch.float64).clone()
@@ -526,7 +571,9 @@ def compute_vo_equivalence_transform(
         for g in range(n_kv):
             vg = v_cal[:, g, :]  # [T, d_h]
             v_var = (vg * vg).mean(dim=0).clamp(min=eps)
-            o_sens = _compute_head_o_sensitivity(wo64, H_out, g * gqa, (g + 1) * gqa, d_h).clamp(min=eps)
+            o_sens = _compute_head_o_sensitivity(wo64, H_out, g * gqa, (g + 1) * gqa, d_h).clamp(
+                min=eps
+            )
             d_g = (o_sens / v_var).pow(0.25)
             d_g = d_g / torch.exp(torch.log(d_g.clamp(min=eps)).mean())
             d_g = d_g.clamp(min=1.0 / 32.0, max=32.0)
@@ -534,7 +581,9 @@ def compute_vo_equivalence_transform(
             wv64[:, g * d_h : (g + 1) * d_h] = wv64[:, g * d_h : (g + 1) * d_h] * d_g.unsqueeze(0)
             inv_d = 1.0 / d_g
             for h in range(g * gqa, (g + 1) * gqa):
-                wo64[h * d_h : (h + 1) * d_h, :] = wo64[h * d_h : (h + 1) * d_h, :] * inv_d.unsqueeze(1)
+                wo64[h * d_h : (h + 1) * d_h, :] = wo64[
+                    h * d_h : (h + 1) * d_h, :
+                ] * inv_d.unsqueeze(1)
             scales.append(d_g.to(torch.float32))
         return (
             wv64.to(W_V.dtype),
@@ -556,7 +605,9 @@ def compute_vo_equivalence_transform(
         ridge = max(1e-5 * float(c_diag.mean().item()), eps)
         cov_reg = cov + ridge * eye
 
-        o_sens = _compute_head_o_sensitivity(wo64, H_out, g * gqa, (g + 1) * gqa, d_h).clamp(min=eps)
+        o_sens = _compute_head_o_sensitivity(wo64, H_out, g * gqa, (g + 1) * gqa, d_h).clamp(
+            min=eps
+        )
         d_g = (o_sens / c_diag).pow(0.25)
         d_g = d_g / torch.exp(torch.log(d_g.clamp(min=eps)).mean())
         d_g = d_g.clamp(min=1.0 / 16.0, max=16.0)
@@ -633,5 +684,3 @@ def compute_lpt_permutation(
     perm = torch.tensor(perm_list, dtype=torch.long, device=device)
     inv_perm = torch.argsort(perm)
     return perm, inv_perm
-
-

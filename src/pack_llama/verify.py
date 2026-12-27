@@ -32,7 +32,11 @@ def detect_reasoning_loop(
     min_repeats: int = 3,
 ) -> bool:
     """Detect n-gram repetition loops in quantized rollouts (arXiv:2606.02011 / 2611.23388)."""
-    seq = token_ids.detach().cpu().reshape(-1).tolist() if isinstance(token_ids, torch.Tensor) else list(token_ids)
+    seq = (
+        token_ids.detach().cpu().reshape(-1).tolist()
+        if isinstance(token_ids, torch.Tensor)
+        else list(token_ids)
+    )
     if len(seq) < ngram * min_repeats:
         return False
     counts: dict[tuple[int, ...], int] = {}
@@ -56,7 +60,9 @@ def check_super_weight_preservation(
     ref = w_ref.detach().to(torch.float64).reshape(-1)
     qnt = w_quant.detach().to(torch.float64).reshape(-1)
     if ref.shape != qnt.shape or ref.numel() == 0:
-        raise ValueError(f"w_ref {tuple(w_ref.shape)} and w_quant {tuple(w_quant.shape)} must be non-empty same shape")
+        raise ValueError(
+            f"w_ref {tuple(w_ref.shape)} and w_quant {tuple(w_quant.shape)} must be non-empty same shape"
+        )
 
     # Pearson correlation r.
     ref_c = ref - ref.mean()
@@ -124,16 +130,34 @@ def _tempquant_divergence(
     q_s = (1.0 - eta) * q_cand + eta / vocab
     p_s = (1.0 - eta) * p_target + eta / vocab
     if objective == "fkl":
-        val = (p_target * (torch.log(p_target.clamp(min=eps)) - torch.log(q_s.clamp(min=eps)))).sum(dim=-1).mean()
+        val = (
+            (p_target * (torch.log(p_target.clamp(min=eps)) - torch.log(q_s.clamp(min=eps))))
+            .sum(dim=-1)
+            .mean()
+        )
     elif objective == "rkl":
-        val = (q_cand * (torch.log(q_cand.clamp(min=eps)) - torch.log(p_s.clamp(min=eps)))).sum(dim=-1).mean()
+        val = (
+            (q_cand * (torch.log(q_cand.clamp(min=eps)) - torch.log(p_s.clamp(min=eps))))
+            .sum(dim=-1)
+            .mean()
+        )
     elif objective == "js":
         m = 0.5 * (p_s + q_s)
-        kl_pm = (p_target * (torch.log(p_target.clamp(min=eps)) - torch.log(m.clamp(min=eps)))).sum(dim=-1).mean()
-        kl_qm = (q_cand * (torch.log(q_cand.clamp(min=eps)) - torch.log(m.clamp(min=eps)))).sum(dim=-1).mean()
+        kl_pm = (
+            (p_target * (torch.log(p_target.clamp(min=eps)) - torch.log(m.clamp(min=eps))))
+            .sum(dim=-1)
+            .mean()
+        )
+        kl_qm = (
+            (q_cand * (torch.log(q_cand.clamp(min=eps)) - torch.log(m.clamp(min=eps))))
+            .sum(dim=-1)
+            .mean()
+        )
         val = 0.5 * (kl_pm + kl_qm)
     else:
-        raise ValueError(f"unsupported TempQuant objective {objective!r}; expected 'fkl', 'rkl', or 'js'")
+        raise ValueError(
+            f"unsupported TempQuant objective {objective!r}; expected 'fkl', 'rkl', or 'js'"
+        )
     return float(val.item())
 
 
@@ -150,7 +174,11 @@ def fit_global_tempquant(
     Finds global temperature tau_q and nucleus threshold rho_q for quantized logits z_cal that
     best match the full-precision target distribution TopP(softmax(u_cal / tau_req), rho_req).
     """
-    device = torch.device("cuda") if (torch.cuda.is_available() and u_cal.device.type == "cpu") else u_cal.device
+    device = (
+        torch.device("cuda")
+        if (torch.cuda.is_available() and u_cal.device.type == "cpu")
+        else u_cal.device
+    )
     u32 = u_cal.detach().to(device=device, dtype=torch.float32)
     z32 = z_cal.detach().to(device=device, dtype=torch.float32)
     if u32.ndim == 1:
@@ -169,7 +197,9 @@ def fit_global_tempquant(
     # Coarse grid centered around tau_req plus standard nucleus thresholds.
     tau_lo = max(0.10, tau_req_f * 0.35)
     tau_hi = min(2.50, tau_req_f * 1.85)
-    tau_grid = sorted({round(float(x), 4) for x in np.linspace(tau_lo, tau_hi, 25)} | {round(tau_req_f, 4)})
+    tau_grid = sorted(
+        {round(float(x), 4) for x in np.linspace(tau_lo, tau_hi, 25)} | {round(tau_req_f, 4)}
+    )
     rho_grid = sorted({0.70, 0.80, 0.85, 0.90, 0.93, 0.95, 0.97, 0.99, 1.0, round(rho_req_f, 4)})
 
     best_tau = tau_req_f
@@ -267,10 +297,13 @@ def _normalize_token_batches(
         return []
     if isinstance(seq[0], (list, tuple, torch.Tensor)):
         return [
-            [int(x) for x in (row.detach().cpu().tolist() if isinstance(row, torch.Tensor) else row)]
-            for row in seq  # type: ignore[union-attr]
+            [
+                int(x)
+                for x in (row.detach().cpu().tolist() if isinstance(row, torch.Tensor) else row)
+            ]
+            for row in seq
         ]
-    return [[int(x) for x in seq]]  # type: ignore[arg-type]
+    return [[int(x) for x in seq]]
 
 
 def compute_divergence_64(
@@ -310,12 +343,12 @@ def compute_divergence_64(
         if eff64 > 0 and len(t64) == len(q64) and t64 == q64:
             exact_64_hits += 1
 
-        agree_32_sum += (
-            sum(1 for a, b in zip(t32[:eff32], q32[:eff32], strict=True) if a == b) / max(1, eff32)
-        )
-        agree_64_sum += (
-            sum(1 for a, b in zip(t64[:eff64], q64[:eff64], strict=True) if a == b) / max(1, eff64)
-        )
+        agree_32_sum += sum(
+            1 for a, b in zip(t32[:eff32], q32[:eff32], strict=True) if a == b
+        ) / max(1, eff32)
+        agree_64_sum += sum(
+            1 for a, b in zip(t64[:eff64], q64[:eff64], strict=True) if a == b
+        ) / max(1, eff64)
 
     n = len(t_batch)
     return {
@@ -361,7 +394,11 @@ def score_logit_axis(
     h_mean = float(h_p.mean().item())
     h_std = float(h_p.std(unbiased=False).item())
     fork_mask = (h_p > h_mean + 1.5 * h_std) & (p_max >= 0.25) & (p_max < 0.85)
-    crit = fork_mask if critical_mask is None else (fork_mask | critical_mask.reshape(-1).to(z_p.device))
+    crit = (
+        fork_mask
+        if critical_mask is None
+        else (fork_mask | critical_mask.reshape(-1).to(z_p.device))
+    )
 
     hi_mask = p_max >= 0.85
     mid_mask = (p_max >= 0.25) & (p_max < 0.85)
@@ -450,7 +487,11 @@ def evaluate_red_flags(
     if report.rho_kv_6_6 > 1.35 or report.rho_kv_4_4 > 1.50:
         flags.append("kv_cache_fragility")
 
-    if stock_wiki2_med is not None and stock_wiki2_med > 1e-9 and report.wiki2_med_kl > 1.15 * stock_wiki2_med:
+    if (
+        stock_wiki2_med is not None
+        and stock_wiki2_med > 1e-9
+        and report.wiki2_med_kl > 1.15 * stock_wiki2_med
+    ):
         flags.append("wiki2_overcal_regression")
     return flags
 
@@ -527,7 +568,10 @@ def should_accept_repair(
     val_before = float(getattr(before, trigger_metric))
     val_after = float(getattr(after, trigger_metric))
     if val_before <= 1e-12 or val_after > 0.85 * val_before:
-        return False, f"rejected: {trigger_metric} improved <15% ({val_before:.5g} -> {val_after:.5g})"
+        return (
+            False,
+            f"rejected: {trigger_metric} improved <15% ({val_before:.5g} -> {val_after:.5g})",
+        )
 
     guards = [
         ("chat_med_kl", 1.03),

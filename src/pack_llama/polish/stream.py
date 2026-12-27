@@ -401,7 +401,11 @@ def stream_active_moe_experts(
                 tok_idx = tok_order[st:en]
                 slot_pos = order[st:en]
                 x_e = x_flat.index_select(0, tok_idx).to(dev)
-                w_e = w_flat.index_select(0, slot_pos).to(device=x_flat.device, dtype=x_flat.dtype).unsqueeze(-1)
+                w_e = (
+                    w_flat.index_select(0, slot_pos)
+                    .to(device=x_flat.device, dtype=x_flat.dtype)
+                    .unsqueeze(-1)
+                )
                 y_e = experts[eid](x_e).to(device=x_flat.device, dtype=x_flat.dtype)
                 contrib = y_e * w_e
                 if grad_on:

@@ -163,14 +163,16 @@ def build_two_level_tensor_milp_recipe(
         base_kl = tensor_kl[name]
         t_bits = _apply_hybrid_full_attn_floor(name, valid_bits, float(target_bpw), topo)
         kl_map = {
-            float(b): base_kl * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+            float(b): base_kl
+            * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
             for b in valid_bits
         }
         long_map = None
         if long_tensor_kl is not None:
             l_base = long_tensor_kl[name]
             long_map = {
-                float(b): l_base * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+                float(b): l_base
+                * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
                 for b in valid_bits
             }
         coupled: str | None = None
@@ -242,8 +244,8 @@ def _measure_block_kl_exl3_streamed(
     """Fan-out wave layer-streamed block-KL measurement using exllamav3 Module streaming."""
     import torch
     import torch.nn.functional as F
-    from exllamav3 import Config, Model  # type: ignore[import-not-found]
-    from exllamav3.modules import Linear  # type: ignore[import-not-found]
+    from exllamav3 import Config, Model
+    from exllamav3.modules import Linear
 
     from ..polish import _chunked_kl_per_token, load_shard_map
 
@@ -271,7 +273,11 @@ def _measure_block_kl_exl3_streamed(
         return saved_bc
 
     def _clone_state(st: Any) -> Any:
-        return st.detach().to("cpu").clone() if torch.is_tensor(st) else _move_tensor_tree(st, "cpu", clone=True)
+        return (
+            st.detach().to("cpu").clone()
+            if torch.is_tensor(st)
+            else _move_tensor_tree(st, "cpu", clone=True)
+        )
 
     def _run_module_rows(
         mod: Any,
@@ -299,7 +305,9 @@ def _measure_block_kl_exl3_streamed(
         return (torch.exp(log_t) * (log_t - log_s)).sum(dim=-1)
 
     seqs_cpu = [
-        (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long)).detach().to(dtype=torch.long, device="cpu")
+        (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long))
+        .detach()
+        .to(dtype=torch.long, device="cpu")
         for b in all_seqs
     ]
     seqs_cpu = [s if s.ndim == 2 else s.unsqueeze(0) for s in seqs_cpu]
@@ -334,7 +342,12 @@ def _measure_block_kl_exl3_streamed(
                 ref_lins = _find_exl3_linears(ref_mod)
                 step_blocks: dict[str, list[str]] = {}
                 for k, lin in ref_lins.items():
-                    if not k or "lm_head" in k or "embed_tokens" in k or _is_non_text_module_name(k):
+                    if (
+                        not k
+                        or "lm_head" in k
+                        or "embed_tokens" in k
+                        or _is_non_text_module_name(k)
+                    ):
                         continue
                     if f"{k}.trellis" in probe_shard_map:
                         bkey = _block_group_key(k)
@@ -351,7 +364,9 @@ def _measure_block_kl_exl3_streamed(
                 ref_mod.load(load_dev)
                 ref_cfg.stc.end_deferred_load()
                 try:
-                    cur_states = _run_module_rows(ref_mod, ref_inst, cur_states, cur_params, seqs_cpu)
+                    cur_states = _run_module_rows(
+                        ref_mod, ref_inst, cur_states, cur_params, seqs_cpu
+                    )
                 finally:
                     ref_mod.unload()
                     ref_cfg.stc.close()
@@ -389,7 +404,9 @@ def _measure_block_kl_exl3_streamed(
                         # Advance already-perturbed branches through the clean reference layer.
                         for bkey in list(active_states.keys()):
                             b_states, b_params = active_states[bkey]
-                            next_states = _run_module_rows(ref_mod, ref_inst, b_states, b_params, seqs_cpu)
+                            next_states = _run_module_rows(
+                                ref_mod, ref_inst, b_states, b_params, seqs_cpu
+                            )
                             active_states[bkey] = (next_states, b_params)
 
                         # Fork new perturbed branches at this step using probe LinearEXL3 inner weights.
@@ -445,7 +462,7 @@ def _measure_block_kl_exl3_streamed(
                     head_inner = getattr(lm_head, "inner", None)
                     fast_w = getattr(head_inner, "weight", None)
                     use_fast_chunked = (
-                        torch.is_tensor(fast_w)
+                        isinstance(fast_w, torch.Tensor)
                         and fast_w.ndim == 2
                         and getattr(head_inner, "bias", None) is None
                         and float(getattr(lm_head, "post_scale", 1.0)) == 1.0
@@ -475,9 +492,13 @@ def _measure_block_kl_exl3_streamed(
                                     short_kls.append(kl_val)
                                 else:
                                     long_kls.append(kl_val)
-                            block_kl[bkey] = max(float(sum(short_kls) / max(1, len(short_kls))), 1e-9)
+                            block_kl[bkey] = max(
+                                float(sum(short_kls) / max(1, len(short_kls))), 1e-9
+                            )
                             if long_block_kl is not None and long_kls:
-                                long_block_kl[bkey] = max(float(sum(long_kls) / max(1, len(long_kls))), 1e-9)
+                                long_block_kl[bkey] = max(
+                                    float(sum(long_kls) / max(1, len(long_kls))), 1e-9
+                                )
                         del lm_head_w
                     else:
                         for bkey, (b_states, _b_params) in active_states.items():
@@ -494,17 +515,25 @@ def _measure_block_kl_exl3_streamed(
                                 for pos in range(0, n_tok, step):
                                     p_s = {"input_ids": seqs_cpu[r], "layer_instance": lm_inst}
                                     p_t = {"input_ids": seqs_cpu[r], "layer_instance": lm_inst}
-                                    ls = lm_head.forward(hs_flat[pos : pos + step].unsqueeze(0), p_s).squeeze(0)
-                                    lt = lm_head.forward(ht_flat[pos : pos + step].unsqueeze(0), p_t).squeeze(0)
+                                    ls = lm_head.forward(
+                                        hs_flat[pos : pos + step].unsqueeze(0), p_s
+                                    ).squeeze(0)
+                                    lt = lm_head.forward(
+                                        ht_flat[pos : pos + step].unsqueeze(0), p_t
+                                    ).squeeze(0)
                                     tok_sum += float(_kl_from_logits(ls, lt).sum().item())
                                 kl_val = tok_sum / max(1, n_tok)
                                 if r < n_short:
                                     short_kls.append(kl_val)
                                 else:
                                     long_kls.append(kl_val)
-                            block_kl[bkey] = max(float(sum(short_kls) / max(1, len(short_kls))), 1e-9)
+                            block_kl[bkey] = max(
+                                float(sum(short_kls) / max(1, len(short_kls))), 1e-9
+                            )
                             if long_block_kl is not None and long_kls:
-                                long_block_kl[bkey] = max(float(sum(long_kls) / max(1, len(long_kls))), 1e-9)
+                                long_block_kl[bkey] = max(
+                                    float(sum(long_kls) / max(1, len(long_kls))), 1e-9
+                                )
                 finally:
                     lm_head.unload()
                     ref_cfg.stc.close()
@@ -607,7 +636,9 @@ def _measure_block_kl_hf_streamed(
                 )
                 _set_nested_attr(model, pname, torch.nn.Parameter(zeros, requires_grad=False))
             elif param.device != dev or (param.is_floating_point() and param.dtype != load_dt):
-                moved = param.detach().to(device=dev, dtype=load_dt if param.is_floating_point() else param.dtype)
+                moved = param.detach().to(
+                    device=dev, dtype=load_dt if param.is_floating_point() else param.dtype
+                )
                 _set_nested_attr(model, pname, torch.nn.Parameter(moved, requires_grad=False))
 
         for bname, buf in list(model.named_buffers(recurse=True)):
@@ -645,7 +676,11 @@ def _measure_block_kl_hf_streamed(
                 if not isinstance(sub_mod, torch.nn.Linear):
                     continue
                 full_name = f"{l_prefix}.{sub_name}" if sub_name else l_prefix
-                if "lm_head" in full_name or "embed_tokens" in full_name or _is_non_text_module_name(full_name):
+                if (
+                    "lm_head" in full_name
+                    or "embed_tokens" in full_name
+                    or _is_non_text_module_name(full_name)
+                ):
                     continue
                 if f"{full_name}.trellis" in probe_shard_map:
                     bkey = _block_group_key(full_name)
@@ -657,12 +692,13 @@ def _measure_block_kl_hf_streamed(
 
         n_seq = len(all_seqs)
         n_long = n_seq - n_short
-        saved_inputs: dict[int, list[tuple[bool, torch.Tensor, tuple[Any, ...], dict[str, Any]]]] = {
-            i: [] for i in range(len(layer_list))
-        }
+        saved_inputs: dict[
+            int, list[tuple[bool, torch.Tensor, tuple[Any, ...], dict[str, Any]]]
+        ] = {i: [] for i in range(len(layer_list))}
         teacher_h: list[torch.Tensor] = []
 
         if emb_mod is not None and emb_prefix is not None:
+
             def _emb_pre(_m: Any, _inp: Any) -> None:
                 _materialize_module_weights(
                     emb_mod,
@@ -687,7 +723,9 @@ def _measure_block_kl_hf_streamed(
 
             def _make_capture_fwd(idx: int, blk: Any, blk_prefix: str, ofn: Any):
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                    use_kw = "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor)
+                    use_kw = "hidden_states" in kwargs and isinstance(
+                        kwargs["hidden_states"], torch.Tensor
+                    )
                     if use_kw:
                         h_raw = kwargs["hidden_states"]
                         other_args = args
@@ -732,7 +770,9 @@ def _measure_block_kl_hf_streamed(
 
         with torch.no_grad():
             for seq in all_seqs:
-                ids = (seq if torch.is_tensor(seq) else torch.as_tensor(seq, dtype=torch.long)).to(dev)
+                ids = (seq if torch.is_tensor(seq) else torch.as_tensor(seq, dtype=torch.long)).to(
+                    dev
+                )
                 if ids.ndim == 1:
                     ids = ids.unsqueeze(0)
                 model(ids)
@@ -811,9 +851,9 @@ def _measure_block_kl_hf_streamed(
                                     mcg=mcg,
                                     mul1=mul1,
                                 )
-                                w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(
-                                    lin.weight.dtype
-                                )
+                                w_q = (
+                                    w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)
+                                ).to(lin.weight.dtype)
                                 saved_w.append((lin, lin.weight.data.detach().clone()))
                                 lin.weight.data.copy_(w_q)
                             try:
@@ -864,7 +904,9 @@ def _measure_block_kl_hf_streamed(
                             long_kls.append(kl_val)
                     block_kl[bkey] = max(float(sum(short_kls) / max(1, len(short_kls))), 1e-9)
                     if long_block_kl is not None and long_kls:
-                        long_block_kl[bkey] = max(float(sum(long_kls) / max(1, len(long_kls))), 1e-9)
+                        long_block_kl[bkey] = max(
+                            float(sum(long_kls) / max(1, len(long_kls))), 1e-9
+                        )
                 active_states.clear()
 
         return block_kl, long_block_kl, tensor_numels, block_to_linears
@@ -948,7 +990,9 @@ def measure_exact_block_kl_recipe(
                 req_bytes = int(1.2 * ref_bytes) + 4 * (1024**3)
                 use_streaming = free_bytes < req_bytes
     else:
-        raise ValueError(f"Unsupported streaming={streaming!r}; expected bool, 'auto', 'resident', or 'streaming'")
+        raise ValueError(
+            f"Unsupported streaming={streaming!r}; expected bool, 'auto', 'resident', or 'streaming'"
+        )
 
     block_kl: dict[str, float]
     long_block_kl: dict[str, float] | None
@@ -961,7 +1005,7 @@ def measure_exact_block_kl_recipe(
         used_exl3 = False
         if model_factory is None:
             try:
-                import exllamav3  # type: ignore[import-not-found]  # noqa: F401
+                import exllamav3  # noqa: F401
 
                 block_kl, long_block_kl, tensor_numels, block_to_linears = (
                     _measure_block_kl_exl3_streamed(
@@ -1064,9 +1108,14 @@ def measure_exact_block_kl_recipe(
             return captured[-1]
 
         with torch.no_grad():
-            teacher_h = [_get_pre_head(model, b).detach().to(torch.float16).cpu() for b in eval_batches]
+            teacher_h = [
+                _get_pre_head(model, b).detach().to(torch.float16).cpu() for b in eval_batches
+            ]
             teacher_h_long = (
-                [_get_pre_head(model, b).detach().to(torch.float16).cpu() for b in long_eval_batches]
+                [
+                    _get_pre_head(model, b).detach().to(torch.float16).cpu()
+                    for b in long_eval_batches
+                ]
                 if long_eval_batches
                 else None
             )
@@ -1080,7 +1129,9 @@ def measure_exact_block_kl_recipe(
             if isinstance(mod, torch.nn.Linear) and f"{name}.trellis" in shard_map:
                 blocks.setdefault(_block_group_key(name), []).append((name, mod))
                 tensor_numels[name] = int(mod.weight.numel())
-        block_to_linears = {bkey: [lname for lname, _ in members] for bkey, members in blocks.items()}
+        block_to_linears = {
+            bkey: [lname for lname, _ in members] for bkey, members in blocks.items()
+        }
 
         block_kl = {}
         long_block_kl = {} if (long_eval_batches and teacher_h_long is not None) else None
@@ -1103,7 +1154,9 @@ def measure_exact_block_kl_recipe(
                         mcg=mcg,
                         mul1=mul1,
                     )
-                    w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(lin.weight.dtype)
+                    w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(
+                        lin.weight.dtype
+                    )
                     saved.append((lin, lin.weight.data.detach().clone()))
                     lin.weight.data.copy_(w_q)
 
@@ -1125,7 +1178,11 @@ def measure_exact_block_kl_recipe(
                     )
                 block_kl[bkey] = max(float(sum(kls) / max(1, len(kls))), 1e-9)
 
-                if long_block_kl is not None and long_eval_batches is not None and teacher_h_long is not None:
+                if (
+                    long_block_kl is not None
+                    and long_eval_batches is not None
+                    and teacher_h_long is not None
+                ):
                     lkls = []
                     for idx, b in enumerate(long_eval_batches):
                         h_s = _get_pre_head(model, b)
@@ -1178,14 +1235,16 @@ def measure_exact_block_kl_recipe(
         numel = sum(int(tensor_numels[lname]) for lname in lnames)
         base_kl = block_kl[bkey]
         kl_map = {
-            float(b): base_kl * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+            float(b): base_kl
+            * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
             for b in valid_bits
         }
         long_map = None
         if long_block_kl is not None:
             l_base = long_block_kl[bkey]
             long_map = {
-                float(b): l_base * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+                float(b): l_base
+                * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
                 for b in valid_bits
             }
         groups.append(
@@ -1243,8 +1302,14 @@ def build_moe_hybrid_recipe(
     if not tensor_numels:
         raise ValueError("tensor_numels must be non-empty")
 
-    base_b = float(expert_base_bits if expert_base_bits is not None else round(float(target_bpw) * 2.0) / 2.0)
-    default_floor = 1.0 if float(target_bpw) < 1.85 else (1.5 if float(target_bpw) < 2.5 else max(2.0, base_b - 0.5))
+    base_b = float(
+        expert_base_bits if expert_base_bits is not None else round(float(target_bpw) * 2.0) / 2.0
+    )
+    default_floor = (
+        1.0
+        if float(target_bpw) < 1.85
+        else (1.5 if float(target_bpw) < 2.5 else max(2.0, base_b - 0.5))
+    )
     floor_b = float(expert_floor_bits if expert_floor_bits is not None else default_floor)
     total_numel = sum(int(v) for v in tensor_numels.values())
     budget_bits = float(total_numel) * float(target_bpw)

@@ -12,9 +12,9 @@ class Exl3HookStack:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._stack: list[tuple[str, Callable[[], None]]] = []
+        self._stack: list[tuple[str, Callable[[], Any]]] = []
 
-    def push(self, name: str, teardown: Callable[[], None]) -> None:
+    def push(self, name: str, teardown: Callable[[], Any]) -> None:
         """Register a teardown callback to run in strict reverse (LIFO) order on exit."""
         with self._lock:
             self._stack.append((name, teardown))
@@ -28,14 +28,22 @@ class Exl3HookStack:
         """Install a hook via install_fn and register remove_fn(handle) for LIFO teardown."""
         with self._lock:
             handle = install_fn()
-            self._stack.append((name, lambda h=handle: remove_fn(h)))
+
+            def _teardown_hook(h: Any = handle) -> Any:
+                return remove_fn(h)
+
+            self._stack.append((name, _teardown_hook))
             return handle
 
     def enter_context(self, name: str, cm: Any) -> Any:
         """Enter a context manager and register its __exit__ for LIFO teardown."""
         with self._lock:
             value = cm.__enter__()
-            self._stack.append((name, lambda c=cm: c.__exit__(None, None, None)))
+
+            def _teardown_cm(c: Any = cm) -> Any:
+                return c.__exit__(None, None, None)
+
+            self._stack.append((name, _teardown_cm))
             return value
 
     @property

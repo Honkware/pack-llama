@@ -18,7 +18,9 @@ from pack_llama.fast_2sided import (
 )
 
 
-def _reference_stock_ldlq_2hess(weight: torch.Tensor, L_in: torch.Tensor, L_out: torch.Tensor, quant_mod):
+def _reference_stock_ldlq_2hess(
+    weight: torch.Tensor, L_in: torch.Tensor, L_out: torch.Tensor, quant_mod
+):
     """Exact replica of stock EXL3 quantize.py:768-835 for CPU/GPU comparison."""
     device = L_in.device
     size_k, size_n = weight.shape
@@ -126,10 +128,32 @@ def test_ribbon_ldlq_2hess_matches_stock_exact(k: int, n: int, ribbon_m: int) ->
 def test_vision_cache_populates_and_skips(tmp_path) -> None:
     calls = {"ql": 0, "save": 0}
 
-    def orig_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+    def orig_ql_single(
+        args,
+        linears,
+        config,
+        strategy,
+        idx,
+        devices,
+        device_ratios,
+        capture_H,
+        state,
+        out_sens=None,
+    ):
         calls["ql"] += 1
 
-    def orig_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+    def orig_ql_parallel(
+        args,
+        linears,
+        config,
+        strategy,
+        idx,
+        devices,
+        device_ratios,
+        capture_H,
+        state,
+        out_sens=None,
+    ):
         calls["ql"] += 1
 
     def orig_save(tensor, filename, args):
@@ -160,7 +184,9 @@ def test_vision_cache_populates_and_skips(tmp_path) -> None:
         cmod.quantize_linears_single(args2, linears, None, None, 0, [0], None, None, None)
         cmod.save_tensor({"fp16": 1}, "qtensors/model.vision_tower.layers.0.safetensors", args2)
         assert calls["ql"] == 1 and calls["save"] == 1
-        assert (w2 / "qtensors/model.vision_tower.layers.0.safetensors").read_bytes() == b"QUANTIZED_VISION_BYTES"
+        assert (
+            w2 / "qtensors/model.vision_tower.layers.0.safetensors"
+        ).read_bytes() == b"QUANTIZED_VISION_BYTES"
     finally:
         remove_fast_2sided_hooks(handle)
     assert cmod.quantize_linears_single is orig_ql_single
@@ -342,7 +368,9 @@ def test_packed_sym_with_diag_div_and_lout_fingerprint_content() -> None:
     scaled_h = handle.with_diag_div(div_sq)
     inv_d = div_sq.rsqrt()
     expected = h_dense * inv_d.unsqueeze(1) * inv_d.unsqueeze(0)
-    assert torch.allclose(scaled_h.unpack_scaled(torch.device("cpu"), None), expected, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(
+        scaled_h.unpack_scaled(torch.device("cpu"), None), expected, atol=1e-5, rtol=1e-5
+    )
     assert torch.allclose(scaled_h.diag(), torch.diagonal(expected), atol=1e-5, rtol=1e-5)
 
     sv = torch.ones((n,), dtype=torch.float32)

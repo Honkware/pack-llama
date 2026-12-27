@@ -62,7 +62,9 @@ def _install_fake_exl3_model(
         def forward(self, x: torch.Tensor, params: dict) -> torch.Tensor:
             x_in = x.float()
             if not self._is_ref:
-                x_in = corrupt_q_in.to(x_in.dtype) if corrupt_q_in is not None else (x_in + shift_vec)
+                x_in = (
+                    corrupt_q_in.to(x_in.dtype) if corrupt_q_in is not None else (x_in + shift_vec)
+                )
             logits = self.routing_gate.forward(x_in, params)
             if not self._is_ref:
                 downstream_inputs.append(logits.detach().clone())
@@ -96,7 +98,9 @@ def _install_fake_exl3_model(
         is_ref = "ref" in str(d)
         return SimpleNamespace(
             _is_ref=is_ref,
-            stc=SimpleNamespace(begin_deferred_load=lambda: None, end_deferred_load=lambda: None, close=lambda: None),
+            stc=SimpleNamespace(
+                begin_deferred_load=lambda: None, end_deferred_load=lambda: None, close=lambda: None
+            ),
         )
 
     fake_exl3_pkg.Config = SimpleNamespace(from_directory=_make_cfg)
@@ -109,7 +113,9 @@ def _install_fake_exl3_model(
     return downstream_inputs, live_w_q
 
 
-def test_block_ridge_polish_aligns_and_patches_moe_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_block_ridge_polish_aligns_and_patches_moe_router(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from pack_llama.polish import run_exl3_block_ridge_polish
 
     torch.manual_seed(42)
@@ -161,7 +167,9 @@ def test_block_ridge_polish_aligns_and_patches_moe_router(tmp_path: Path, monkey
     assert len(downstream) == 2 * len(batches)
 
 
-def test_block_ridge_polish_router_rejects_and_opt_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_block_ridge_polish_router_rejects_and_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from pack_llama.polish import run_exl3_block_ridge_polish
 
     torch.manual_seed(9)

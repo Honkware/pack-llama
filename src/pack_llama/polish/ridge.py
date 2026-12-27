@@ -60,7 +60,9 @@ def solve_diagonal_ridge_fp16(
     yq_2d = y_quant.detach().reshape(-1, y_quant.shape[-1])
     yr_2d = y_ref.detach().to(device=yq_2d.device).reshape(-1, y_ref.shape[-1])
     if yq_2d.shape != yr_2d.shape:
-        raise ValueError(f"y_quant shape {tuple(yq_2d.shape)} must match y_ref shape {tuple(yr_2d.shape)}")
+        raise ValueError(
+            f"y_quant shape {tuple(yq_2d.shape)} must match y_ref shape {tuple(yr_2d.shape)}"
+        )
     n_rows, dim = yq_2d.shape
     dev = yq_2d.device
     chunk_rows = 4096
@@ -219,8 +221,8 @@ def run_exl3_block_ridge_polish(
     """Module-streamed closed-form block ridge polish (< 4 GB VRAM) patching svh and MoE routers in-place."""
     import gc
 
-    from exllamav3 import Config, Model  # type: ignore[import-not-found]
-    from exllamav3.modules import Linear  # type: ignore[import-not-found]
+    from exllamav3 import Config, Model
+    from exllamav3.modules import Linear
     from safetensors import safe_open
 
     out_path = Path(out_dir)
@@ -287,7 +289,10 @@ def run_exl3_block_ridge_polish(
         while stack:
             m = stack.pop()
             rg = getattr(m, "routing_gate", None)
-            if rg is not None and (isinstance(rg, Linear) or (hasattr(rg, "key") and callable(getattr(rg, "forward", None)))):
+            if rg is not None and (
+                isinstance(rg, Linear)
+                or (hasattr(rg, "key") and callable(getattr(rg, "forward", None)))
+            ):
                 rkey = str(getattr(rg, "key", ""))
                 if rkey and f"{rkey}.weight" in shard_map and f"{rkey}.trellis" not in shard_map:
                     top_k = max(1, int(getattr(m, "num_experts_per_tok", 2)))
@@ -411,7 +416,9 @@ def run_exl3_block_ridge_polish(
     exl3_mod: Any = None
     prev_int8_mode: Any = None
     with suppress(Exception):
-        from exllamav3.modules.quant import exl3 as exl3_mod  # type: ignore[import-not-found]
+        from exllamav3.modules.quant import exl3 as _exl3_mod
+
+        exl3_mod = _exl3_mod
 
         if hasattr(exl3_mod, "int8_prefill_mode"):
             prev_int8_mode = exl3_mod.int8_prefill_mode
@@ -429,9 +436,7 @@ def run_exl3_block_ridge_polish(
 
         ref_params: list[dict[str, Any]] = [{} for _ in seqs]
         q_params: list[dict[str, Any]] = [{} for _ in seqs]
-        ref_states = [
-            ref_model.prepare_inputs(r, p) for r, p in zip(seqs, ref_params, strict=True)
-        ]
+        ref_states = [ref_model.prepare_inputs(r, p) for r, p in zip(seqs, ref_params, strict=True)]
         q_states = [q_model.prepare_inputs(r, p) for r, p in zip(seqs, q_params, strict=True)]
 
         with torch.inference_mode():
@@ -552,7 +557,11 @@ def run_exl3_block_ridge_polish(
                         continue
                     e_disk, d_disk = int(disk_t.shape[0]), int(disk_t.shape[1])
                     disk_dtype = disk_t.dtype
-                    if w_de.shape[0] >= d_disk and w_de.shape[1] >= e_disk and w_de.shape != (e_disk, d_disk):
+                    if (
+                        w_de.shape[0] >= d_disk
+                        and w_de.shape[1] >= e_disk
+                        and w_de.shape != (e_disk, d_disk)
+                    ):
                         is_transposed = True
                         w_ed = w_de[:d_disk, :e_disk].T.contiguous()
                     elif w_de.shape == (e_disk, d_disk):
@@ -562,23 +571,29 @@ def run_exl3_block_ridge_polish(
                         # Square [E, D] == [D, E]: compare directly against on-disk [E, D] tensor.
                         is_transposed = bool(
                             torch.allclose(w_de.detach().float().cpu().T, disk_t.float(), atol=1e-3)
-                            and not torch.allclose(w_de.detach().float().cpu(), disk_t.float(), atol=1e-3)
+                            and not torch.allclose(
+                                w_de.detach().float().cpu(), disk_t.float(), atol=1e-3
+                            )
                         )
                         w_ed = (w_de.T if is_transposed else w_de).contiguous()
                     else:
                         continue
 
                     xr_tr = torch.cat(
-                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][:n_train]], dim=0
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][:n_train]],
+                        dim=0,
                     )
                     xq_tr = torch.cat(
-                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][:n_train]], dim=0
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][:n_train]],
+                        dim=0,
                     )
                     xr_va = torch.cat(
-                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][n_train:]], dim=0
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in ref_rx[rkey][n_train:]],
+                        dim=0,
                     )
                     xq_va = torch.cat(
-                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][n_train:]], dim=0
+                        [t.reshape(-1, t.shape[-1])[..., :d_disk] for t in q_rx[rkey][n_train:]],
+                        dim=0,
                     )
 
                     new_w_ed, rmeta = align_moe_router_ridge(
@@ -697,7 +712,9 @@ def align_moe_router_ridge(
     xq_2d = x_quant_train.detach().to(device=dev).reshape(-1, d_in)
     xr_2d = x_ref_train.detach().to(device=dev).reshape(-1, d_in)
     if xq_2d.shape != xr_2d.shape:
-        raise ValueError(f"x_quant_train {tuple(xq_2d.shape)} must match x_ref_train {tuple(xr_2d.shape)}")
+        raise ValueError(
+            f"x_quant_train {tuple(xq_2d.shape)} must match x_ref_train {tuple(xr_2d.shape)}"
+        )
 
     chunk_rows = 4096
     use_f32_mm = dev.type == "cuda"

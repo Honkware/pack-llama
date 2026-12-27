@@ -51,7 +51,9 @@ def test_plan_yaqa_ram_batches_and_cli() -> None:
     from pack_llama.cli import build_parser
     from pack_llama.yaqa_fast import plan_yaqa_ram_batches
 
-    empty_batches, empty_flush = plan_yaqa_ram_batches([], seq_len=2048, avail_ram_bytes=64 * 1024**3)
+    empty_batches, empty_flush = plan_yaqa_ram_batches(
+        [], seq_len=2048, avail_ram_bytes=64 * 1024**3
+    )
     assert empty_batches == []
     assert empty_flush == 16
 

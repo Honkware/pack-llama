@@ -90,7 +90,7 @@ DEFAULT_MULTI_DOMAIN_PROMPTS: tuple[list[dict[str, str]], ...] = (
                 "#include <cstddef>\n\n"
                 "template <typename T, std::size_t N>\n"
                 "class SpscRing {\n"
-                "    static_assert((N & (N - 1)) == 0, \"N must be a power of two\");\n"
+                '    static_assert((N & (N - 1)) == 0, "N must be a power of two");\n'
                 "    T buf_[N];\n"
                 "    alignas(64) std::atomic<std::size_t> head_{0};\n"
                 "    alignas(64) std::atomic<std::size_t> tail_{0};\n"
@@ -139,17 +139,17 @@ DEFAULT_MULTI_DOMAIN_PROMPTS: tuple[list[dict[str, str]], ...] = (
             "content": (
                 "```json\n"
                 "{\n"
-                "  \"tool_calls\": [\n"
+                '  "tool_calls": [\n'
                 "    {\n"
-                "      \"id\": \"call_01\",\n"
-                "      \"type\": \"function\",\n"
-                "      \"function\": {\n"
-                "        \"name\": \"query_metrics\",\n"
-                "        \"arguments\": {\n"
-                "          \"service\": \"quant-worker\",\n"
-                "          \"metric\": \"http_request_duration_ms\",\n"
-                "          \"quantile\": 0.99,\n"
-                "          \"window_minutes\": 60\n"
+                '      "id": "call_01",\n'
+                '      "type": "function",\n'
+                '      "function": {\n'
+                '        "name": "query_metrics",\n'
+                '        "arguments": {\n'
+                '          "service": "quant-worker",\n'
+                '          "metric": "http_request_duration_ms",\n'
+                '          "quantile": 0.99,\n'
+                '          "window_minutes": 60\n'
                 "        }\n"
                 "      }\n"
                 "    }\n"
@@ -289,7 +289,9 @@ def build_default_calibration_tokens(
     elif stock_wiki_ids.ndim == 2:
         wiki = stock_wiki_ids
     else:
-        raise ValueError(f"stock_wiki_ids must be 1D or 2D, got shape {tuple(stock_wiki_ids.shape)}")
+        raise ValueError(
+            f"stock_wiki_ids must be 1D or 2D, got shape {tuple(stock_wiki_ids.shape)}"
+        )
 
     n_rows, seq_len = int(wiki.shape[0]), int(wiki.shape[1])
     if n_rows == 0 or seq_len == 0:
@@ -591,8 +593,8 @@ def load_auto_cal_rows(
             rows.append(ids[i : i + 1, :row_len].contiguous())
         return rows
 
-    from exllamav3 import Config, Tokenizer  # type: ignore[import-not-found]
-    from exllamav3.conversion.calibration_data import (  # type: ignore[import-not-found]
+    from exllamav3 import Config, Tokenizer
+    from exllamav3.conversion.calibration_data import (
         get_default_calibration,
     )
 
@@ -601,4 +603,3 @@ def load_auto_cal_rows(
     cfg_obj = Config.from_directory(str(tok_dir))
     tok = Tokenizer.from_config(cfg_obj)
     return get_default_calibration({"cal_rows": eff_rows, "cal_cols": max_cols}, tok)
-

@@ -81,12 +81,25 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         return "mhc", layer_idx
     if any(k in low for k in ("patch_embed", "patch_embedding", "patch_conv")):
         return "patch_embed", layer_idx
-    if any(k in low for k in ("merger", "mm_projector", "multi_modal_projector", "vision_language_adapter")):
+    if any(
+        k in low
+        for k in ("merger", "mm_projector", "multi_modal_projector", "vision_language_adapter")
+    ):
         return "merger", layer_idx
     if any(k in low for k in ("conv1d", "a_log", "dt_bias")) or low.endswith(".d"):
         return "conv1d", layer_idx
     if (
-        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms", "ln_pre", "final_norm"))
+        any(
+            k in low
+            for k in (
+                "layernorm",
+                "rmsnorm",
+                "layer_scalar",
+                "aux_hidden_norms",
+                "ln_pre",
+                "final_norm",
+            )
+        )
         or low in ("norm.weight", "norm.bias", "hidden_norm.weight", "hidden_norm.bias")
         or low.endswith(
             (
@@ -105,22 +118,19 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         )
     ):
         return "norm", layer_idx
-    if (
-        any(
-            k in low
-            for k in (
-                "mlp.gate.weight",
-                "ffn.gate.weight",
-                "block_sparse_moe.gate.weight",
-                ".router.",
-                "router_biases",
-                "load_balancing_bias",
-                "e_score_correction_bias",
-                "expert_bias",
-            )
+    if any(
+        k in low
+        for k in (
+            "mlp.gate.weight",
+            "ffn.gate.weight",
+            "block_sparse_moe.gate.weight",
+            ".router.",
+            "router_biases",
+            "load_balancing_bias",
+            "e_score_correction_bias",
+            "expert_bias",
         )
-        or low.endswith(".gate.weight")
-    ):
+    ) or low.endswith(".gate.weight"):
         return "router", layer_idx
     if "index_qk_proj" in low or ".indexer." in low or "indexer_" in low:
         return "qsa_indexer", layer_idx
@@ -133,7 +143,9 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
     if any(k in low for k in ("embed_tokens", "word_embeddings", ".wte.", "tok_embeddings")):
         return "embed", -1
 
-    is_vision = any(k in low for k in ("visual.", "vision_tower.", "vision_model.", "vision_encoder.", "v.blk."))
+    is_vision = any(
+        k in low for k in ("visual.", "vision_tower.", "vision_model.", "vision_encoder.", "v.blk.")
+    )
     if is_vision:
         if "qkv" in low:
             return "vit_qkv", layer_idx
@@ -146,7 +158,8 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         return "vit_linear", layer_idx
 
     if any(k in low for k in ("linear_attn.", "mamba.", "ssm.", "gdp.", "gated_deltanet.")) or (
-        ".mixer." in low and any(k in low for k in ("o_gate_proj", "beta_proj", "decay_proj", "w_beta", "w_decay"))
+        ".mixer." in low
+        and any(k in low for k in ("o_gate_proj", "beta_proj", "decay_proj", "w_beta", "w_decay"))
     ):
         if "out_proj" in low or "o_proj" in low:
             return "gdn_out", layer_idx
@@ -184,7 +197,12 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
             return "attn_k", layer_idx
         if "v_proj" in low or low.endswith(".wv.weight"):
             return "attn_v", layer_idx
-        if "o_proj" in low or "out_proj" in low or "linear_proj" in low or low.endswith(".wo.weight"):
+        if (
+            "o_proj" in low
+            or "out_proj" in low
+            or "linear_proj" in low
+            or low.endswith(".wo.weight")
+        ):
             return "attn_o", layer_idx
 
     if "gate_proj" in low or ".w1." in low or "linear_fc1" in low:
@@ -273,7 +291,9 @@ def compute_tensor_geometry(
 
     n_rows = int(w2d_t.shape[0])
     total_elems = n_rows * in_dim
-    row_chunk = max(1, (8 * 1024 * 1024) // max(in_dim, 1)) if total_elems > 8 * 1024 * 1024 else n_rows
+    row_chunk = (
+        max(1, (8 * 1024 * 1024) // max(in_dim, 1)) if total_elems > 8 * 1024 * 1024 else n_rows
+    )
 
     col_energy = np.zeros(in_dim, dtype=np.float64)
     row_energy = np.zeros(n_rows, dtype=np.float64)
@@ -475,9 +495,7 @@ def inspect_checkpoint(
         shard_headers.append((shard, entries))
         total_tensors += len(entries)
 
-    use_stratified = (
-        sample_limit is None and not full_scan and total_tensors > max_keys_full_scan
-    )
+    use_stratified = sample_limit is None and not full_scan and total_tensors > max_keys_full_scan
 
     if not use_stratified:
         count = 0
@@ -541,4 +559,3 @@ def inspect_checkpoint(
         summary_out["skipped_metadata_tensors"] = skipped_metadata
 
     return topo, geometries
-

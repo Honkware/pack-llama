@@ -57,15 +57,28 @@ def _make_dflash2_draft(root: Path, *, num_layers: int = 2) -> Path:
     for i in range(num_layers):
         tensors.update(
             {
-                f"layers.{i}.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.k_proj.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.v_proj.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.gate_proj.weight": torch.randn((512, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.up_proj.weight": torch.randn((512, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.down_proj.weight": torch.randn((128, 512), dtype=torch.float16) * 0.02,
-                f"layers.{i}.attention_conv.kernel_projection.weight": torch.randn((64, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.candidate_selector.hidden_projection.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
+                f"layers.{i}.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.k_proj.weight": torch.randn((32, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.v_proj.weight": torch.randn((32, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.gate_proj.weight": torch.randn((512, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.up_proj.weight": torch.randn((512, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.down_proj.weight": torch.randn((128, 512), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.attention_conv.kernel_projection.weight": torch.randn(
+                    (64, 128), dtype=torch.float16
+                )
+                * 0.02,
+                f"layers.{i}.candidate_selector.hidden_projection.weight": torch.randn(
+                    (32, 128), dtype=torch.float16
+                )
+                * 0.02,
                 f"layers.{i}.input_layernorm.weight": torch.ones((128,), dtype=torch.float16),
             }
         )
@@ -245,7 +258,13 @@ def test_target_weighted_draft_ridge_polish_accepts_and_gates() -> None:
     assert torch.isclose(weights.mean(), torch.tensor(1.0), atol=1e-4)
 
     new_scale, info = solve_weighted_draft_logit_ridge(
-        h_quant, h_ref, lm_head, weights, base_scale=base_scale, ridge_lambda=1e-3, max_rel_step=0.05
+        h_quant,
+        h_ref,
+        lm_head,
+        weights,
+        base_scale=base_scale,
+        ridge_lambda=1e-3,
+        max_rel_step=0.05,
     )
     assert info["accepted"] is True
     assert info["val_logit_mse_after"] < info["val_logit_mse_before"]
@@ -313,7 +332,20 @@ def test_run_draft_job_strict_target_no_target_and_e2e_batch(tmp_path: Path, cap
     assert rc == 2
 
     # CLI default -b is 6.0.
-    parsed = build_parser().parse_args(["draft", "-i", str(d_dir), "-w", str(work), "-o", str(out), "--target", str(t_dir), "--dry-run"])
+    parsed = build_parser().parse_args(
+        [
+            "draft",
+            "-i",
+            str(d_dir),
+            "-w",
+            str(work),
+            "-o",
+            str(out),
+            "--target",
+            str(t_dir),
+            "--dry-run",
+        ]
+    )
     assert parsed.bits == "6.0"
 
     # Full mocked batch ladder reusing a single target cache.
@@ -328,7 +360,12 @@ def test_run_draft_job_strict_target_no_target_and_e2e_batch(tmp_path: Path, cap
         }
 
     def _pol(**kw):
-        return {"applied": True, "accepted": True, "mode": "draft_weighted_ridge", "reason": "improved"}
+        return {
+            "applied": True,
+            "accepted": True,
+            "mode": "draft_weighted_ridge",
+            "reason": "improved",
+        }
 
     def _bnc(**kw):
         return {"modes": {"greedy": {"tau": 4.8, "tok_per_s": 140.0}}}

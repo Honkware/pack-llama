@@ -62,16 +62,32 @@ def _make_dflash2_draft_dir(root: Path, *, num_layers: int = 3) -> Path:
     for i in range(num_layers):
         tensors.update(
             {
-                f"layers.{i}.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.k_proj.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.v_proj.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.gate_proj.weight": torch.randn((512, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.up_proj.weight": torch.randn((512, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp.down_proj.weight": torch.randn((128, 512), dtype=torch.float16) * 0.02,
-                f"layers.{i}.attention_conv.kernel_projection.weight": torch.randn((64, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.mlp_conv.kernel_projection.weight": torch.randn((64, 128), dtype=torch.float16) * 0.02,
-                f"layers.{i}.candidate_selector.hidden_projection.weight": torch.randn((32, 128), dtype=torch.float16) * 0.02,
+                f"layers.{i}.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.k_proj.weight": torch.randn((32, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.v_proj.weight": torch.randn((32, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.gate_proj.weight": torch.randn((512, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.up_proj.weight": torch.randn((512, 128), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.mlp.down_proj.weight": torch.randn((128, 512), dtype=torch.float16)
+                * 0.02,
+                f"layers.{i}.attention_conv.kernel_projection.weight": torch.randn(
+                    (64, 128), dtype=torch.float16
+                )
+                * 0.02,
+                f"layers.{i}.mlp_conv.kernel_projection.weight": torch.randn(
+                    (64, 128), dtype=torch.float16
+                )
+                * 0.02,
+                f"layers.{i}.candidate_selector.hidden_projection.weight": torch.randn(
+                    (32, 128), dtype=torch.float16
+                )
+                * 0.02,
                 f"layers.{i}.input_layernorm.weight": torch.ones((128,), dtype=torch.float16),
             }
         )
@@ -283,7 +299,7 @@ def test_post_rmsnorm_anisotropy_theorem() -> None:
 
     # Theorem part 2: anisotropic channel distortion survives RMSNorm -> corrected & accepted.
     aniso = torch.ones((dim,))
-    aniso[:dim // 2] = 0.955
+    aniso[: dim // 2] = 0.955
     aniso[dim // 2 :] = 1.045
     h_aniso = h_ref / aniso
     _, info_aniso = solve_subspace_draft_ridge(
@@ -346,11 +362,19 @@ def test_build_draft_convert_argv_flags_and_auto_yaqa(tmp_path: Path) -> None:
     h_dir = tmp_path / "hess"
     h_dir.mkdir()
     save_file(
-        {"hin": torch.ones((10,), dtype=torch.float32), "hout_diag": torch.ones((4,), dtype=torch.float32)},
+        {
+            "hin": torch.ones((10,), dtype=torch.float32),
+            "hout_diag": torch.ones((4,), dtype=torch.float32),
+        },
         str(h_dir / "layers.0.mlp.down_proj.safetensors"),
     )
     (h_dir / "_draft_hess_meta.json").write_text(
-        json.dumps({"_summary": {"recommended_hreg": 0.042}, "layers.0.mlp.down_proj": {"has_hout_diag": True}}),
+        json.dumps(
+            {
+                "_summary": {"recommended_hreg": 0.042},
+                "layers.0.mlp.down_proj": {"has_hout_diag": True},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -374,7 +398,10 @@ def test_build_draft_convert_argv_flags_and_auto_yaqa(tmp_path: Path) -> None:
     # Without hout_diag, out_scales stays auto.
     h_empty = tmp_path / "hess_hin_only"
     h_empty.mkdir()
-    save_file({"hin": torch.ones((10,), dtype=torch.float32)}, str(h_empty / "layers.0.self_attn.q_proj.safetensors"))
+    save_file(
+        {"hin": torch.ones((10,), dtype=torch.float32)},
+        str(h_empty / "layers.0.self_attn.q_proj.safetensors"),
+    )
     cfg2 = DraftJobConfig(
         draft_dir=d_dir,
         work_dir=tmp_path / "w2",
@@ -416,9 +443,24 @@ def test_eval_suite_50_disjoint_and_balanced(tmp_path: Path) -> None:
 
 def test_should_hot_patch_and_paired_bootstrap_gate() -> None:
     # Simple dict backward compatibility.
-    base_simple = {"modes": {"greedy": {"tau": 4.0, "tok_per_s": 100.0}, "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0}}}
-    win_simple = {"modes": {"greedy": {"tau": 4.1, "tok_per_s": 102.0}, "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0}}}
-    loss_simple = {"modes": {"greedy": {"tau": 3.9, "tok_per_s": 105.0}, "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0}}}
+    base_simple = {
+        "modes": {
+            "greedy": {"tau": 4.0, "tok_per_s": 100.0},
+            "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0},
+        }
+    }
+    win_simple = {
+        "modes": {
+            "greedy": {"tau": 4.1, "tok_per_s": 102.0},
+            "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0},
+        }
+    }
+    loss_simple = {
+        "modes": {
+            "greedy": {"tau": 3.9, "tok_per_s": 105.0},
+            "sampled_t0.6": {"tau": 3.5, "tok_per_s": 90.0},
+        }
+    }
     assert should_hot_patch(win_simple, base_simple)[0] is True
     assert should_hot_patch(loss_simple, base_simple)[0] is False
 
@@ -502,7 +544,7 @@ def test_zero_loss_speed_ram_optimizations_parity() -> None:
     a = torch.randn((300, 32), dtype=torch.float32)
     psd = (a @ a.T) / 32.0 + 0.1 * torch.eye(300)
     lam_max, lam_min = _estimate_spectral_bounds(psd, n_iter=12, exact_max_dim=256)
-    v_ref = torch.ones((300,), dtype=torch.float32) / (300.0 ** 0.5)
+    v_ref = torch.ones((300,), dtype=torch.float32) / (300.0**0.5)
     for _ in range(12):
         mv_ref = psd @ v_ref
         v_ref = mv_ref / mv_ref.norm()
@@ -601,7 +643,8 @@ def test_masked_block_rope_and_differentiable_hout_diag() -> None:
     )
 
     weights_oi = {
-        "layers.0.attention_conv.kernel_projection": torch.randn((2 * k_sz * groups, hidden)) * 0.05,
+        "layers.0.attention_conv.kernel_projection": torch.randn((2 * k_sz * groups, hidden))
+        * 0.05,
         "layers.0.mlp_conv.kernel_projection": torch.randn((2 * k_sz * groups, hidden)) * 0.05,
         "layers.0.self_attn.q_proj": torch.randn((num_q * head_dim, hidden)) * 0.05,
         "layers.0.self_attn.k_proj": torch.randn((num_kv * head_dim, hidden)) * 0.05,
@@ -650,5 +693,3 @@ def test_masked_block_rope_and_differentiable_hout_diag() -> None:
         assert vec.ndim == 1 and vec.shape[0] == weights_oi[k_name].shape[0]
         assert torch.isfinite(vec).all()
         assert float(vec.sum().item()) > 0.0
-
-

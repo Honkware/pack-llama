@@ -103,7 +103,12 @@ def apply_block_vo_diagonal_transform(
             h_diag = torch.diagonal(h_o).detach().to(work_dt).clamp(min=1e-12)
         wo_sq = w_o.detach().to(device=h_diag.device, dtype=work_dt).square()
         if isinstance(o_hout_diag, torch.Tensor) and o_hout_diag.numel() == w_o.shape[1]:
-            ho_w = o_hout_diag.detach().to(device=h_diag.device, dtype=work_dt).reshape(1, -1).clamp(min=1e-12)
+            ho_w = (
+                o_hout_diag.detach()
+                .to(device=h_diag.device, dtype=work_dt)
+                .reshape(1, -1)
+                .clamp(min=1e-12)
+            )
             ho_w = ho_w / ho_w.mean().clamp(min=1e-12)
             o_row_e = (wo_sq * ho_w).mean(dim=1).clamp(min=1e-12)
         else:
@@ -123,7 +128,11 @@ def apply_block_vo_diagonal_transform(
         d_kv = d_kv.clamp(clamp_min, clamp_max)
 
         # Expand to query dimension (n_kv_heads, g_ratio, eff_head_dim) -> (n_q_dim,)
-        d_q = d_kv.view(n_kv_heads, 1, eff_head_dim).expand(n_kv_heads, g_ratio, eff_head_dim).reshape(n_q_dim)
+        d_q = (
+            d_kv.view(n_kv_heads, 1, eff_head_dim)
+            .expand(n_kv_heads, g_ratio, eff_head_dim)
+            .reshape(n_q_dim)
+        )
         inv_d_q = 1.0 / d_q
 
         # W_V <- W_V * diag(d_kv); W_O <- diag(1/d_q) * W_O; H_O <- diag(d_q) * H_O * diag(d_q)
@@ -147,7 +156,9 @@ def apply_block_vo_diagonal_transform(
         if v_hout_div_out is not None:
             v_key_str = str(getattr(v_lin, "key", ""))
             if v_key_str:
-                v_hout_div_out[v_key_str] = d_kv.detach().to(device="cpu", dtype=torch.float32).square()
+                v_hout_div_out[v_key_str] = (
+                    d_kv.detach().to(device="cpu", dtype=torch.float32).square()
+                )
     return True
 
 
@@ -217,7 +228,10 @@ def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
             if "hout" in keys:
                 o_inner = getattr(o_lin, "inner", o_lin)
                 w_o = getattr(o_inner, "weight", None)
-                m = int(getattr(o_lin, "out_features", 0) or (w_o.shape[1] if isinstance(w_o, torch.Tensor) and w_o.ndim == 2 else 0))
+                m = int(
+                    getattr(o_lin, "out_features", 0)
+                    or (w_o.shape[1] if isinstance(w_o, torch.Tensor) and w_o.ndim == 2 else 0)
+                )
                 if m > 0:
                     unpacked = _unpack_sym_triu(f.get_tensor("hout"), m)
                     if unpacked is not None:
@@ -241,15 +255,22 @@ def install_block_vo_hooks(
 
     def _rescale_hout_tensor(hout_t: Any, div_sq: torch.Tensor) -> Any:
         if hasattr(hout_t, "with_diag_div") and callable(hout_t.with_diag_div):
-            shape = getattr(hout_t, "shape", ())
+            shape: tuple[int, ...] = tuple(getattr(hout_t, "shape", ()))
             if len(shape) == 2 and shape[0] == div_sq.numel() and shape[1] == div_sq.numel():
                 return hout_t.with_diag_div(div_sq)
             return hout_t
         if not isinstance(hout_t, torch.Tensor):
             return hout_t
         if hout_t.ndim == 1 and hout_t.numel() == div_sq.numel():
-            return (hout_t.float() / div_sq.to(device=hout_t.device, dtype=torch.float32).clamp(min=1e-12)).to(hout_t.dtype)
-        if hout_t.ndim == 2 and hout_t.shape[0] == div_sq.numel() and hout_t.shape[1] == div_sq.numel():
+            return (
+                hout_t.float()
+                / div_sq.to(device=hout_t.device, dtype=torch.float32).clamp(min=1e-12)
+            ).to(hout_t.dtype)
+        if (
+            hout_t.ndim == 2
+            and hout_t.shape[0] == div_sq.numel()
+            and hout_t.shape[1] == div_sq.numel()
+        ):
             inv_d = div_sq.to(device=hout_t.device, dtype=torch.float32).clamp(min=1e-12).rsqrt()
             return (hout_t.float() * inv_d.unsqueeze(1) * inv_d.unsqueeze(0)).to(hout_t.dtype)
         return hout_t
@@ -370,7 +391,12 @@ def install_block_vo_hooks(
                 return _wrapped
 
             setattr(convert_mod, fn_name, _make_wrapper(orig_fn))
-    return {"originals": originals, "stats": stats, "hin_overrides": hin_overrides, "v_hout_divs": v_hout_divs}
+    return {
+        "originals": originals,
+        "stats": stats,
+        "hin_overrides": hin_overrides,
+        "v_hout_divs": v_hout_divs,
+    }
 
 
 def remove_block_vo_hooks(convert_mod: Any, handle: dict[str, Any]) -> None:

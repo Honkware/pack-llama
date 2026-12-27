@@ -33,7 +33,14 @@ _SAMPLE_PARAMS = {
     "squared_relu_tanh_clamp_scale": 16.0,
     "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
     "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6},
-    "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+    "gdp": {
+        "n_qk_heads": 24,
+        "n_v_heads": 24,
+        "qk_head_dim": 128,
+        "v_head_dim": 64,
+        "conv_kernel_size": 4,
+        "num_householder": 3,
+    },
     "moe": {
         "num_experts": 512,
         "num_experts_per_tok": 10,
@@ -100,9 +107,18 @@ def test_mistral_key_mapping_shortcut_moe_and_qscale() -> None:
     assert "layers.5.attention.indexer.wq_b.qscale_weight" not in km
     assert "layers.5.shared_experts.w1.qscale_weight" not in km
     assert "mtp_linear.qscale_weight" not in km
-    assert km["layers.5.experts.0.w1.weight_scale"] == "model.language_model.layers.3.ffn.experts.0.w1.weight_scale"
-    assert km["layers.12.experts.0.w1.weight"] == "model.language_model.layers.7.ffn.experts.0.w1.weight"
-    assert km["layers.0.attention_connection.writer.discount.retention_logit"] == "model.language_model.layers.0.attention_connection.writer.retention_logit"
+    assert (
+        km["layers.5.experts.0.w1.weight_scale"]
+        == "model.language_model.layers.3.ffn.experts.0.w1.weight_scale"
+    )
+    assert (
+        km["layers.12.experts.0.w1.weight"]
+        == "model.language_model.layers.7.ffn.experts.0.w1.weight"
+    )
+    assert (
+        km["layers.0.attention_connection.writer.discount.retention_logit"]
+        == "model.language_model.layers.0.attention_connection.writer.retention_logit"
+    )
     assert km["mtp_linear.weight"] == "mtp.fc.weight"
     assert km["output.weight"] == "lm_head.weight"
     with pytest.raises(ValueError, match="qscale_weight"):
@@ -114,7 +130,14 @@ def test_convert_mistral_nemochonk_dry_run(tmp_path: Path) -> None:
     src.mkdir()
     (src / "params.json").write_text(json.dumps(_SAMPLE_PARAMS), encoding="utf-8")
     (src / "consolidated.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"output.weight": "consolidated-00001-of-00001.safetensors", "layers.5.attention.wq.qscale_weight": "consolidated-00001-of-00001.safetensors"}}),
+        json.dumps(
+            {
+                "weight_map": {
+                    "output.weight": "consolidated-00001-of-00001.safetensors",
+                    "layers.5.attention.wq.qscale_weight": "consolidated-00001-of-00001.safetensors",
+                }
+            }
+        ),
         encoding="utf-8",
     )
     res = convert_mistral_nemochonk_to_hf(src, tmp_path / "dst", dry_run=True)
@@ -133,10 +156,21 @@ def test_nemochonk_topology_roles_and_launch_recipe() -> None:
     assert len(topo.nope_layers) == 8  # only '*' blocks, not all 40
 
     assert classify_tensor_role("layers.0.attention_connection.writer.retention_logit")[0] == "mhc"
-    assert classify_tensor_role("model.vision_tower.layers.0.feed_forward.w1.weight")[0] == "vit_fc1"
-    assert classify_tensor_role("vision_encoder.transformer.layers.0.attention.wq.weight")[0] == "vit_linear"
-    assert classify_tensor_role("model.language_model.layers.3.ffn.routed_expert_down_proj.weight")[0] == "expert_latent_in"
-    assert classify_tensor_role("model.language_model.layers.3.ffn.shared_w1.weight")[0] == "shared_gate"
+    assert (
+        classify_tensor_role("model.vision_tower.layers.0.feed_forward.w1.weight")[0] == "vit_fc1"
+    )
+    assert (
+        classify_tensor_role("vision_encoder.transformer.layers.0.attention.wq.weight")[0]
+        == "vit_linear"
+    )
+    assert (
+        classify_tensor_role("model.language_model.layers.3.ffn.routed_expert_down_proj.weight")[0]
+        == "expert_latent_in"
+    )
+    assert (
+        classify_tensor_role("model.language_model.layers.3.ffn.shared_w1.weight")[0]
+        == "shared_gate"
+    )
     assert classify_tensor_role("model.language_model.layers.3.ffn.router_biases")[0] == "router"
     assert classify_tensor_role("output.weight")[0] == "lm_head"
     assert classify_tensor_role("tok_embeddings.weight")[0] == "embed"

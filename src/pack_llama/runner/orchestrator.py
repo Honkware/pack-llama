@@ -115,8 +115,10 @@ def run_quant_job(
         return run_draft_job(d_cfg, convert_mod=convert_mod)
 
     eff_hb_val = 6.0 if cfg.head_bits is None else float(cfg.head_bits)
-    _pkg_estimate_model_footprint = sys.modules.get('pack_llama.runner')
-    _fn_estimate_model_footprint = getattr(_pkg_estimate_model_footprint, 'estimate_model_footprint', estimate_model_footprint)
+    _pkg_estimate_model_footprint = sys.modules.get("pack_llama.runner")
+    _fn_estimate_model_footprint = getattr(
+        _pkg_estimate_model_footprint, "estimate_model_footprint", estimate_model_footprint
+    )
     footprint = _fn_estimate_model_footprint(
         cfg.in_dir,
         target_bpw=cfg.target_bpw,
@@ -125,8 +127,8 @@ def run_quant_job(
         topo=topo,
     )
     has_base_weights = bool(footprint["has_weights"])
-    _pkg_probe_host = sys.modules.get('pack_llama.runner')
-    _fn_probe_host = getattr(_pkg_probe_host, 'probe_host', probe_host)
+    _pkg_probe_host = sys.modules.get("pack_llama.runner")
+    _fn_probe_host = getattr(_pkg_probe_host, "probe_host", probe_host)
     host = _fn_probe_host(cfg.work_dir)
     plan = plan_preflight(cfg, topo, host, footprint)
     print(format_preflight_banner(plan), file=sys.stderr)
@@ -171,9 +173,7 @@ def run_quant_job(
     recipe_source = "user" if recipe_path is not None else "static_fallback"
     primary_dev = parse_primary_device(cfg.devices)
     hf_device_map = _select_hf_device_map(cfg.devices)
-    allow_auto_hout = (
-        cfg.enable_adjoint_alloc and effort != "fast" and bool(plan["bf16_fits"])
-    )
+    allow_auto_hout = cfg.enable_adjoint_alloc and effort != "fast" and bool(plan["bf16_fits"])
     use_streamed_hout = plan.get("hout_mode") == "streamed"
 
     if recipe_path is not None:
@@ -182,8 +182,10 @@ def run_quant_job(
                 eff_hessians_dir = adj_hout_dir
             elif allow_auto_hout and has_base_weights:
                 try:
-                    _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                    _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                    _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                    _fn__load_auto_cal_rows = getattr(
+                        _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                    )
                     batches = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                     )
@@ -228,7 +230,11 @@ def run_quant_job(
                 except Exception as exc:
                     _warn(f"cached shaped_sens MILP failed: {exc}")
 
-            if not built_recipe and (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
+            if (
+                not built_recipe
+                and (prep_root / "block_kl.json").is_file()
+                and (prep_root / "hout_diag").is_dir()
+            ):
                 try:
                     if _build_two_level_from_cached_prep(
                         prep_root,
@@ -251,14 +257,19 @@ def run_quant_job(
                 and bool(plan["bf16_fits"])
                 and has_base_weights
                 and alloc_mode in ("auto", "shaped")
-                and (alloc_mode == "shaped" or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir())
+                and (
+                    alloc_mode == "shaped"
+                    or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir()
+                )
             ):
                 try:
                     from ..allocate import measure_shaped_noise_sensitivities
 
                     # Disjoint 10-row eval + 48-row full-rank H_in capture eliminates down_proj nullspace bias.
-                    _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                    _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                    _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                    _fn__load_auto_cal_rows = getattr(
+                        _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                    )
                     all_s_rows = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=58, max_cols=1024
                     )
@@ -269,11 +280,15 @@ def run_quant_job(
                         eval_batches_s = all_s_rows
                         cal_batches_s = None
                     dev_list = parse_device_indices(cfg.devices)
-                    need_hout = allow_auto_hout and eff_hessians_dir is None and not has_valid_cached_hout
+                    need_hout = (
+                        allow_auto_hout and eff_hessians_dir is None and not has_valid_cached_hout
+                    )
 
                     def _run_hout_task() -> None:
-                        _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                        _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                        _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                        _fn__load_auto_cal_rows = getattr(
+                            _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                        )
                         h_batches_local = _fn__load_auto_cal_rows(
                             cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                         )
@@ -289,12 +304,18 @@ def run_quant_job(
                             export_full_hout=not cfg.hessians_one_sided,
                             device=hout_dev,
                             use_streamed=use_streamed_hout,
-                            hf_device_map={"": str(hout_dev)} if torch.cuda.is_available() else hf_device_map,
+                            hf_device_map={"": str(hout_dev)}
+                            if torch.cuda.is_available()
+                            else hf_device_map,
                         )
                         _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
 
                     def _run_shaped_task() -> None:
-                        s_devs = str(dev_list[0]) if (need_hout and len(dev_list) >= 2) else str(cfg.devices)
+                        s_devs = (
+                            str(dev_list[0])
+                            if (need_hout and len(dev_list) >= 2)
+                            else str(cfg.devices)
+                        )
                         measure_shaped_noise_sensitivities(
                             cfg.in_dir,
                             eval_batches_s,
@@ -313,7 +334,9 @@ def run_quant_job(
                                 has_valid_cached_hout = True
                                 eff_hessians_dir = adj_hout_dir
                             except Exception as h_exc:
-                                _warn(f"parallel hout_diag pass failed (keeping shaped_sens): {h_exc}")
+                                _warn(
+                                    f"parallel hout_diag pass failed (keeping shaped_sens): {h_exc}"
+                                )
                     else:
                         if need_hout:
                             try:
@@ -321,7 +344,9 @@ def run_quant_job(
                                 has_valid_cached_hout = True
                                 eff_hessians_dir = adj_hout_dir
                             except Exception as h_exc:
-                                _warn(f"hout_diag pass failed (continuing with shaped_sens): {h_exc}")
+                                _warn(
+                                    f"hout_diag pass failed (continuing with shaped_sens): {h_exc}"
+                                )
                         _run_shaped_task()
 
                     yaml_text, _ = compile_recipe_from_sc_measure(
@@ -338,7 +363,9 @@ def run_quant_job(
                     built_recipe = True
                     recipe_source = "shaped_milp"
                 except Exception as exc:
-                    _warn(f"probe-free shaped sensitivity pass failed (falling back to probe/Fisher): {exc}")
+                    _warn(
+                        f"probe-free shaped sensitivity pass failed (falling back to probe/Fisher): {exc}"
+                    )
 
             if not built_recipe and allow_auto_hout and has_base_weights:
                 try:
@@ -346,8 +373,10 @@ def run_quant_job(
 
                     # 1. Ensure hout_diag is measured once under prep_root/hout_diag.
                     if eff_hessians_dir is None and not has_valid_cached_hout:
-                        _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                        _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                        _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                        _fn__load_auto_cal_rows = getattr(
+                            _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                        )
                         h_batches = _fn__load_auto_cal_rows(
                             cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                         )
@@ -374,9 +403,9 @@ def run_quant_job(
                         )
                         conv_mod_eff = convert_mod
                         if conv_mod_eff is None:
-                            from exllamav3.conversion import (  # type: ignore[import-not-found]
-                                convert_model as conv_mod_eff,
-                            )
+                            from exllamav3.conversion import convert_model as _conv_mod_eff
+
+                            conv_mod_eff = _conv_mod_eff
                         probe_work = prep_root / f"probe_{cfg.probe_bpw:g}bpw_work"
                         probe_dir.mkdir(parents=True, exist_ok=True)
                         probe_work.mkdir(parents=True, exist_ok=True)
@@ -410,8 +439,10 @@ def run_quant_job(
                             torch.cuda.empty_cache()
 
                     # 3. Measure exact per-block E2E KL and cache block_kl.json.
-                    _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                    _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                    _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                    _fn__load_auto_cal_rows = getattr(
+                        _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                    )
                     eval_batches = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=8, max_cols=1024
                     )
@@ -447,10 +478,16 @@ def run_quant_job(
                     built_recipe = True
                     recipe_source = "two_level_milp"
                 except Exception as exc:
-                    _warn(f"max auto-probe/block-KL pass failed (falling back to 1-pass Fisher MILP): {exc}")
+                    _warn(
+                        f"max auto-probe/block-KL pass failed (falling back to 1-pass Fisher MILP): {exc}"
+                    )
 
         if not built_recipe and allow_auto_hout:
-            if cfg.resume and recipe_path.is_file() and (eff_hessians_dir is not None or has_valid_cached_hout):
+            if (
+                cfg.resume
+                and recipe_path.is_file()
+                and (eff_hessians_dir is not None or has_valid_cached_hout)
+            ):
                 if eff_hessians_dir is None:
                     eff_hessians_dir = adj_hout_dir
                 built_recipe = True
@@ -458,8 +495,10 @@ def run_quant_job(
             elif has_base_weights:
                 hf_model = None
                 try:
-                    _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                    _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                    _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                    _fn__load_auto_cal_rows = getattr(
+                        _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                    )
                     batches = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                     )
@@ -607,7 +646,11 @@ def run_quant_job(
     prev_side_cache_env = os.environ.get("EXL3_SIDE_QTENSORS_CACHE")
     encode_mod = _optional_import("encode")
     resolved_quant_mod = exl3_quant_mod
-    if resolved_quant_mod is None and encode_mod is not None and hasattr(encode_mod, "_resolve_exl3_convert_module"):
+    if (
+        resolved_quant_mod is None
+        and encode_mod is not None
+        and hasattr(encode_mod, "_resolve_exl3_convert_module")
+    ):
         try:
             resolved_quant_mod = encode_mod._resolve_exl3_convert_module(None)
         except ModuleNotFoundError:
@@ -625,7 +668,9 @@ def run_quant_job(
     with Exl3HookStack() as hook_stack:
         if prev_side_cache_env is None and cfg.prep_dir is not None:
             os.environ["EXL3_SIDE_QTENSORS_CACHE"] = str(Path(cfg.prep_dir) / "side_qtensors_cache")
-            hook_stack.push("side_qtensors_env", lambda: os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None))
+            hook_stack.push(
+                "side_qtensors_env", lambda: os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None)
+            )
 
         if fast_2sided_mod is not None and resolved_quant_mod is not None:
             lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or None
@@ -648,7 +693,11 @@ def run_quant_job(
                 ),
             )
 
-        if encode_mod is not None and hasattr(encode_mod, "install_exl3_hooks") and resolved_quant_mod is not None:
+        if (
+            encode_mod is not None
+            and hasattr(encode_mod, "install_exl3_hooks")
+            and resolved_quant_mod is not None
+        ):
             try:
                 enc_cfg = encode_mod.Exl3HookConfig(
                     enable_eh14=cfg.enable_salience_suh,
@@ -702,8 +751,12 @@ def run_quant_job(
                 hook_stack.push("encode_block_vo", _teardown_vo)
 
         # Avoid double-wrapping regularize or refit_scales when encode hooks already handle them.
-        runner_enable_salience = cfg.enable_salience_suh and not bool(encode_hook_status.get("regularize"))
-        runner_enable_two_sided = cfg.enable_two_sided_refit and not bool(encode_hook_status.get("refit_scales"))
+        runner_enable_salience = cfg.enable_salience_suh and not bool(
+            encode_hook_status.get("regularize")
+        )
+        runner_enable_two_sided = cfg.enable_two_sided_refit and not bool(
+            encode_hook_status.get("refit_scales")
+        )
         moe_batch_ctx = (
             moe_batch_mod.install_moe_batch_hooks(
                 exl3_quant_mod=resolved_quant_mod,
@@ -731,6 +784,7 @@ def run_quant_job(
             ),
         )
 
+        assert convert_mod is not None
         parsed = convert_mod.parser.parse_args(argv)
         in_args, job_state, ok, err = convert_mod.prepare(parsed)
         if not ok:
@@ -749,8 +803,10 @@ def run_quant_job(
         if cfg.cal_data and Path(cfg.cal_data).is_file():
             return _load_cal_split_rows(Path(cfg.cal_data), max_rows=max_rows)
         n_auto = 32 if max_rows is None else min(32, max_rows)
-        _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-        _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+        _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+        _fn__load_auto_cal_rows = getattr(
+            _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+        )
         rows = _fn__load_auto_cal_rows(cfg.in_dir, None, max_rows=n_auto, max_cols=1024)
         n_rows = len(rows)
         val_n = min(8, max(1, n_rows // 4))
@@ -900,7 +956,9 @@ def run_quant_job(
                 polish_applied = bool(polish_result.get("accepted", False))
                 if not polish_applied and has_base_weights:
                     ridge_res = _run_ridge("ridge_fallback")
-                    if ridge_res.get("accepted") or not str(polish_result.get("reason", "")).startswith("error:"):
+                    if ridge_res.get("accepted") or not str(
+                        polish_result.get("reason", "")
+                    ).startswith("error:"):
                         polish_result = ridge_res
                         polish_applied = bool(polish_result.get("accepted", False))
         elif cfg.polish_mode == "ridge":
@@ -1044,14 +1102,16 @@ def _discover_exllamav3_root(explicit_dir: Path | str | None = None) -> Path | N
     if explicit_dir is not None:
         candidates.append(Path(explicit_dir).expanduser().resolve())
     try:
-        import exllamav3  # type: ignore[import-not-found]
+        import exllamav3
 
         pkg_root = Path(exllamav3.__file__).resolve().parents[1]
         candidates.append(pkg_root)
     except Exception:
         pass
     for cand in candidates:
-        if all((cand / name).is_file() for name in ("sc_trace.py", "sc_measure.py", "sc_optimize.py")):
+        if all(
+            (cand / name).is_file() for name in ("sc_trace.py", "sc_measure.py", "sc_optimize.py")
+        ):
             return cand
     return None
 
@@ -1103,15 +1163,19 @@ def run_sc_job(
     """Orchestrate exllamav3 SC (trace -> measure -> optimize) with caching, then run pack-llama quant."""
     topo = inspect_model_topology(cfg.in_dir)
     effort = normalize_effort(cfg.effort)
-    _pkg_probe_host = sys.modules.get('pack_llama.runner')
-    _fn_probe_host = getattr(_pkg_probe_host, 'probe_host', probe_host)
+    _pkg_probe_host = sys.modules.get("pack_llama.runner")
+    _fn_probe_host = getattr(_pkg_probe_host, "probe_host", probe_host)
     host = _fn_probe_host(cfg.work_dir)
-    _pkg_estimate_model_footprint = sys.modules.get('pack_llama.runner')
-    _fn_estimate_model_footprint = getattr(_pkg_estimate_model_footprint, 'estimate_model_footprint', estimate_model_footprint)
+    _pkg_estimate_model_footprint = sys.modules.get("pack_llama.runner")
+    _fn_estimate_model_footprint = getattr(
+        _pkg_estimate_model_footprint, "estimate_model_footprint", estimate_model_footprint
+    )
     footprint = _fn_estimate_model_footprint(cfg.in_dir, target_bpw=cfg.target_bpw, topo=topo)
     cache_dir = (sc_dir or (cfg.work_dir / "sc")).resolve()
     trace_json = cache_dir / "cal_trace.json"
-    trace_st = Path(cfg.cal_data).resolve() if cfg.cal_data else (cache_dir / "cal_trace.safetensors")
+    trace_st = (
+        Path(cfg.cal_data).resolve() if cfg.cal_data else (cache_dir / "cal_trace.safetensors")
+    )
     meas_json = cache_dir / "noise_attrib.json"
     recipe_yaml = cache_dir / f"recipe_{cfg.target_bpw:g}bpw.yaml"
     exl3_root = _discover_exllamav3_root(exllamav3_dir)
@@ -1128,7 +1192,9 @@ def run_sc_job(
         else 0.0
     )
     bf16_gb = float(footprint.get("bf16_gb", 0.0))
-    use_streaming = bf16_gb > 0.0 and primary_vram_gb > 0.0 and primary_vram_gb < (1.15 * bf16_gb + 4.0)
+    use_streaming = (
+        bf16_gb > 0.0 and primary_vram_gb > 0.0 and primary_vram_gb < (1.15 * bf16_gb + 4.0)
+    )
 
     trace_cached = bool(cfg.cal_data and Path(cfg.cal_data).is_file()) or trace_st.is_file()
     meas_cached = meas_json.is_file() and not remeasure
@@ -1249,16 +1315,22 @@ def run_sc_job(
         try:
             sc_src = trace_st if trace_st.is_file() else cfg.cal_data
             if cfg.sc_general_mix > 0.0 and sc_src is not None:
-                _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                _fn__load_auto_cal_rows = getattr(
+                    _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                )
                 sc_rows = _fn__load_auto_cal_rows(cfg.in_dir, sc_src, max_rows=6, max_cols=1024)
-                _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                _fn__load_auto_cal_rows = getattr(
+                    _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                )
                 gen_rows = _fn__load_auto_cal_rows(cfg.in_dir, None, max_rows=6, max_cols=1024)
                 h_batches = sc_rows + gen_rows
             else:
-                _pkg__load_auto_cal_rows = sys.modules.get('pack_llama.runner')
-                _fn__load_auto_cal_rows = getattr(_pkg__load_auto_cal_rows, '_load_auto_cal_rows', _load_auto_cal_rows)
+                _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
+                _fn__load_auto_cal_rows = getattr(
+                    _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
+                )
                 h_batches = _fn__load_auto_cal_rows(
                     cfg.in_dir,
                     sc_src,
@@ -1370,7 +1442,9 @@ def run_quant_batch(
     if not rates:
         raise ValueError("bitrates must be non-empty")
     run_one = job_fn or run_quant_job
-    prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir)
+    prep_root = cfg.prep_dir or (
+        cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir
+    )
     gpu_groups = partition_gpu_pairs(cfg.devices, pair_size=2)
     jobs: list[QuantJobConfig] = [
         replace(
@@ -1397,7 +1471,12 @@ def run_quant_batch(
     results: list[dict[str, Any]] = [run_one(replace(jobs[0], devices=cfg.devices))]
     rest = jobs[1:]
     if not rest:
-        return {"mode": "batch_quant", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
+        return {
+            "mode": "batch_quant",
+            "bitrates": rates,
+            "gpu_groups": gpu_groups,
+            "results": results,
+        }
 
     if len(gpu_groups) > 1:
         with ThreadPoolExecutor(max_workers=min(len(gpu_groups), len(rest))) as pool:
@@ -1425,7 +1504,9 @@ def run_sc_batch(
     if not rates:
         raise ValueError("bitrates must be non-empty")
     cache_dir = (sc_dir or (cfg.work_dir / "sc")).resolve()
-    prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir)
+    prep_root = cfg.prep_dir or (
+        cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir
+    )
     gpu_groups = partition_gpu_pairs(cfg.devices, pair_size=2)
     run_one = sc_fn or run_sc_job
     jobs: list[QuantJobConfig] = [
@@ -1500,7 +1581,6 @@ def run_sc_batch(
                 )
             )
     return {"mode": "batch_sc", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
-
 
 
 def pack_upper_triangle(mat: torch.Tensor) -> torch.Tensor:

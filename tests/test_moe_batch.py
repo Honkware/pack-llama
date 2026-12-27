@@ -53,12 +53,18 @@ def test_moe_eb_shared_hessian_fast_parity_and_cold() -> None:
 
     # Role guard rejects down_proj / w2.
     with pytest.raises(ValueError, match="EB_Shared"):
-        moe_eb_shared_hessian_fast(torch.empty((0, d)), torch.empty((0,)), h_shared, role="down_proj")
+        moe_eb_shared_hessian_fast(
+            torch.empty((0, d)), torch.empty((0,)), h_shared, role="down_proj"
+        )
 
     # Active expert matches moe_eb_shared_hessian when weights are uniform/gentle (no Kish cap trigger).
     x = torch.randn((128, d), dtype=torch.float32)
-    rw = torch.full((128,), 0.5, dtype=torch.float32) + 0.05 * torch.rand((128,), dtype=torch.float32)
-    h_ref, n_eff_ref = moe_eb_shared_hessian(x, rw, h_shared, tau=64.0, role="gate_proj", winsor_q=0.99)
+    rw = torch.full((128,), 0.5, dtype=torch.float32) + 0.05 * torch.rand(
+        (128,), dtype=torch.float32
+    )
+    h_ref, n_eff_ref = moe_eb_shared_hessian(
+        x, rw, h_shared, tau=64.0, role="gate_proj", winsor_q=0.99
+    )
     h_fast = moe_eb_shared_hessian_fast(x, rw, h_shared, tau=64.0, role="gate_proj", winsor_q=0.99)
     assert n_eff_ref > 64.0
     assert torch.allclose(h_fast, h_ref, rtol=1e-5, atol=1e-5)

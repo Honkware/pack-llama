@@ -146,8 +146,10 @@ class ModelTopology:
 
     @property
     def is_hybrid(self) -> bool:
-        return bool(self.nope_layers) or self.has_gdn_or_mamba or (
-            bool(self.sliding_layers) and len(self.sliding_layers) < self.num_layers
+        return (
+            bool(self.nope_layers)
+            or self.has_gdn_or_mamba
+            or (bool(self.sliding_layers) and len(self.sliding_layers) < self.num_layers)
         )
 
     @property

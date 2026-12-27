@@ -72,9 +72,7 @@ def _brute_force_best_score(
 
 
 def test_default_multi_domain_prompts_coverage() -> None:
-    joined = "\n".join(
-        msg["content"] for conv in DEFAULT_MULTI_DOMAIN_PROMPTS for msg in conv
-    )
+    joined = "\n".join(msg["content"] for conv in DEFAULT_MULTI_DOMAIN_PROMPTS for msg in conv)
     assert "<think>" in joined and "</think>" in joined
     assert "```python" in joined
     assert "```cpp" in joined
@@ -141,9 +139,7 @@ def test_select_dopt_cover_meets_submodular_guarantee_against_brute_force_oracle
     ex_p = sum(candidates[i].expert_counts for i in picked)
     greedy_score = _submodular_score(cov_p, pk_p, ex_p, w, thresh, 0.5, 0.25)
     opt_score = _brute_force_best_score(candidates, k=4, lam=0.05, beta=0.5, gamma=0.25)
-    base_score = _submodular_score(
-        0.05 * np.eye(4), np.zeros(6), np.zeros(4), w, thresh, 0.5, 0.25
-    )
+    base_score = _submodular_score(0.05 * np.eye(4), np.zeros(6), np.zeros(4), w, thresh, 0.5, 0.25)
     # Nemhauser-Wolsey (1 - 1/e) ~= 0.6321 guarantee on marginal gain over empty set.
     assert (greedy_score - base_score) >= 0.63 * (opt_score - base_score)
 

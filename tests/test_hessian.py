@@ -230,7 +230,9 @@ def test_moe_eb_shared_hessian_hot_cold_zero_and_role_guard() -> None:
     h_shared = torch.eye(d, dtype=torch.float32) * 3.0
 
     # Zero-token cold expert returns exact H_shared with n_eff=0.
-    h_zero, n_zero = moe_eb_shared_hessian(x, torch.zeros(256), h_shared, tau=128.0, role="gate_proj")
+    h_zero, n_zero = moe_eb_shared_hessian(
+        x, torch.zeros(256), h_shared, tau=128.0, role="gate_proj"
+    )
     assert n_zero == 0.0
     assert torch.equal(h_zero, h_shared)
 
@@ -240,7 +242,9 @@ def test_moe_eb_shared_hessian_hot_cold_zero_and_role_guard() -> None:
     x_bias = x.clone()
     x_bias[:, 0] *= 4.0
     h_cold, n_cold = moe_eb_shared_hessian(x_bias, rw_cold, h_shared, tau=128.0, role="gate_proj")
-    h_hot, n_hot = moe_eb_shared_hessian(x_bias, torch.ones(256), h_shared, tau=32.0, role="up_proj")
+    h_hot, n_hot = moe_eb_shared_hessian(
+        x_bias, torch.ones(256), h_shared, tau=32.0, role="up_proj"
+    )
     assert n_hot > n_cold > 0.0
     dist_cold = float((h_cold - h_shared).abs().mean().item())
     dist_hot = float((h_hot - h_shared).abs().mean().item())
@@ -251,4 +255,3 @@ def test_moe_eb_shared_hessian_hot_cold_zero_and_role_guard() -> None:
         moe_eb_shared_hessian(x, torch.ones(256), h_shared, role="down_proj")
     with pytest.raises(ValueError, match="down_proj|gate_proj"):
         moe_eb_shared_hessian(x, torch.zeros(256), h_shared, role="down_proj")
-

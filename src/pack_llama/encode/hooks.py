@@ -29,6 +29,7 @@ _HOOK_LOCK = threading.RLock()
 _ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
 _TLS = threading.local()
 
+
 @dataclass(frozen=True, slots=True)
 class Exl3HookConfig:
     """Configuration for stock exllamav3 runtime encode hooks."""
@@ -162,17 +163,33 @@ def _try_kron_refit_single(
         return None
     ho = ho_t
     k_dim, n_dim = w_t.shape
-    work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+    work_dt = (
+        torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+    )
     su_max_abs: torch.Tensor | None = None
-    if active_cfg.enable_overflow_guard and isinstance(x_max, torch.Tensor) and x_max.numel() == k_dim:
+    if (
+        active_cfg.enable_overflow_guard
+        and isinstance(x_max, torch.Tensor)
+        and x_max.numel() == k_dim
+    ):
         xmax_f = x_max.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs()
-        su_abs = su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
+        su_abs = (
+            su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
+        )
         su_max_abs = ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs
     r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
     c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
     try:
         res_refit = refit_scales_kronecker_fp16(
-            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs, return_losses=True
+            w_t,
+            q_t,
+            h_t,
+            ho,
+            r_ones,
+            c_ones,
+            rounds=rounds,
+            su_max_abs=su_max_abs,
+            return_losses=True,
         )
         r_16, c_16, e_before, e_after, den_raw = res_refit  # type: ignore[misc]
         if e_after <= e_before and bool((r_16 > 0).all()) and bool((c_16 > 0).all()):
@@ -184,8 +201,12 @@ def _try_kron_refit_single(
             # Snap stored suh/svh directly to FP16 so quantized scales match the effective multiplier.
             su_16 = (su_f * r_f).to(torch.float16).to(torch.float32)
             sv_16 = (sv_f * c_f).to(torch.float16).to(torch.float32)
-            r_eff = torch.where(su_f.abs() > 1e-12, su_16 / su_f.abs().clamp(min=1e-12).copysign(su_f), r_f)
-            c_eff = torch.where(sv_f.abs() > 1e-12, sv_16 / sv_f.abs().clamp(min=1e-12).copysign(sv_f), c_f)
+            r_eff = torch.where(
+                su_f.abs() > 1e-12, su_16 / su_f.abs().clamp(min=1e-12).copysign(su_f), r_f
+            )
+            c_eff = torch.where(
+                sv_f.abs() > 1e-12, sv_16 / sv_f.abs().clamp(min=1e-12).copysign(sv_f), c_f
+            )
             if not (bool((r_eff > 0).all()) and bool((c_eff > 0).all())):
                 r_eff, c_eff = r_f, c_f
                 su_16, sv_16 = su_f * r_f, sv_f * c_f
@@ -301,7 +322,9 @@ def install_exl3_hooks(
                         # Evaluate kurtosis on row/col-normalized weights so sign search reflects post-scale geometry.
                         w_ss = weight.detach().to(torch.float32)
                         r_sc = w_ss.square().mean(dim=1, keepdim=True).sqrt().clamp(min=1e-6)
-                        c_sc = (w_ss / r_sc).square().mean(dim=0, keepdim=True).sqrt().clamp(min=1e-6)
+                        c_sc = (
+                            (w_ss / r_sc).square().mean(dim=0, keepdim=True).sqrt().clamp(min=1e-6)
+                        )
                         w_norm = w_ss / (r_sc * c_sc)
                         su_cand, sv_cand, _ss_meta = select_low_kurtosis_hadamard_signs(
                             w_norm,
@@ -333,15 +356,27 @@ def install_exl3_hooks(
                     verbose = bool(args[4])
                     H_diag = args[5]
                     pb = args[6] if len(args) >= 7 else kwargs.get("pb")
-                    skip_g_scale = bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
-                    q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
+                    skip_g_scale = (
+                        bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
+                    )
+                    q_fallback = (
+                        bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
+                    )
                     had_k = int(getattr(mod, "had_k", 128))
                     had_n = int(getattr(mod, "had_n", 128))
 
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
-                        hc_cache: dict[tuple[Any, ...], float] = entry.setdefault("h_cond_cache", {})
+                        hc_cache: dict[tuple[Any, ...], float] = entry.setdefault(
+                            "h_cond_cache", {}
+                        )
                         hc_ver = -1 if H_diag.is_inference() else int(H_diag._version)
-                        hc_key = (int(H_diag.data_ptr()), tuple(H_diag.shape), str(H_diag.device), hc_ver, id(H_diag))
+                        hc_key = (
+                            int(H_diag.data_ptr()),
+                            tuple(H_diag.shape),
+                            str(H_diag.device),
+                            hc_ver,
+                            id(H_diag),
+                        )
                         h_cond = hc_cache.get(hc_key)
                         if h_cond is None:
                             h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
@@ -349,13 +384,27 @@ def install_exl3_hooks(
                             if len(hc_cache) >= 64:
                                 hc_cache.clear()
                             hc_cache[hc_key] = h_cond
-                        use_eh14 = _is_gdn_out_role(role) or (h_cond >= active_cfg.eh14_cond_threshold)
+                        use_eh14 = _is_gdn_out_role(role) or (
+                            h_cond >= active_cfg.eh14_cond_threshold
+                        )
                         if not use_eh14 and weight.ndim == 2:
                             # Cauchy-Schwarz optimality ratio: (mean(sqrt(e*h)))^2 / mean(e*h) <= 0.92.
-                            e_chk = weight.detach().to(torch.float32).square().mean(dim=1).clamp(min=1e-12)
-                            h_chk = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
+                            e_chk = (
+                                weight.detach()
+                                .to(torch.float32)
+                                .square()
+                                .mean(dim=1)
+                                .clamp(min=1e-12)
+                            )
+                            h_chk = (
+                                H_diag.detach()
+                                .to(device=weight.device, dtype=torch.float32)
+                                .clamp(min=1e-12)
+                            )
                             eh = e_chk * h_chk
-                            cs_ratio = float(((eh.sqrt().mean().square()) / eh.mean().clamp(min=1e-30)).item())
+                            cs_ratio = float(
+                                ((eh.sqrt().mean().square()) / eh.mean().clamp(min=1e-30)).item()
+                            )
                             if cs_ratio <= 0.92:
                                 use_eh14 = True
                     else:
@@ -365,7 +414,9 @@ def install_exl3_hooks(
                         codebook_scale = float(getattr(mod, "codebook_scale", 1.00031))
                         force_out_scales = quant_args.get("apply_out_scales")
                         quant_args["out_scales_hessian"] = False
-                        apply_out_scales = True if force_out_scales is None else bool(force_out_scales)
+                        apply_out_scales = (
+                            True if force_out_scales is None else bool(force_out_scales)
+                        )
 
                         out_channel_scales = mod.block_rms(weight, dim=0, keepdim=True)
                         mean_out = float(out_channel_scales.mean().item())
@@ -374,12 +425,22 @@ def install_exl3_hooks(
                             quant_args["zeros"] = False
                             out_hessian_diag = quant_args.get("out_hessian_diag")
                             out_sensitivity = quant_args.get("out_sensitivity")
-                            if out_hessian_diag is not None and force_out_scales is None and hasattr(mod, "sensitivity_out_scales"):
-                                h_scales = mod.sensitivity_out_scales(out_channel_scales, out_hessian_diag)
+                            if (
+                                out_hessian_diag is not None
+                                and force_out_scales is None
+                                and hasattr(mod, "sensitivity_out_scales")
+                            ):
+                                h_scales = mod.sensitivity_out_scales(
+                                    out_channel_scales, out_hessian_diag
+                                )
                                 if h_scales is not None:
                                     out_channel_scales = h_scales
                                     quant_args["out_scales_hessian"] = True
-                            elif out_sensitivity is not None and force_out_scales is None and hasattr(mod, "out_scales_ratio"):
+                            elif (
+                                out_sensitivity is not None
+                                and force_out_scales is None
+                                and hasattr(mod, "out_scales_ratio")
+                            ):
                                 ratio = mod.out_scales_ratio(out_channel_scales, out_sensitivity)
                                 max_ratio = float(getattr(mod, "out_scales_max_ratio", 1.05))
                                 if ratio is not None:
@@ -409,15 +470,23 @@ def install_exl3_hooks(
                         mod.blockwise_preapply_had_r_(weight, had_n)
 
                         rms_ref = mod.block_rms(weight, dim=1, keepdim=True)
-                        h_d = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
+                        h_d = (
+                            H_diag.detach()
+                            .to(device=weight.device, dtype=torch.float32)
+                            .clamp(min=1e-12)
+                        )
                         h_norm = (h_d / h_d.mean().clamp(min=1e-12) + 0.02).view(-1, 1)
                         in_channel_scales = (e_u.clamp(min=1e-30) / h_norm).pow(0.25)
                         # Match global mean magnitude to block_rms and bound relative ratio to [0.4, 2.5].
                         valid_rows = e_u >= 1e-30
                         if bool(valid_rows.any()):
-                            scale_match = rms_ref[valid_rows].mean().clamp(min=1e-12) / in_channel_scales[valid_rows].mean().clamp(min=1e-12)
+                            scale_match = rms_ref[valid_rows].mean().clamp(
+                                min=1e-12
+                            ) / in_channel_scales[valid_rows].mean().clamp(min=1e-12)
                             in_channel_scales = in_channel_scales * scale_match
-                            rel = (in_channel_scales / rms_ref.clamp(min=1e-12)).clamp(min=0.4, max=2.5)
+                            rel = (in_channel_scales / rms_ref.clamp(min=1e-12)).clamp(
+                                min=0.4, max=2.5
+                            )
                             in_channel_scales = rel * rms_ref
                         in_channel_scales[~valid_rows] = 0.1
 
@@ -425,7 +494,12 @@ def install_exl3_hooks(
                         if active_cfg.enable_overflow_guard:
                             x_max_abs = quant_args.get("x_max_abs")
                             if isinstance(x_max_abs, torch.Tensor):
-                                xmax = x_max_abs.detach().to(device=su.device, dtype=torch.float32).abs().view(-1, 1)
+                                xmax = (
+                                    x_max_abs.detach()
+                                    .to(device=su.device, dtype=torch.float32)
+                                    .abs()
+                                    .view(-1, 1)
+                                )
                             else:
                                 # Conservative 12-sigma upper bound from H_diag when x_max_abs is absent
                                 xmax = (h_d.sqrt() * 12.0).view(-1, 1)
@@ -446,7 +520,9 @@ def install_exl3_hooks(
                         su = (su / g_scale).to(torch.float16).float()
 
                         if verbose:
-                            print(f"     - [pack-llama (e/h)^1/4] su/sv std: {su.std().item():.6f}   {sv.std().item():.6f}")
+                            print(
+                                f"     - [pack-llama (e/h)^1/4] su/sv std: {su.std().item():.6f}   {sv.std().item():.6f}"
+                            )
                             print(f"     - global scale: {g_scale:.6f}")
                             if mse_scale is not None:
                                 print(f"     - sample mse: {mse_scale.item():.6f}")
@@ -462,7 +538,12 @@ def install_exl3_hooks(
                         return apply_out_scales, weight, g_scale, su, sv
 
                 # GDN out_proj multiplicative diagonal damping hook.
-                if active_cfg.enable_gdn_out and _is_gdn_out_role(role) and "H" in kwargs and isinstance(kwargs["H"], torch.Tensor):
+                if (
+                    active_cfg.enable_gdn_out
+                    and _is_gdn_out_role(role)
+                    and "H" in kwargs
+                    and isinstance(kwargs["H"], torch.Tensor)
+                ):
                     kwargs["H"] = apply_gdn_diag_damping(kwargs["H"])
 
                 if (
@@ -514,9 +595,16 @@ def install_exl3_hooks(
                     and kwargs["x_max_abs"] is not None
                 ):
                     su_t = res[0]
-                    xmax = kwargs["x_max_abs"].detach().to(device=su_t.device, dtype=torch.float32).abs()
+                    xmax = (
+                        kwargs["x_max_abs"]
+                        .detach()
+                        .to(device=su_t.device, dtype=torch.float32)
+                        .abs()
+                    )
                     limit = (active_cfg.overflow_limit * 0.995) / xmax.clamp(min=1e-12)
-                    su_clamped = torch.clamp(su_t.to(torch.float32), min=-limit, max=limit).to(su_t.dtype)
+                    su_clamped = torch.clamp(su_t.to(torch.float32), min=-limit, max=limit).to(
+                        su_t.dtype
+                    )
                     return (su_clamped, *res[1:])
                 return res
 
@@ -528,9 +616,8 @@ def install_exl3_hooks(
 
             def _wrapped_refit_scales(*args: Any, **kwargs: Any) -> Any:
                 active_cfg: Exl3HookConfig = entry["config"]
-                if (
-                    active_cfg.enable_kron_refit
-                    and all(k in kwargs for k in ("W_tgt", "Q", "H_in", "su", "sv"))
+                if active_cfg.enable_kron_refit and all(
+                    k in kwargs for k in ("W_tgt", "Q", "H_in", "su", "sv")
                 ):
                     entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
                     return refit_scales_kronecker_fp16(
@@ -565,7 +652,11 @@ def install_exl3_hooks(
                     ho_eff = ho_meta if ho_meta is not None else ho
                     xm_eff = xm_meta if xm_meta is not None else x_max_tls
                     if ho_eff is not None:
-                        rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                        rounds = (
+                            int(args[5])
+                            if len(args) >= 6
+                            else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                        )
                         kron_res = _try_kron_refit_single(
                             w_t,
                             q_t,
@@ -578,7 +669,9 @@ def install_exl3_hooks(
                             active_cfg=active_cfg,
                         )
                         if kron_res is not None:
-                            entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
+                            entry["calls"]["kron_refit_pos"] = (
+                                entry["calls"].get("kron_refit_pos", 0) + 1
+                            )
                             entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
                             return kron_res
                 return orig_refit(*args, **kwargs)
@@ -595,7 +688,13 @@ def install_exl3_hooks(
                 # refit_scales_batch(W_list, Q_list, H_list, su_list, sv_list, shared_H, rounds=2, damping=0.0)
                 if not active_cfg.enable_kron_refit or len(args) < 5:
                     return orig_refit_batch(*args, **kwargs)
-                w_list, q_list, h_list, su_list, sv_list = args[0], args[1], args[2], args[3], args[4]
+                w_list, q_list, h_list, su_list, sv_list = (
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                )
                 if not (
                     isinstance(w_list, list)
                     and isinstance(q_list, list)
@@ -607,7 +706,11 @@ def install_exl3_hooks(
                     return orig_refit_batch(*args, **kwargs)
 
                 shared_H = bool(args[5]) if len(args) >= 6 else bool(kwargs.get("shared_H", False))
-                rounds = int(args[6]) if len(args) >= 7 else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                rounds = (
+                    int(args[6])
+                    if len(args) >= 7
+                    else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                )
                 n_tot = len(w_list)
 
                 kron_1d_groups: dict[tuple[Any, ...], list[tuple[int, torch.Tensor, Any]]] = {}
@@ -638,7 +741,9 @@ def install_exl3_hooks(
                             and x_max_i.numel() == w_t.shape[0]
                         )
                         gkey = (tuple(w_t.shape), str(q_t.device), has_xm)
-                        kron_1d_groups.setdefault(gkey, []).append((idx, ho_i, x_max_i if has_xm else None))
+                        kron_1d_groups.setdefault(gkey, []).append(
+                            (idx, ho_i, x_max_i if has_xm else None)
+                        )
                     else:
                         kron_single.append((idx, ho_i, x_max_i))
 
@@ -658,22 +763,56 @@ def install_exl3_hooks(
                     g_idxs = [it[0] for it in items]
                     dev_g = q_list[g_idxs[0]].device
                     k_dim, n_dim = w_list[g_idxs[0]].shape
-                    work_dt = torch.float32 if (dev_g.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+                    work_dt = (
+                        torch.float32
+                        if (dev_g.type == "cuda" and max(k_dim, n_dim) > 512)
+                        else torch.float64
+                    )
                     try:
-                        w_b = torch.stack([w_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
-                        q_b = torch.stack([q_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
+                        w_b = torch.stack(
+                            [w_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs],
+                            dim=0,
+                        )
+                        q_b = torch.stack(
+                            [q_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs],
+                            dim=0,
+                        )
                         if shared_H:
                             h_b = h_list[0].detach().to(device=dev_g, dtype=work_dt).unsqueeze(0)
                         else:
-                            h_b = torch.stack([h_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
-                        ho_b = torch.stack([it[1].detach().to(device=dev_g, dtype=work_dt).reshape(n_dim) for it in items], dim=0)
+                            h_b = torch.stack(
+                                [
+                                    h_list[i].detach().to(device=dev_g, dtype=work_dt)
+                                    for i in g_idxs
+                                ],
+                                dim=0,
+                            )
+                        ho_b = torch.stack(
+                            [
+                                it[1].detach().to(device=dev_g, dtype=work_dt).reshape(n_dim)
+                                for it in items
+                            ],
+                            dim=0,
+                        )
                         su_cap_b: torch.Tensor | None = None
                         if has_xm:
                             caps = []
                             for i, _ho, xm in items:
-                                xmax_f = xm.detach().to(device=dev_g, dtype=work_dt).reshape(k_dim).abs()
-                                su_abs = su_list[i].detach().to(device=dev_g, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
-                                caps.append(((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs)
+                                xmax_f = (
+                                    xm.detach().to(device=dev_g, dtype=work_dt).reshape(k_dim).abs()
+                                )
+                                su_abs = (
+                                    su_list[i]
+                                    .detach()
+                                    .to(device=dev_g, dtype=work_dt)
+                                    .reshape(k_dim)
+                                    .abs()
+                                    .clamp(min=1e-12)
+                                )
+                                caps.append(
+                                    ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12))
+                                    / su_abs
+                                )
                             su_cap_b = torch.stack(caps, dim=0)
                         r_ones_b = torch.ones((len(g_idxs), k_dim), dtype=work_dt, device=dev_g)
                         c_ones_b = torch.ones((len(g_idxs), n_dim), dtype=work_dt, device=dev_g)
@@ -697,11 +836,21 @@ def install_exl3_hooks(
                                 su_t = su_list[idx]
                                 sv_t = sv_list[idx]
                                 su_out[idx] = (
-                                    su_t.float().reshape(-1) * r16_b[bi].to(device=su_t.device, dtype=torch.float32)
-                                ).to(su_t.dtype).view(su_t.shape)
+                                    (
+                                        su_t.float().reshape(-1)
+                                        * r16_b[bi].to(device=su_t.device, dtype=torch.float32)
+                                    )
+                                    .to(su_t.dtype)
+                                    .view(su_t.shape)
+                                )
                                 sv_out[idx] = (
-                                    sv_t.float().reshape(-1) * c16_b[bi].to(device=sv_t.device, dtype=torch.float32)
-                                ).to(sv_t.dtype).view(sv_t.shape)
+                                    (
+                                        sv_t.float().reshape(-1)
+                                        * c16_b[bi].to(device=sv_t.device, dtype=torch.float32)
+                                    )
+                                    .to(sv_t.dtype)
+                                    .view(sv_t.shape)
+                                )
                                 err_out[idx] = float(e_aft_l[bi] / den_e)
                                 replaced += 1
                             else:
@@ -763,7 +912,9 @@ def install_exl3_hooks(
                             err_out[idx] = 0.0
 
                 if replaced > 0:
-                    entry["calls"]["kron_refit_batch"] = entry["calls"].get("kron_refit_batch", 0) + replaced
+                    entry["calls"]["kron_refit_batch"] = (
+                        entry["calls"].get("kron_refit_batch", 0) + replaced
+                    )
                 return su_out, sv_out, err_out
 
             mod.refit_scales_batch = _wrapped_refit_scales_batch
@@ -788,7 +939,9 @@ def install_exl3_hooks(
                 orig_chol = originals[chol_name]
                 chol_cache: CholeskyCache = entry["cholesky_cache"]
 
-                def _make_chol_wrapper(fn: Any, c_obj: CholeskyCache, fn_name: str) -> Callable[..., Any]:
+                def _make_chol_wrapper(
+                    fn: Any, c_obj: CholeskyCache, fn_name: str
+                ) -> Callable[..., Any]:
                     def _wrapped_chol(*args: Any, **kwargs: Any) -> Any:
                         active_cfg: Exl3HookConfig = entry["config"]
                         h_arg = args[0] if args else kwargs.get("H", kwargs.get("H_orig"))
@@ -810,16 +963,20 @@ def install_exl3_hooks(
                                     su_f = su_arg.detach().reshape(-1)
                                     # Pack all su stats into 1 GPU-CPU sync; bypass cache when su is non-constant
                                     # (per-tensor in_channel_scales have ~0% hit rate and would pin dead VRAM).
-                                    su_stats = torch.stack(
-                                        (
-                                            su_f.min(),
-                                            su_f.max(),
-                                            su_f.sum(),
-                                            su_f.square().sum(),
-                                            su_f[0],
-                                            su_f[-1],
+                                    su_stats = (
+                                        torch.stack(
+                                            (
+                                                su_f.min(),
+                                                su_f.max(),
+                                                su_f.sum(),
+                                                su_f.square().sum(),
+                                                su_f[0],
+                                                su_f[-1],
+                                            )
                                         )
-                                    ).to(torch.float64).tolist()
+                                        .to(torch.float64)
+                                        .tolist()
+                                    )
                                     if abs(float(su_stats[1]) - float(su_stats[0])) > 1e-6:
                                         return fn(*args, **kwargs)
                                     extra_key = (
@@ -869,5 +1026,3 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
                 entry["cholesky_cache"].clear()
         _ACTIVE_HOOKS.clear()
         return True
-
-

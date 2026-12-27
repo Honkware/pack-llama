@@ -199,16 +199,32 @@ def test_highs_milp_minimax_auto_gate_and_recipe_yaml(tmp_path: Path) -> None:
 
     groups = [
         TensorGroupSens(
-            name="attn_0", numel=100, kl_by_bits=_curve(0.05), long_kl_by_bits=_curve(0.08), row_rel_var=0.002
+            name="attn_0",
+            numel=100,
+            kl_by_bits=_curve(0.05),
+            long_kl_by_bits=_curve(0.08),
+            row_rel_var=0.002,
         ),
         TensorGroupSens(
-            name="attn_1", numel=100, kl_by_bits=_curve(0.04), long_kl_by_bits=_curve(0.07), row_rel_var=0.002
+            name="attn_1",
+            numel=100,
+            kl_by_bits=_curve(0.04),
+            long_kl_by_bits=_curve(0.07),
+            row_rel_var=0.002,
         ),
         TensorGroupSens(
-            name="exp_0", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002
+            name="exp_0",
+            numel=2000,
+            kl_by_bits=_curve(0.01),
+            long_kl_by_bits=_curve(0.005),
+            row_rel_var=0.002,
         ),
         TensorGroupSens(
-            name="exp_1", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002
+            name="exp_1",
+            numel=2000,
+            kl_by_bits=_curve(0.01),
+            long_kl_by_bits=_curve(0.005),
+            row_rel_var=0.002,
         ),
         TensorGroupSens(
             name="lm_head",
@@ -243,7 +259,10 @@ def test_highs_milp_minimax_auto_gate_and_recipe_yaml(tmp_path: Path) -> None:
     )
     flat_groups = [
         TensorGroupSens(
-            name=f"mlp_{i}", numel=1000, kl_by_bits=_curve(0.01 * (1.0 + 0.02 * i)), row_rel_var=0.15
+            name=f"mlp_{i}",
+            numel=1000,
+            kl_by_bits=_curve(0.01 * (1.0 + 0.02 * i)),
+            row_rel_var=0.15,
         )
         for i in range(6)
     ]
@@ -280,8 +299,7 @@ def test_highs_milp_minimax_auto_gate_and_recipe_yaml(tmp_path: Path) -> None:
 def test_milp_pinned_qsa_and_asymmetric_moe_gate_up_coupling() -> None:
     def _rd(scale: float) -> dict[float, float]:
         return {
-            b: scale * (4.0 ** (-(b - 2.0)))
-            for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+            b: scale * (4.0 ** (-(b - 2.0))) for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
         }
 
     groups = [
@@ -354,7 +372,9 @@ def test_adjoint_milp_recipe_end_to_end(tmp_path: Path) -> None:
     model = _TinyLM()
     batches = [torch.randint(0, 64, (2, 16), dtype=torch.long) for _ in range(2)]
     out_yaml = tmp_path / "adjoint_rcp.yaml"
-    recipe, sol = build_adjoint_milp_recipe(model, batches, target_bpw=3.0, head_bits=8, out_path=out_yaml)
+    recipe, sol = build_adjoint_milp_recipe(
+        model, batches, target_bpw=3.0, head_bits=8, out_path=out_yaml
+    )
 
     assert out_yaml.is_file()
     assert sol.rel_gain >= 0.0
@@ -390,7 +410,9 @@ def test_build_moe_hybrid_recipe_budget_and_schema(tmp_path) -> None:
                     numels[f"model.layers.{i}.feed_forward.experts.{e}.{p}"] = 200
 
     out_yaml = tmp_path / "moe_hybrid.yaml"
-    recipe, eff_bpw, info = build_moe_hybrid_recipe(numels, target_bpw=2.5, head_bits=8, out_path=out_yaml)
+    recipe, eff_bpw, info = build_moe_hybrid_recipe(
+        numels, target_bpw=2.5, head_bits=8, out_path=out_yaml
+    )
 
     assert out_yaml.is_file()
     assert eff_bpw <= 2.5 + 1e-6
@@ -404,7 +426,6 @@ def test_build_moe_hybrid_recipe_budget_and_schema(tmp_path) -> None:
     assert info["trimmed_expert_layers"]
     assert tensors["model.layers.2.feed_forward.experts.0.w1"] == 2.5
     assert tensors["model.layers.11.feed_forward.experts.0.w1"] == 2.5
-
 
 
 def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
@@ -468,8 +489,14 @@ def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
     # Disaggregation preserves block KL sum and honors exact_tensor_kl overrides.
     from pack_llama.allocate import _block_group_key
 
-    assert _block_group_key("model.language_model.layers.0.self_attn.q_proj") == "model.language_model.layers.0.self_attn"
-    assert _block_group_key("model.language_model.layers.2.feed_forward.experts.3.w1") == "model.language_model.layers.2.feed_forward.experts"
+    assert (
+        _block_group_key("model.language_model.layers.0.self_attn.q_proj")
+        == "model.language_model.layers.0.self_attn"
+    )
+    assert (
+        _block_group_key("model.language_model.layers.2.feed_forward.experts.3.w1")
+        == "model.language_model.layers.2.feed_forward.experts"
+    )
     assert _block_group_key("model.layers.0.self_attn.q_proj") == "model.layers.0.self_attn"
     numels = {
         "model.layers.0.self_attn.q_proj": 128 * 128,
@@ -506,8 +533,14 @@ def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
         out_path=rcp_path,
     )
     assert rcp_path.is_file()
-    assert recipe["tensors"]["model.layers.0.mlp.gate_proj"] == recipe["tensors"]["model.layers.0.mlp.up_proj"]
-    assert sol.bits_by_group["model.layers.0.self_attn.o_proj"] >= sol.bits_by_group["model.layers.0.self_attn.q_proj"]
+    assert (
+        recipe["tensors"]["model.layers.0.mlp.gate_proj"]
+        == recipe["tensors"]["model.layers.0.mlp.up_proj"]
+    )
+    assert (
+        sol.bits_by_group["model.layers.0.self_attn.o_proj"]
+        >= sol.bits_by_group["model.layers.0.self_attn.q_proj"]
+    )
 
     # lm_head gate: return 6 when decoder gain exceeds head KL cost with margin, else 8
     assert gate_lm_head_bits(0.00010, 0.00005, 1000, marginal_kl_per_bit=1e-6) == 6
@@ -574,7 +607,10 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     ref_model = _LM()
     ref_dir = tmp_path / "ref"
     ref_dir.mkdir()
-    save_file({k: v.detach().cpu() for k, v in ref_model.state_dict().items()}, str(ref_dir / "model.safetensors"))
+    save_file(
+        {k: v.detach().cpu() for k, v in ref_model.state_dict().items()},
+        str(ref_dir / "model.safetensors"),
+    )
 
     # (a) Equal-length batches (exercises micro-batch packing for model_stratified).
     eq_batches = [
@@ -586,7 +622,9 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     tracker: dict[str, int] = {}
 
     torch.manual_seed(123)
-    g_res = measure_adjoint_sensitivities(ref_model, eq_batches, hout_dir=hout_res, export_full_hout=True)
+    g_res = measure_adjoint_sensitivities(
+        ref_model, eq_batches, hout_dir=hout_res, export_full_hout=True
+    )
     # Match exact RNG consumption order: packed batch draws one multinomial call across both rows.
     torch.manual_seed(123)
     g_str = measure_adjoint_sensitivities_streamed(
@@ -609,7 +647,9 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     hout_res_1 = tmp_path / "hout_res_1"
     hout_str_1 = tmp_path / "hout_str_1"
     torch.manual_seed(321)
-    g_res_1 = measure_adjoint_sensitivities(ref_model, single_batch, hout_dir=hout_res_1, export_full_hout=True)
+    g_res_1 = measure_adjoint_sensitivities(
+        ref_model, single_batch, hout_dir=hout_res_1, export_full_hout=True
+    )
     torch.manual_seed(321)
     g_str_1 = measure_adjoint_sensitivities_streamed(
         ref_dir,
@@ -637,7 +677,9 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     hout_res_v = tmp_path / "hout_res_v"
     hout_str_v = tmp_path / "hout_str_v"
     torch.manual_seed(777)
-    measure_adjoint_sensitivities(ref_model, var_batches, hout_dir=hout_res_v, export_full_hout=False)
+    measure_adjoint_sensitivities(
+        ref_model, var_batches, hout_dir=hout_res_v, export_full_hout=False
+    )
     torch.manual_seed(777)
     measure_adjoint_sensitivities_streamed(
         ref_dir,
@@ -654,7 +696,9 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     # (c) Tied lm_head fallback when lm_head.weight is omitted from safetensors.
     tied_dir = tmp_path / "tied_ref"
     tied_dir.mkdir()
-    tied_sd = {k: v.detach().cpu() for k, v in ref_model.state_dict().items() if k != "lm_head.weight"}
+    tied_sd = {
+        k: v.detach().cpu() for k, v in ref_model.state_dict().items() if k != "lm_head.weight"
+    }
     save_file(tied_sd, str(tied_dir / "model.safetensors"))
     tied_tracker: dict[str, int] = {}
     g_tied = measure_adjoint_sensitivities_streamed(
@@ -732,7 +776,10 @@ def test_streamed_block_kl_matches_resident_multi_wave(tmp_path: Path, monkeypat
     ref_model = _LM()
     ref_dir = tmp_path / "ref"
     ref_dir.mkdir()
-    save_file({k: v.detach().cpu() for k, v in ref_model.state_dict().items()}, str(ref_dir / "model.safetensors"))
+    save_file(
+        {k: v.detach().cpu() for k, v in ref_model.state_dict().items()},
+        str(ref_dir / "model.safetensors"),
+    )
 
     probe_dir = tmp_path / "probe"
     probe_dir.mkdir()
@@ -853,7 +900,8 @@ def test_two_level_milp_hybrid_full_attn_floor() -> None:
     assert sol.bits_by_group["model.layers.3.self_attn.o_proj"] >= 4.25
     assert sol.bits_by_group["model.layers.3.self_attn.gate_proj"] >= 4.25
     # MLP gate/up remain locked together.
-    assert sol.bits_by_group["model.layers.3.mlp.gate_proj"] == sol.bits_by_group["model.layers.3.mlp.up_proj"]
+    assert (
+        sol.bits_by_group["model.layers.3.mlp.gate_proj"]
+        == sol.bits_by_group["model.layers.3.mlp.up_proj"]
+    )
     assert abs(sol.total_bits - 4.25) <= 0.15
-
-

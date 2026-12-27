@@ -153,7 +153,9 @@ def install_moe_batch_hooks(
                 stats["max_stacks"].append(int(max_stack))
             if max_cat_cols == 32768 and _cuda_free_bytes(dev) >= 32 * (1 << 30):
                 max_cat_cols = int(max_cat_cols_cap)
-            return orig_group(linears, strategy, capture_H, max_cat_cols, max_stack, *args, **kwargs)
+            return orig_group(
+                linears, strategy, capture_H, max_cat_cols, max_stack, *args, **kwargs
+            )
 
         saved.append((convert_mod, "group_quant_linears", orig_group))
         convert_mod.group_quant_linears = _pl_group_quant_linears

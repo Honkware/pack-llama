@@ -342,17 +342,53 @@ class _MockAttention:
         self.head_dim = head_dim
         q_dim = num_q_heads * head_dim
         kv_dim = num_kv_heads * head_dim
-        self.q_proj = _MockLinear(f"{key}.q_proj", hidden, q_dim, torch.randn((hidden, q_dim), generator=gen) * 0.1, qmap="block.attn")
-        self.k_proj = _MockLinear(f"{key}.k_proj", hidden, kv_dim, torch.randn((hidden, kv_dim), generator=gen) * 0.1, qmap="block.attn")
-        self.v_proj = _MockLinear(f"{key}.v_proj", hidden, kv_dim, torch.randn((hidden, kv_dim), generator=gen) * 0.1, qmap="block.attn")
-        self.o_proj = _MockLinear(f"{key}.o_proj", q_dim, hidden, torch.randn((q_dim, hidden), generator=gen) * 0.1, qmap="block.attn.o")
+        self.q_proj = _MockLinear(
+            f"{key}.q_proj",
+            hidden,
+            q_dim,
+            torch.randn((hidden, q_dim), generator=gen) * 0.1,
+            qmap="block.attn",
+        )
+        self.k_proj = _MockLinear(
+            f"{key}.k_proj",
+            hidden,
+            kv_dim,
+            torch.randn((hidden, kv_dim), generator=gen) * 0.1,
+            qmap="block.attn",
+        )
+        self.v_proj = _MockLinear(
+            f"{key}.v_proj",
+            hidden,
+            kv_dim,
+            torch.randn((hidden, kv_dim), generator=gen) * 0.1,
+            qmap="block.attn",
+        )
+        self.o_proj = _MockLinear(
+            f"{key}.o_proj",
+            q_dim,
+            hidden,
+            torch.randn((q_dim, hidden), generator=gen) * 0.1,
+            qmap="block.attn.o",
+        )
         self.modules = [self.q_proj, self.k_proj, self.v_proj, self.o_proj]
 
     def forward(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
         b, t, _ = x.shape
-        q = self.q_proj.forward(x, params).view(b, t, self.num_q_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj.forward(x, params).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj.forward(x, params).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = (
+            self.q_proj.forward(x, params)
+            .view(b, t, self.num_q_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj.forward(x, params)
+            .view(b, t, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj.forward(x, params)
+            .view(b, t, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
         rep = self.num_q_heads // self.num_kv_heads
         k = k.repeat_interleave(rep, dim=1)
         v = v.repeat_interleave(rep, dim=1)
@@ -367,8 +403,24 @@ class _MockDenseMLP:
         self.key = key
         self.activation_fn = "clamped_relu2"
         self.act_limit = 16.0
-        self.ups = [_MockLinear(f"{key}.shared_w1", hidden, interm, torch.randn((hidden, interm), generator=gen) * 0.1, qmap="block.mlp")]
-        self.downs = [_MockLinear(f"{key}.shared_w2", interm, hidden, torch.randn((interm, hidden), generator=gen) * 0.1, qmap="block.mlp.down")]
+        self.ups = [
+            _MockLinear(
+                f"{key}.shared_w1",
+                hidden,
+                interm,
+                torch.randn((hidden, interm), generator=gen) * 0.1,
+                qmap="block.mlp",
+            )
+        ]
+        self.downs = [
+            _MockLinear(
+                f"{key}.shared_w2",
+                interm,
+                hidden,
+                torch.randn((interm, hidden), generator=gen) * 0.1,
+                qmap="block.mlp.down",
+            )
+        ]
         self.gates: list[Any] = []
         self.modules = self.ups + self.downs
 
@@ -399,9 +451,23 @@ class _MockMoEMLP:
         w_gate = torch.randn((hidden, num_experts), generator=gen) * 0.1
         w_gate[:, -1] = -100.0
         self.gate = _MockLinear(f"{key}.gate", hidden, num_experts, w_gate, qmap=None)
-        self.latent_in = _MockLinear(f"{key}.routed_expert_down_proj", hidden, latent, torch.randn((hidden, latent), generator=gen) * 0.1, qmap="block.moe")
-        self.latent_out = _MockLinear(f"{key}.routed_expert_up_proj", latent, hidden, torch.randn((latent, hidden), generator=gen) * 0.1, qmap="block.moe.out")
-        self.routed_latent_norm = _MockRMSNorm(f"{key}.routed_expert_norm", latent, torch.ones((latent,)))
+        self.latent_in = _MockLinear(
+            f"{key}.routed_expert_down_proj",
+            hidden,
+            latent,
+            torch.randn((hidden, latent), generator=gen) * 0.1,
+            qmap="block.moe",
+        )
+        self.latent_out = _MockLinear(
+            f"{key}.routed_expert_up_proj",
+            latent,
+            hidden,
+            torch.randn((latent, hidden), generator=gen) * 0.1,
+            qmap="block.moe.out",
+        )
+        self.routed_latent_norm = _MockRMSNorm(
+            f"{key}.routed_expert_norm", latent, torch.ones((latent,))
+        )
         self.shared_experts = _MockDenseMLP(key, hidden, interm, gen)
         self.gates: list[Any] = []
         self.ups = [
@@ -426,7 +492,14 @@ class _MockMoEMLP:
             )
             for e in range(num_experts)
         ]
-        self.modules = [self.gate, self.latent_in, self.latent_out, self.shared_experts, *self.ups, *self.downs]
+        self.modules = [
+            self.gate,
+            self.latent_in,
+            self.latent_out,
+            self.shared_experts,
+            *self.ups,
+            *self.downs,
+        ]
 
     def forward(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
         y = self.shared_experts.forward(x, params)
@@ -473,12 +546,19 @@ def _build_mock_exl3_model() -> tuple[Any, Any, dict[str, int]]:
     hidden, vocab, head_dim = 16, 48, 4
     tracker = {"live": 0, "max_live": 0}
 
-    emb = _MockEmbedding("model.language_model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2)
+    emb = _MockEmbedding(
+        "model.language_model.embed_tokens",
+        vocab,
+        hidden,
+        torch.randn((vocab, hidden), generator=gen) * 0.2,
+    )
     blk0 = _MockBlock(
         "model.language_model.layers.0",
         hidden,
         _MockAttention("model.language_model.layers.0.mixer", hidden, 4, 2, head_dim, gen),
-        _MockMoEMLP("model.language_model.layers.0.ffn", hidden, latent=8, interm=12, num_experts=4, gen=gen),
+        _MockMoEMLP(
+            "model.language_model.layers.0.ffn", hidden, latent=8, interm=12, num_experts=4, gen=gen
+        ),
         tracker,
     )
     # Give final norm and lm_head strong channel asymmetry so Fisher diagonal is unmistakably non-flat.
@@ -536,7 +616,7 @@ def test_measure_hout_diag_exl3_native_matches_analytical_fisher_and_handles_col
         "model.language_model.layers.0.ffn.experts.0.w1": 12,
         "model.language_model.layers.0.ffn.experts.0.w2": 8,
         "model.language_model.layers.0.ffn.experts.3.w1": 12,  # strictly cold expert
-        "model.language_model.layers.0.ffn.experts.3.w2": 8,   # strictly cold expert
+        "model.language_model.layers.0.ffn.experts.3.w2": 8,  # strictly cold expert
     }
     assert len(groups) >= len(expected_shapes)
     assert (hout_dir / "_fisher_sens.json").is_file()
@@ -552,7 +632,9 @@ def test_measure_hout_diag_exl3_native_matches_analytical_fisher_and_handles_col
         assert bool(torch.isfinite(d).all().item())
         assert bool((d > 0.0).all().item())
         # Non-trivial per-channel differentiation (not flat constants).
-        assert float((d.max() / d.min()).item()) > 1.05, f"expected channel differentiation for {key}"
+        assert float((d.max() / d.min()).item()) > 1.05, (
+            f"expected channel differentiation for {key}"
+        )
 
     # 3. Verify exact analytical Fisher diagonal agreement at final norm -> o_proj / latent_out.
     emb = model.fwd_modules[0][0]
@@ -570,7 +652,9 @@ def test_measure_hout_diag_exl3_native_matches_analytical_fisher_and_handles_col
     assert torch.allclose(g_h_exact, manual, rtol=1e-5, atol=1e-6)
 
     # Channel 0 had 6x head weight -> o_proj hout_diag[0] must be substantially larger than channel -1.
-    d_o = load_file(str(hout_dir / "model.language_model.layers.0.mixer.o_proj.safetensors"))["hout_diag"]
+    d_o = load_file(str(hout_dir / "model.language_model.layers.0.mixer.o_proj.safetensors"))[
+        "hout_diag"
+    ]
     assert float(d_o[0].item()) > float(d_o[-1].item()) * 5.0
 
 
@@ -666,9 +750,18 @@ def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
         def forward(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
             return x + self.lin.forward(x, params)
 
-    emb = _MockEmbedding("model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2)
+    emb = _MockEmbedding(
+        "model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2
+    )
     blk = _FakeBlock()
-    head = _FakeLinear("lm_head", hidden, vocab, torch.randn((hidden, vocab), generator=gen) * 0.2, qmap="block", qbits_key="head_bits")
+    head = _FakeLinear(
+        "lm_head",
+        hidden,
+        vocab,
+        torch.randn((hidden, vocab), generator=gen) * 0.2,
+        qmap="block",
+        qbits_key="head_bits",
+    )
     stc = _MockSTC()
 
     fake_cfg = types.SimpleNamespace(stc=stc)
@@ -686,7 +779,9 @@ def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
     exl3_lib_pkg = types.ModuleType("exllamav3.modules.quant.exl3_lib")
     exl3_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
     exl3_q.finalize_capture_H = lambda *_a, **_k: (True, None, None, None, None)  # type: ignore[attr-defined]
-    exl3_q.get_hadamard_dt = lambda n, dev, dt, scale=1.0: torch.eye(n, device=dev, dtype=dt) * scale  # type: ignore[attr-defined]
+    exl3_q.get_hadamard_dt = lambda n, dev, dt, scale=1.0: (
+        torch.eye(n, device=dev, dtype=dt) * scale
+    )  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "exllamav3", exl3_pkg)
     monkeypatch.setitem(sys.modules, "exllamav3.modules", exl3_mods)
@@ -761,11 +856,22 @@ def test_solve_joint_milp_collapsed_coupled_groups_matches_uncollapsed() -> None
     sol_uncollapsed = solve_joint_milp(groups, target_bpw=2.85, polish_budget=1e-6)
 
     assert sol_collapsed.bits_by_group == sol_uncollapsed.bits_by_group
-    assert math.isclose(sol_collapsed.predicted_kl, sol_uncollapsed.predicted_kl, rel_tol=1e-12, abs_tol=1e-12)
-    assert math.isclose(sol_collapsed.predicted_long_kl, sol_uncollapsed.predicted_long_kl, rel_tol=1e-12, abs_tol=1e-12)
-    assert math.isclose(sol_collapsed.total_bits, sol_uncollapsed.total_bits, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(
+        sol_collapsed.predicted_kl, sol_uncollapsed.predicted_kl, rel_tol=1e-12, abs_tol=1e-12
+    )
+    assert math.isclose(
+        sol_collapsed.predicted_long_kl,
+        sol_uncollapsed.predicted_long_kl,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+    assert math.isclose(
+        sol_collapsed.total_bits, sol_uncollapsed.total_bits, rel_tol=1e-12, abs_tol=1e-12
+    )
     for li in range(4):
-        layer_bits = {sol_collapsed.bits_by_group[f"layers.{li}.experts.{ei}.w1"] for ei in range(16)}
+        layer_bits = {
+            sol_collapsed.bits_by_group[f"layers.{li}.experts.{ei}.w1"] for ei in range(16)
+        }
         assert len(layer_bits) == 1
 
 
@@ -797,7 +903,15 @@ def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kro
     )
     for i in range(bsz):
         s_su16, s_sv16, s_init, s_best, s_den = refit_scales_kronecker_fp16(
-            w_b[i], q_b[i], h_shared, ho_b[i], su_b[i], sv_b[i], rounds=2, su_max_abs=cap_b[i], return_losses=True
+            w_b[i],
+            q_b[i],
+            h_shared,
+            ho_b[i],
+            su_b[i],
+            sv_b[i],
+            rounds=2,
+            su_max_abs=cap_b[i],
+            return_losses=True,
         )
         assert torch.equal(b_su16[i], s_su16)
         assert torch.equal(b_sv16[i], s_sv16)
@@ -808,7 +922,9 @@ def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kro
     # Verify _wrapped_refit_scales_batch skips orig_refit_batch entirely when all tensors have out_hessian_diag.
     orig_calls = {"n": 0}
 
-    def _counting_orig_batch(w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0):
+    def _counting_orig_batch(
+        w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0
+    ):
         orig_calls["n"] += 1
         return list(su_list), list(sv_list), [0.5] * len(w_list)
 
@@ -816,14 +932,18 @@ def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kro
         had_k=16,
         had_n=16,
         codebook_scale=1.00031,
-        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(
+            x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+        ),
         blockwise_preapply_had_r_=lambda x, n: x,
         blockwise_preapply_had_l_=lambda x, k: x,
         g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
         regularize=lambda *a, **kw: ("orig",),
         refit_scales_batch=_counting_orig_batch,
     )
-    install_exl3_hooks(Exl3HookConfig(enable_eh14=True, enable_kron_refit=True), target_module=mock_mod)
+    install_exl3_hooks(
+        Exl3HookConfig(enable_eh14=True, enable_kron_refit=True), target_module=mock_mod
+    )
     try:
         su_list = []
         sv_list = []
@@ -847,7 +967,9 @@ def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kro
         su_out, sv_out, err_out = mock_mod.refit_scales_batch(
             w_list, q_list, [h_shared.float()], su_list, sv_list, True, 2
         )
-        assert orig_calls["n"] == 0, "orig_refit_batch must be skipped when all items use Kronecker refit"
+        assert orig_calls["n"] == 0, (
+            "orig_refit_batch must be skipped when all items use Kronecker refit"
+        )
         assert len(su_out) == 3 and len(sv_out) == 3 and len(err_out) == 3
         assert enc_mod._ACTIVE_HOOKS[id(mock_mod)]["calls"]["kron_refit_batch"] == 3
     finally:
@@ -894,7 +1016,9 @@ def test_select_low_kurtosis_hadamard_signs_exact_and_scaled_ldl_nonconstant_byp
     # Non-constant su must bypass CholeskyCache on scaled_ldl (0 cache insertions).
     calls = {"n": 0}
 
-    def _mock_scaled_ldl(h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict[str, Any]) -> torch.Tensor:
+    def _mock_scaled_ldl(
+        h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict[str, Any]
+    ) -> torch.Tensor:
         calls["n"] += 1
         return h_orig * su_t.reshape(-1, 1)
 
@@ -997,11 +1121,18 @@ def test_shaped_sens_no_grad_inplace_safe_deferred_load_and_hardlinked_down_hout
             x.add_(0.0)
             return x + self.lin.forward(x, params)
 
-    emb = _MockEmbedding("model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2)
+    emb = _MockEmbedding(
+        "model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2
+    )
     emb.can_defer_load = lambda: True  # type: ignore[attr-defined]
     blk = _FakeInplaceBlock()
     head = _FakeLinearInplace(
-        "lm_head", hidden, vocab, torch.randn((hidden, vocab), generator=gen) * 0.2, qmap="block", qbits_key="head_bits"
+        "lm_head",
+        hidden,
+        vocab,
+        torch.randn((hidden, vocab), generator=gen) * 0.2,
+        qmap="block",
+        qbits_key="head_bits",
     )
     stc_s = _MockSTC()
     s_defer = {"begin": 0, "end": 0}
@@ -1023,7 +1154,9 @@ def test_shaped_sens_no_grad_inplace_safe_deferred_load_and_hardlinked_down_hout
     exl3_lib_pkg = types.ModuleType("exllamav3.modules.quant.exl3_lib")
     exl3_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
     exl3_q.finalize_capture_H = lambda *_a, **_k: (True, None, None, None, None)  # type: ignore[attr-defined]
-    exl3_q.get_hadamard_dt = lambda n, dev, dt, scale=1.0: torch.eye(n, device=dev, dtype=dt) * scale  # type: ignore[attr-defined]
+    exl3_q.get_hadamard_dt = lambda n, dev, dt, scale=1.0: (
+        torch.eye(n, device=dev, dtype=dt) * scale
+    )  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "exllamav3", exl3_pkg)
     monkeypatch.setitem(sys.modules, "exllamav3.modules", exl3_mods)
@@ -1043,4 +1176,3 @@ def test_shaped_sens_no_grad_inplace_safe_deferred_load_and_hardlinked_down_hout
     for entry in payload["results"]:
         for lvl in entry["levels"]:
             assert lvl["kld"] > 0.0
-

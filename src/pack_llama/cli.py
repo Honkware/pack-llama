@@ -7,36 +7,73 @@ import importlib
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from .config import EFFORT_CHOICES, load_run_config, merge_config_and_cli
 from .publish import DEFAULT_HF_ORG, configure_xet_env, default_repo_id, publish_checkpoint
-from .runner import (
-    QuantJobConfig,
-    _load_cal_split_rows,
-    inspect_model,
-    parse_bits_spec,
-    parse_primary_device,
-    run_doctor,
-    run_quant_batch,
-    run_quant_job,
-    run_sc_batch,
-    run_sc_job,
-    run_verify,
-)
 from .specs import POLISH_AUTO_MAX_BPW, DiagReport, resolve_polish_auto_action
+
+if TYPE_CHECKING:
+    from .runner import QuantJobConfig
+
+
+def _runner_attr(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    mod = importlib.import_module(".runner", package=__package__)
+    return getattr(mod, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in {
+        "QuantJobConfig",
+        "_load_cal_split_rows",
+        "inspect_model",
+        "parse_bits_spec",
+        "parse_primary_device",
+        "run_doctor",
+        "run_quant_batch",
+        "run_quant_job",
+        "run_sc_batch",
+        "run_sc_job",
+        "run_verify",
+    }:
+        mod = importlib.import_module(".runner", package=__package__)
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     configure_xet_env()
-    payload = run_doctor(args.work_dir)
-    print(json.dumps(payload, indent=2))
+    payload = _runner_attr("run_doctor")(args.work_dir)
+    if getattr(args, "json_out", False):
+        print(json.dumps(payload, indent=2))
+    else:
+        gpus = payload.get("gpus", [])
+        gpu_desc = (
+            ", ".join(
+                f"{g.get('name', '?')} ({g.get('vram_gb', g.get('total_gb', '?'))} GB)"
+                for g in gpus
+            )
+            or "none"
+        )
+        print(
+            f"pack-llama {__version__} | torch={payload.get('torch_version', '?')} "
+            f"| cuda={payload.get('cuda_version', 'cpu')} "
+            f"| exllamav3={payload.get('exllamav3_version', 'missing')}"
+        )
+        print(
+            f"GPUs: {gpu_desc} | RAM avail: {payload.get('ram_avail_gb', '?')} GB "
+            f"| disk free: {payload.get('disk_free_gb', '?')} GB"
+        )
+        for warn in payload.get("warnings", ()):
+            print(f"WARN: {warn}")
     return 0
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    profile = inspect_model(args.model, profile_out=args.out)
+    profile = _runner_attr("inspect_model")(args.model, profile_out=args.out)
     print(json.dumps(profile, indent=2))
     return 0
 
@@ -51,12 +88,17 @@ def _resolve_recipe_target_bpw(recipe_path: str | Path, fallback: float = 4.0) -
                 return float(data["target_bpw"])
             if data.get("achieved_bpw") is not None:
                 return float(data["achieved_bpw"])
-    except Exception:
-        pass
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(
+            f"[pack-llama] warn: could not read target_bpw from {recipe_path}: {exc}",
+            file=sys.stderr,
+        )
     return float(fallback)
 
 
-def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_recipe: bool) -> QuantJobConfig | int:
+def _build_quant_config_from_args(
+    args: argparse.Namespace, *, require_bits_or_recipe: bool
+) -> QuantJobConfig | int:
     yaml_cfg: dict[str, Any] = {}
     if getattr(args, "config", None):
         try:
@@ -117,7 +159,10 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
     work_val = resolved.get("work_dir")
     out_val = resolved.get("out_dir")
     if not model_val or not work_val or not out_val:
-        print("FAIL: provide -i/--model, -w/--work-dir, and -o/--out-dir (CLI or --config)", file=sys.stderr)
+        print(
+            "FAIL: provide -i/--model, -w/--work-dir, and -o/--out-dir (CLI or --config)",
+            file=sys.stderr,
+        )
         return 2
 
     bits_val = resolved.get("bits")
@@ -132,15 +177,16 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
     explicit_bits = bits_val is not None
     if bits_val is not None:
         try:
-            parsed_bits = parse_bits_spec(bits_val)
+            parsed_bits = _runner_attr("parse_bits_spec")(bits_val)
         except ValueError as exc:
             print(f"FAIL: {exc}", file=sys.stderr)
             return 2
         target_bpw = parsed_bits[0]
     else:
+        assert recipe_val is not None
         target_bpw = _resolve_recipe_target_bpw(recipe_val, fallback=4.0)
 
-    return QuantJobConfig(
+    return _runner_attr("QuantJobConfig")(
         in_dir=Path(model_val),
         work_dir=Path(work_val),
         out_dir=Path(out_val),
@@ -192,7 +238,9 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         alloc_mode=str(resolved["alloc_mode"]),
         dry_run=bool(args.dry_run),
         explicit_bits=explicit_bits,
-        sc_general_mix=0.0 if bool(getattr(args, "pure_sc", False)) else float(getattr(args, "sc_general_mix", 0.15)),
+        sc_general_mix=0.0
+        if bool(getattr(args, "pure_sc", False))
+        else float(getattr(args, "sc_general_mix", 0.15)),
         config_path=Path(args.config) if args.config else None,
     )
 
@@ -203,12 +251,12 @@ def _cmd_quant(args: argparse.Namespace) -> int:
     if isinstance(cfg, int):
         return cfg
     if args.bits is not None:
-        rates = parse_bits_spec(args.bits)
+        rates = _runner_attr("parse_bits_spec")(args.bits)
         if len(rates) > 1:
-            summary = run_quant_batch(cfg, rates)
+            summary = _runner_attr("run_quant_batch")(cfg, rates)
             print(json.dumps(summary, indent=2))
             return 0
-    summary = run_quant_job(cfg)
+    summary = _runner_attr("run_quant_job")(cfg)
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -218,9 +266,11 @@ def _cmd_sc(args: argparse.Namespace) -> int:
     cfg = _build_quant_config_from_args(args, require_bits_or_recipe=False)
     if isinstance(cfg, int):
         return cfg
-    rates = parse_bits_spec(args.bits) if args.bits is not None else [cfg.target_bpw]
+    rates = (
+        _runner_attr("parse_bits_spec")(args.bits) if args.bits is not None else [cfg.target_bpw]
+    )
     if len(rates) > 1:
-        summary = run_sc_batch(
+        summary = _runner_attr("run_sc_batch")(
             cfg,
             rates,
             sc_dir=Path(args.sc_dir) if args.sc_dir else None,
@@ -230,7 +280,7 @@ def _cmd_sc(args: argparse.Namespace) -> int:
             remeasure=bool(args.remeasure),
         )
     else:
-        summary = run_sc_job(
+        summary = _runner_attr("run_sc_job")(
             cfg,
             sc_dir=Path(args.sc_dir) if args.sc_dir else None,
             trace_model=Path(args.trace_model) if args.trace_model else None,
@@ -247,7 +297,7 @@ def _cmd_draft(args: argparse.Namespace) -> int:
     from .draft import DraftJobConfig, run_draft_batch, run_draft_job
 
     try:
-        rates = parse_bits_spec(args.bits)
+        rates = _runner_attr("parse_bits_spec")(args.bits)
     except ValueError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
@@ -334,7 +384,9 @@ def _cmd_yaqa(args: argparse.Namespace) -> int:
             max_ram_gb=args.max_ram_gb,
             resume=not bool(args.no_resume),
         )
-        print(json.dumps({"cmd": "collect", "out_dir": str(args.out_dir), "files": count}, indent=2))
+        print(
+            json.dumps({"cmd": "collect", "out_dir": str(args.out_dir), "files": count}, indent=2)
+        )
         return 0
     if args.yaqa_cmd == "mix":
         count = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)
@@ -388,11 +440,11 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         print(f"FAIL: polish module unavailable: {exc}", file=sys.stderr)
         return 1
 
-    dev = parse_primary_device(args.devices)
+    dev = _runner_attr("parse_primary_device")(args.devices)
     out_path = Path(args.out_dir)
     ref_path = Path(args.base_model)
     if args.cal_data and Path(args.cal_data).is_file():
-        tr_b, va_b = _load_cal_split_rows(Path(args.cal_data))
+        tr_b, va_b = _runner_attr("_load_cal_split_rows")(Path(args.cal_data))
     else:
         from .runner import _load_auto_cal_rows
 
@@ -433,7 +485,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         raw["layer_rfn_spikes"] = tuple(raw.get("layer_rfn_spikes", ()))
         raw["q_fallback_tensors"] = tuple(raw.get("q_fallback_tensors", ()))
         report = DiagReport(**raw)
-    result = run_verify(
+    result = _runner_attr("run_verify")(
         args.out_dir,
         base_config=args.base_config,
         report=report,
@@ -467,43 +519,232 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
 
 def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) -> None:
-    p.add_argument("-i", "--model", "--in-dir", dest="model", default=None, help="Base BF16/FP16 model directory")
-    p.add_argument("-w", "--work-dir", dest="work_dir", default=None, help="Scratch and reusable cache directory")
-    p.add_argument("-o", "--out-dir", dest="out_dir", default=None, help="Output EXL3 checkpoint directory")
-    p.add_argument("--config", default=None, help="Optional YAML preset/run config (CLI flags override)")
-    p.add_argument("--prep-dir", default=None, help="Optional shared prep directory (block_kl.json + hout_diag/)")
-    p.add_argument("-b", "--bits", dest="bits", type=str, default=None, help="Target bitrate in bpw, or comma-separated batch list (e.g. 2.5,3.0,3.5,4.0)")
-    p.add_argument("--alloc-mode", choices=("auto", "shaped", "probe"), default=None, help="Max-effort allocation mode: auto (probe-free shaped), shaped, or probe")
-    p.add_argument("-hb", "--head-bits", "--head_bits", dest="head_bits", type=float, default=None, help="lm_head bitrate (default: keep recipe, else 6)")
-    p.add_argument("-vb", "--vision-bits", "--vision_bits", dest="vision_bits", type=int, default=None, help="Vision tower bitrate (default: 6)")
-    p.add_argument("-mb", "--mtp-bits", "--mtp_bits", dest="mtp_bits", type=float, default=None, help="MTP head bitrate (default: 3.0)")
-    p.add_argument("-ngb", "--ngram-bits", dest="ngram_bits", type=int, default=None, help="N-gram table bitrate")
-    p.add_argument("-ngf", "--ngram-file", dest="ngram_file", default=None, help="Precomputed n-gram table path")
-    p.add_argument("-eb", "--embed-bits", "--embed_bits", dest="embed_bits", type=int, default=None, help="Embedding bitrate (default: 16)")
-    p.add_argument("-ss", "--shard-size", dest="shard_size", type=int, default=None, help="Output shard size in MB (default: 8192)")
-    p.add_argument("-cr", "--cal-rows", dest="cal_rows", type=int, default=None, help="Calibration row count (default: profile)")
-    p.add_argument("-cc", "--cal-cols", dest="cal_cols", type=int, default=None, help="Calibration sequence width (default: 2048)")
-    p.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Calibration safetensors file (e.g. cal_trace.safetensors)")
-    p.add_argument("--stock-cal", action="store_true", help="Record stock calibration mode in provenance metadata")
-    p.add_argument("-hess", "--hessians", dest="hessians", default=None, help="Precomputed exllamav3 --hessians directory (e.g. from util/yaqa_hessians.py)")
-    p.add_argument("--two-sided-hout", action="store_true", help="Use full two-sided H_out LDLQ (default when -hess is provided)")
-    p.add_argument("--one-sided-hout", action="store_true", help="Pass -h1 to keep one-sided LDLQ with -hess")
-    p.add_argument("--out-scales", "--out_scales", dest="out_scales", choices=("auto", "yaqa", "always", "never"), default=None, help="exllamav3 --out_scales mode (default: auto)")
-    p.add_argument("-hreg", "--hessians-reg", dest="hessians_reg", type=float, default=None, help="Two-sided output Hessian regularization (default: 0.10)")
-    p.add_argument("--adjoint-alloc", action="store_true", help="Opt-in auto heuristic hout_diag measurement")
+    p.add_argument(
+        "-i",
+        "--model",
+        "--in-dir",
+        dest="model",
+        default=None,
+        help="Base BF16/FP16 model directory",
+    )
+    p.add_argument(
+        "-w",
+        "--work-dir",
+        dest="work_dir",
+        default=None,
+        help="Scratch and reusable cache directory",
+    )
+    p.add_argument(
+        "-o", "--out-dir", dest="out_dir", default=None, help="Output EXL3 checkpoint directory"
+    )
+    p.add_argument(
+        "--config", default=None, help="Optional YAML preset/run config (CLI flags override)"
+    )
+    p.add_argument(
+        "--prep-dir",
+        default=None,
+        help="Optional shared prep directory (block_kl.json + hout_diag/)",
+    )
+    p.add_argument(
+        "-b",
+        "--bits",
+        dest="bits",
+        type=str,
+        default=None,
+        help="Target bitrate in bpw, or comma-separated batch list (e.g. 2.5,3.0,3.5,4.0)",
+    )
+    p.add_argument(
+        "--alloc-mode",
+        choices=("auto", "shaped", "probe"),
+        default=None,
+        help="Max-effort allocation mode: auto (probe-free shaped), shaped, or probe",
+    )
+    p.add_argument(
+        "-hb",
+        "--head-bits",
+        "--head_bits",
+        dest="head_bits",
+        type=float,
+        default=None,
+        help="lm_head bitrate (default: keep recipe, else 6)",
+    )
+    p.add_argument(
+        "-vb",
+        "--vision-bits",
+        "--vision_bits",
+        dest="vision_bits",
+        type=int,
+        default=None,
+        help="Vision tower bitrate (default: 6)",
+    )
+    p.add_argument(
+        "-mb",
+        "--mtp-bits",
+        "--mtp_bits",
+        dest="mtp_bits",
+        type=float,
+        default=None,
+        help="MTP head bitrate (default: 3.0)",
+    )
+    p.add_argument(
+        "-ngb",
+        "--ngram-bits",
+        dest="ngram_bits",
+        type=int,
+        default=None,
+        help="N-gram table bitrate",
+    )
+    p.add_argument(
+        "-ngf",
+        "--ngram-file",
+        dest="ngram_file",
+        default=None,
+        help="Precomputed n-gram table path",
+    )
+    p.add_argument(
+        "-eb",
+        "--embed-bits",
+        "--embed_bits",
+        dest="embed_bits",
+        type=int,
+        default=None,
+        help="Embedding bitrate (default: 16)",
+    )
+    p.add_argument(
+        "-ss",
+        "--shard-size",
+        dest="shard_size",
+        type=int,
+        default=None,
+        help="Output shard size in MB (default: 8192)",
+    )
+    p.add_argument(
+        "-cr",
+        "--cal-rows",
+        dest="cal_rows",
+        type=int,
+        default=None,
+        help="Calibration row count (default: profile)",
+    )
+    p.add_argument(
+        "-cc",
+        "--cal-cols",
+        dest="cal_cols",
+        type=int,
+        default=None,
+        help="Calibration sequence width (default: 2048)",
+    )
+    p.add_argument(
+        "-cd",
+        "--cal-data",
+        dest="cal_data",
+        default=None,
+        help="Calibration safetensors file (e.g. cal_trace.safetensors)",
+    )
+    p.add_argument(
+        "--stock-cal",
+        action="store_true",
+        help="Record stock calibration mode in provenance metadata",
+    )
+    p.add_argument(
+        "-hess",
+        "--hessians",
+        dest="hessians",
+        default=None,
+        help="Precomputed exllamav3 --hessians directory (e.g. from util/yaqa_hessians.py)",
+    )
+    p.add_argument(
+        "--two-sided-hout",
+        action="store_true",
+        help="Use full two-sided H_out LDLQ (default when -hess is provided)",
+    )
+    p.add_argument(
+        "--one-sided-hout", action="store_true", help="Pass -h1 to keep one-sided LDLQ with -hess"
+    )
+    p.add_argument(
+        "--out-scales",
+        "--out_scales",
+        dest="out_scales",
+        choices=("auto", "yaqa", "always", "never"),
+        default=None,
+        help="exllamav3 --out_scales mode (default: auto)",
+    )
+    p.add_argument(
+        "-hreg",
+        "--hessians-reg",
+        dest="hessians_reg",
+        type=float,
+        default=None,
+        help="Two-sided output Hessian regularization (default: 0.10)",
+    )
+    p.add_argument(
+        "--adjoint-alloc", action="store_true", help="Opt-in auto heuristic hout_diag measurement"
+    )
     p.add_argument("--no-auto-hout", action="store_true", help="Disable auto hout_diag measurement")
-    p.add_argument("--eptp", action="store_true", help="Enable selective EPTP trellis re-packing after conversion")
-    p.add_argument("--eptp-max-tensors", type=int, default=None, help="Max tensors for selective EPTP re-packing (default: 48)")
-    p.add_argument("--no-ulp-snap", action="store_true", help="Disable FP16 ULP snapping after gradient polish")
+    p.add_argument(
+        "--eptp",
+        action="store_true",
+        help="Enable selective EPTP trellis re-packing after conversion",
+    )
+    p.add_argument(
+        "--eptp-max-tensors",
+        type=int,
+        default=None,
+        help="Max tensors for selective EPTP re-packing (default: 48)",
+    )
+    p.add_argument(
+        "--no-ulp-snap", action="store_true", help="Disable FP16 ULP snapping after gradient polish"
+    )
     if include_recipe:
-        p.add_argument("-rcp", "--recipe", dest="recipe", default=None, help="Existing EXL3/SC YAML recipe (preserves recipe head_bits)")
-    p.add_argument("-d", "--devices", dest="devices", default=None, help="CUDA device index list, e.g. 0 or 0,1 (default: 0)")
-    p.add_argument("--effort", choices=EFFORT_CHOICES, default=None, help="Quality/memory preset: fast, standard, max (alias: high)")
-    p.add_argument("--polish", choices=("auto", "off", "ridge", "fast", "full", "deep"), default=None, help="Post-quant polish mode (default: profile)")
-    p.add_argument("-mae", "--moe-affinity-eps", dest="moe_affinity_eps", type=float, default=None, help="MoE affinity epsilon (default: 0.01)")
-    p.add_argument("--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM")
-    p.add_argument("-r", "--resume", dest="resume", action="store_true", help="Resume an interrupted conversion job")
-    p.add_argument("--dry-run", action="store_true", help="Print preflight plan and exit without touching the GPU")
+        p.add_argument(
+            "-rcp",
+            "--recipe",
+            dest="recipe",
+            default=None,
+            help="Existing EXL3/SC YAML recipe (preserves recipe head_bits)",
+        )
+    p.add_argument(
+        "-d",
+        "--devices",
+        dest="devices",
+        default=None,
+        help="CUDA device index list, e.g. 0 or 0,1 (default: 0)",
+    )
+    p.add_argument(
+        "--effort",
+        choices=EFFORT_CHOICES,
+        default=None,
+        help="Quality/memory preset: fast, standard, max (alias: high)",
+    )
+    p.add_argument(
+        "--polish",
+        choices=("auto", "off", "ridge", "fast", "full", "deep"),
+        default=None,
+        help="Post-quant polish mode (default: profile)",
+    )
+    p.add_argument(
+        "-mae",
+        "--moe-affinity-eps",
+        dest="moe_affinity_eps",
+        type=float,
+        default=None,
+        help="MoE affinity epsilon (default: 0.01)",
+    )
+    p.add_argument(
+        "--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM"
+    )
+    p.add_argument(
+        "-r",
+        "--resume",
+        dest="resume",
+        action="store_true",
+        help="Resume an interrupted conversion job",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print preflight plan and exit without touching the GPU",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -514,13 +755,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-V", "--version", action="version", version=f"pack-llama {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    doc = sub.add_parser("doctor", help="Inspect GPUs, RAM, /dev/shm, disk, and exllamav3 readiness")
-    doc.add_argument("-w", "--work-dir", dest="work_dir", default=".", help="Directory to check free disk space")
+    doc = sub.add_parser(
+        "doctor", help="Inspect GPUs, RAM, /dev/shm, disk, and exllamav3 readiness"
+    )
+    doc.add_argument(
+        "-w", "--work-dir", dest="work_dir", default=".", help="Directory to check free disk space"
+    )
+    doc.add_argument("--json", dest="json_out", action="store_true", help="Emit full JSON report")
     doc.set_defaults(fn=_cmd_doctor)
 
     ins = sub.add_parser("inspect", help="Inspect model traits and weight geometry (0 VRAM)")
-    ins.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="Local model directory or config.json")
-    ins.add_argument("-o", "--out", dest="out", default=None, help="Optional profile.json output path")
+    ins.add_argument(
+        "-i",
+        "--model",
+        "--in-dir",
+        dest="model",
+        required=True,
+        help="Local model directory or config.json",
+    )
+    ins.add_argument(
+        "-o", "--out", dest="out", default=None, help="Optional profile.json output path"
+    )
     ins.set_defaults(fn=_cmd_inspect)
 
     qnt = sub.add_parser(
@@ -535,60 +790,264 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run cached exllamav3 SC (trace -> measure -> optimize) then pack-llama quant",
     )
     _add_shared_quant_args(sc_p, include_recipe=False)
-    sc_p.add_argument("--sc-dir", default=None, help="Cache directory for SC trace, measurements, and recipes (default: <work-dir>/sc)")
-    sc_p.add_argument("--trace-model", default=None, help="Optional faster quant (e.g. 6 bpw) to generate the self-calibration trace")
+    sc_p.add_argument(
+        "--sc-dir",
+        default=None,
+        help="Cache directory for SC trace, measurements, and recipes (default: <work-dir>/sc)",
+    )
+    sc_p.add_argument(
+        "--trace-model",
+        default=None,
+        help="Optional faster quant (e.g. 6 bpw) to generate the self-calibration trace",
+    )
     sc_p.add_argument("--rfn-probe", default=None, help="Optional rfn.json from sc_rfn_probe.py")
-    sc_p.add_argument("--exllamav3-dir", default=None, help="Path to exllamav3 repo containing sc_trace.py/sc_measure.py/sc_optimize.py")
-    sc_p.add_argument("--remeasure", action="store_true", help="Re-run sc_measure.py even if noise_attrib.json is cached")
-    sc_p.add_argument("--sc-general-mix", type=float, default=0.15, help="Fraction of general standard_cal_data blended into SC calibration (default: 0.15)")
-    sc_p.add_argument("--pure-sc", action="store_true", help="Disable general corpus blending in SC calibration (equivalent to --sc-general-mix 0.0)")
+    sc_p.add_argument(
+        "--exllamav3-dir",
+        default=None,
+        help="Path to exllamav3 repo containing sc_trace.py/sc_measure.py/sc_optimize.py",
+    )
+    sc_p.add_argument(
+        "--remeasure",
+        action="store_true",
+        help="Re-run sc_measure.py even if noise_attrib.json is cached",
+    )
+    sc_p.add_argument(
+        "--sc-general-mix",
+        type=float,
+        default=0.15,
+        help="Fraction of general standard_cal_data blended into SC calibration (default: 0.15)",
+    )
+    sc_p.add_argument(
+        "--pure-sc",
+        action="store_true",
+        help="Disable general corpus blending in SC calibration (equivalent to --sc-general-mix 0.0)",
+    )
     sc_p.set_defaults(fn=_cmd_sc)
 
     drf = sub.add_parser(
         "draft",
         help="Quantize a standalone DFlash-2 drafter with target-coupled cache, 16-bit glue, polish, and tau bench",
     )
-    drf.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="BF16/FP16 DFlash draft model directory")
-    drf.add_argument("-w", "--work-dir", dest="work_dir", required=True, help="Scratch and reusable draft_cache directory")
-    drf.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output EXL3 draft checkpoint directory")
-    drf.add_argument("--target", dest="target", default=None, help="Target BF16 or EXL3 model directory for aux hidden states and tau bench")
-    drf.add_argument("--no-target", action="store_true", help="Allow uncalibrated draft quantization without --target (lower low-bit tau)")
-    drf.add_argument("-b", "--bits", dest="bits", type=str, default="6.0", help="Target draft bitrate or batch list (default: 6.0; e.g. 3.0,4.0,6.0,8.0)")
-    drf.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Optional calibration safetensors file")
-    drf.add_argument("-cr", "--cal-rows", dest="cal_rows", type=int, default=32, help="Calibration row count (default: 32)")
-    drf.add_argument("-cc", "--cal-cols", dest="cal_cols", type=int, default=1024, help="Calibration sequence width (default: 1024)")
-    drf.add_argument("-ss", "--shard-size", dest="shard_size", type=int, default=8192, help="Output shard size in MB (default: 8192)")
-    drf.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)")
-    drf.add_argument("--effort", choices=EFFORT_CHOICES, default="max", help="Quality/memory preset (default: max)")
-    drf.add_argument("--polish", choices=("off", "ridge"), default="ridge", help="Draft polish mode (default: ridge)")
-    drf.add_argument("-hess", "--hessians", dest="hessians", default=None, help="Precomputed draft Hessian directory (<key>.safetensors with hin and/or hout_diag)")
-    drf.add_argument("--eval-suite", choices=("quick", "50"), default="quick", help="Tau benchmark suite: quick (8 prompts) or 50 (disjoint 50-prompt gate)")
+    drf.add_argument(
+        "-i",
+        "--model",
+        "--in-dir",
+        dest="model",
+        required=True,
+        help="BF16/FP16 DFlash draft model directory",
+    )
+    drf.add_argument(
+        "-w",
+        "--work-dir",
+        dest="work_dir",
+        required=True,
+        help="Scratch and reusable draft_cache directory",
+    )
+    drf.add_argument(
+        "-o",
+        "--out-dir",
+        dest="out_dir",
+        required=True,
+        help="Output EXL3 draft checkpoint directory",
+    )
+    drf.add_argument(
+        "--target",
+        dest="target",
+        default=None,
+        help="Target BF16 or EXL3 model directory for aux hidden states and tau bench",
+    )
+    drf.add_argument(
+        "--no-target",
+        action="store_true",
+        help="Allow uncalibrated draft quantization without --target (lower low-bit tau)",
+    )
+    drf.add_argument(
+        "-b",
+        "--bits",
+        dest="bits",
+        type=str,
+        default="6.0",
+        help="Target draft bitrate or batch list (default: 6.0; e.g. 3.0,4.0,6.0,8.0)",
+    )
+    drf.add_argument(
+        "-cd",
+        "--cal-data",
+        dest="cal_data",
+        default=None,
+        help="Optional calibration safetensors file",
+    )
+    drf.add_argument(
+        "-cr",
+        "--cal-rows",
+        dest="cal_rows",
+        type=int,
+        default=32,
+        help="Calibration row count (default: 32)",
+    )
+    drf.add_argument(
+        "-cc",
+        "--cal-cols",
+        dest="cal_cols",
+        type=int,
+        default=1024,
+        help="Calibration sequence width (default: 1024)",
+    )
+    drf.add_argument(
+        "-ss",
+        "--shard-size",
+        dest="shard_size",
+        type=int,
+        default=8192,
+        help="Output shard size in MB (default: 8192)",
+    )
+    drf.add_argument(
+        "-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)"
+    )
+    drf.add_argument(
+        "--effort",
+        choices=EFFORT_CHOICES,
+        default="max",
+        help="Quality/memory preset (default: max)",
+    )
+    drf.add_argument(
+        "--polish",
+        choices=("off", "ridge"),
+        default="ridge",
+        help="Draft polish mode (default: ridge)",
+    )
+    drf.add_argument(
+        "-hess",
+        "--hessians",
+        dest="hessians",
+        default=None,
+        help="Precomputed draft Hessian directory (<key>.safetensors with hin and/or hout_diag)",
+    )
+    drf.add_argument(
+        "--eval-suite",
+        choices=("quick", "50"),
+        default="quick",
+        help="Tau benchmark suite: quick (8 prompts) or 50 (disjoint 50-prompt gate)",
+    )
     fc_grp = drf.add_mutually_exclusive_group()
-    fc_grp.add_argument("--skip-fc-hin", action="store_true", default=True, help="Skip H_in for wide fc projection (default: on)")
-    fc_grp.add_argument("--include-fc-hin", action="store_true", default=False, help="Include OAS-shrunk H_in for wide fc projection")
-    drf.add_argument("--out-scales", choices=("auto", "yaqa"), default="auto", help="Output channel scales (auto switches to yaqa when hout_diag is present)")
-    drf.add_argument("--h1", action="store_true", help="Pass -h1 (--hessians_one_sided) to exllamav3 convert_model")
-    drf.add_argument("-hreg", "--hreg", dest="hreg", type=float, default=None, help="Override exllamav3 -hreg (defaults to _draft_hess_meta.json recommended_hreg)")
-    drf.add_argument("--no-bench", action="store_true", help="Skip the built-in speculative tau/tok/s benchmark")
-    drf.add_argument("--compare-draft", default=None, help="Optional baseline EXL3 drafter to compare tau/tok/s against")
-    drf.add_argument("--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM")
-    drf.add_argument("-r", "--resume", dest="resume", action="store_true", help="Resume an interrupted draft conversion job")
-    drf.add_argument("--dry-run", action="store_true", help="Print draft preflight plan and exit without touching the GPU")
+    fc_grp.add_argument(
+        "--skip-fc-hin",
+        action="store_true",
+        default=True,
+        help="Skip H_in for wide fc projection (default: on)",
+    )
+    fc_grp.add_argument(
+        "--include-fc-hin",
+        action="store_true",
+        default=False,
+        help="Include OAS-shrunk H_in for wide fc projection",
+    )
+    drf.add_argument(
+        "--out-scales",
+        choices=("auto", "yaqa"),
+        default="auto",
+        help="Output channel scales (auto switches to yaqa when hout_diag is present)",
+    )
+    drf.add_argument(
+        "--h1",
+        action="store_true",
+        help="Pass -h1 (--hessians_one_sided) to exllamav3 convert_model",
+    )
+    drf.add_argument(
+        "-hreg",
+        "--hreg",
+        dest="hreg",
+        type=float,
+        default=None,
+        help="Override exllamav3 -hreg (defaults to _draft_hess_meta.json recommended_hreg)",
+    )
+    drf.add_argument(
+        "--no-bench", action="store_true", help="Skip the built-in speculative tau/tok/s benchmark"
+    )
+    drf.add_argument(
+        "--compare-draft",
+        default=None,
+        help="Optional baseline EXL3 drafter to compare tau/tok/s against",
+    )
+    drf.add_argument(
+        "--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM"
+    )
+    drf.add_argument(
+        "-r",
+        "--resume",
+        dest="resume",
+        action="store_true",
+        help="Resume an interrupted draft conversion job",
+    )
+    drf.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print draft preflight plan and exit without touching the GPU",
+    )
     drf.set_defaults(fn=_cmd_draft)
 
     mtp = sub.add_parser(
         "mtp",
         help="Calibrate, allocate, and .svh-polish an embedded DFly2/DFly2-LC MTP drafter (exllamav3 >= 1.7.6)",
     )
-    mtp.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="Model directory containing DFly MTP weights")
-    mtp.add_argument("-w", "--work-dir", dest="work_dir", required=True, help="Scratch directory for calib_state.pt and mtp_recipe.yaml")
-    mtp.add_argument("-o", "--out-file", dest="out_file", required=True, help="Output quantized mtp.safetensors path")
-    mtp.add_argument("-b", "--bits", dest="bits", type=float, default=4.0, help="Target linear average bitrate (default: 4.0)")
-    mtp.add_argument("--min-k", dest="min_k", type=int, default=3, help="Minimum integer bitrate per tensor (default: 3)")
-    mtp.add_argument("--max-k", dest="max_k", type=int, default=8, help="Maximum integer bitrate per tensor (default: 8)")
-    mtp.add_argument("--max-new-tokens", dest="max_new_tokens", type=int, default=96, help="Max generated tokens per calibration prompt (default: 96)")
-    mtp.add_argument("--no-polish", action="store_true", help="Skip held-out zero-regression .svh ridge polish")
-    mtp.add_argument("--dry-run", action="store_true", help="Print MTP preflight plan and exit without touching the GPU")
+    mtp.add_argument(
+        "-i",
+        "--model",
+        "--in-dir",
+        dest="model",
+        required=True,
+        help="Model directory containing DFly MTP weights",
+    )
+    mtp.add_argument(
+        "-w",
+        "--work-dir",
+        dest="work_dir",
+        required=True,
+        help="Scratch directory for calib_state.pt and mtp_recipe.yaml",
+    )
+    mtp.add_argument(
+        "-o",
+        "--out-file",
+        dest="out_file",
+        required=True,
+        help="Output quantized mtp.safetensors path",
+    )
+    mtp.add_argument(
+        "-b",
+        "--bits",
+        dest="bits",
+        type=float,
+        default=4.0,
+        help="Target linear average bitrate (default: 4.0)",
+    )
+    mtp.add_argument(
+        "--min-k",
+        dest="min_k",
+        type=int,
+        default=3,
+        help="Minimum integer bitrate per tensor (default: 3)",
+    )
+    mtp.add_argument(
+        "--max-k",
+        dest="max_k",
+        type=int,
+        default=8,
+        help="Maximum integer bitrate per tensor (default: 8)",
+    )
+    mtp.add_argument(
+        "--max-new-tokens",
+        dest="max_new_tokens",
+        type=int,
+        default=96,
+        help="Max generated tokens per calibration prompt (default: 96)",
+    )
+    mtp.add_argument(
+        "--no-polish", action="store_true", help="Skip held-out zero-regression .svh ridge polish"
+    )
+    mtp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print MTP preflight plan and exit without touching the GPU",
+    )
     mtp.set_defaults(fn=_cmd_mtp)
 
     yqa = sub.add_parser(
@@ -596,68 +1055,207 @@ def build_parser() -> argparse.ArgumentParser:
         help="Collect RAM-auto-batched 2-sided YAQA Hout Hessians or blend two Hessian directories",
     )
     yqa_sub = yqa.add_subparsers(dest="yaqa_cmd", required=True)
-    ycol = yqa_sub.add_parser("collect", help="Collect unweighted Hout Hessians with host-RAM auto-batching")
-    ycol.add_argument("-i", "-m", "--model", "--model-dir", dest="model", required=True, help="BF16/FP16 model directory")
-    ycol.add_argument("-cd", "-c", "--cal-data", dest="cal_data", required=True, help="Calibration safetensors file")
-    ycol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output Hessian directory")
-    ycol.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)")
-    ycol.add_argument("-rv", "--reserve-vram", dest="reserve_vram", default="auto", help="Reserve VRAM per GPU or 'auto'")
-    ycol.add_argument("-r", "--rows", dest="rows", type=int, default=128, help="Calibration row count (default: 128)")
-    ycol.add_argument("-cc", "--cols", dest="cols", type=int, default=2048, help="Calibration sequence width (default: 2048)")
-    ycol.add_argument("--flush-rows", dest="flush_rows", type=int, default=16, help="Preferred rows per GPU flush (default: 16)")
-    ycol.add_argument("--max-ram-gb", dest="max_ram_gb", type=float, default=None, help="Override available host RAM budget in GiB")
-    ycol.add_argument("--no-resume", dest="no_resume", action="store_true", help="Recompute existing Hessian files")
-    ycol.add_argument("-n", "--samples", dest="samples", type=int, default=1, help="Samples per row (default: 1)")
-    ycol.add_argument("-t", "--temperature", dest="temperature", type=float, default=1.0, help="Sampling temperature (default: 1.0)")
+    ycol = yqa_sub.add_parser(
+        "collect", help="Collect unweighted Hout Hessians with host-RAM auto-batching"
+    )
+    ycol.add_argument(
+        "-i",
+        "-m",
+        "--model",
+        "--model-dir",
+        dest="model",
+        required=True,
+        help="BF16/FP16 model directory",
+    )
+    ycol.add_argument(
+        "-cd",
+        "-c",
+        "--cal-data",
+        dest="cal_data",
+        required=True,
+        help="Calibration safetensors file",
+    )
+    ycol.add_argument(
+        "-o", "--out-dir", dest="out_dir", required=True, help="Output Hessian directory"
+    )
+    ycol.add_argument(
+        "-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)"
+    )
+    ycol.add_argument(
+        "-rv",
+        "--reserve-vram",
+        dest="reserve_vram",
+        default="auto",
+        help="Reserve VRAM per GPU or 'auto'",
+    )
+    ycol.add_argument(
+        "-r",
+        "--rows",
+        dest="rows",
+        type=int,
+        default=128,
+        help="Calibration row count (default: 128)",
+    )
+    ycol.add_argument(
+        "-cc",
+        "--cols",
+        dest="cols",
+        type=int,
+        default=2048,
+        help="Calibration sequence width (default: 2048)",
+    )
+    ycol.add_argument(
+        "--flush-rows",
+        dest="flush_rows",
+        type=int,
+        default=16,
+        help="Preferred rows per GPU flush (default: 16)",
+    )
+    ycol.add_argument(
+        "--max-ram-gb",
+        dest="max_ram_gb",
+        type=float,
+        default=None,
+        help="Override available host RAM budget in GiB",
+    )
+    ycol.add_argument(
+        "--no-resume",
+        dest="no_resume",
+        action="store_true",
+        help="Recompute existing Hessian files",
+    )
+    ycol.add_argument(
+        "-n", "--samples", dest="samples", type=int, default=1, help="Samples per row (default: 1)"
+    )
+    ycol.add_argument(
+        "-t",
+        "--temperature",
+        dest="temperature",
+        type=float,
+        default=1.0,
+        help="Sampling temperature (default: 1.0)",
+    )
     ycol.add_argument("--seed", dest="seed", type=int, default=0, help="RNG seed (default: 0)")
-    ycol.add_argument("--no-grad-ckpt", dest="no_grad_ckpt", action="store_true", help="Disable gradient checkpointing")
-    ycol.add_argument("--logit-chunk-tokens", dest="logit_chunk_tokens", type=int, default=256, help="Token chunk width for softmax/grad (default: 256)")
+    ycol.add_argument(
+        "--no-grad-ckpt",
+        dest="no_grad_ckpt",
+        action="store_true",
+        help="Disable gradient checkpointing",
+    )
+    ycol.add_argument(
+        "--logit-chunk-tokens",
+        dest="logit_chunk_tokens",
+        type=int,
+        default=256,
+        help="Token chunk width for softmax/grad (default: 256)",
+    )
     ycol.set_defaults(fn=_cmd_yaqa)
 
     ymix = yqa_sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
     ymix.add_argument("--a", required=True, help="First Hessian directory")
-    ymix.add_argument("--wa", type=float, default=0.85, help="Weight for directory A (default: 0.85)")
+    ymix.add_argument(
+        "--wa", type=float, default=0.85, help="Weight for directory A (default: 0.85)"
+    )
     ymix.add_argument("--b", required=True, help="Second Hessian directory")
-    ymix.add_argument("--wb", type=float, default=0.15, help="Weight for directory B (default: 0.15)")
-    ymix.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output blended Hessian directory")
+    ymix.add_argument(
+        "--wb", type=float, default=0.15, help="Weight for directory B (default: 0.15)"
+    )
+    ymix.add_argument(
+        "-o", "--out-dir", dest="out_dir", required=True, help="Output blended Hessian directory"
+    )
     ymix.add_argument("--workers", type=int, default=8, help="Parallel CPU workers (default: 8)")
     ymix.set_defaults(fn=_cmd_yaqa)
 
-    pol = sub.add_parser("polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher")
-    pol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory")
-    pol.add_argument("-b", "--bits", dest="bits", type=float, required=True, help="Checkpoint bitrate in bpw")
-    pol.add_argument("--mode", choices=("auto", "ridge", "fast", "full", "deep"), default="auto", help="Polish mode (auto: fast <= 3.0, ridge < 4.0, off >= 4.0)")
-    pol.add_argument("-i", "--base-model", dest="base_model", default=None, help="BF16/FP16 reference model directory")
-    pol.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Optional calibration safetensors file")
-    pol.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index (default: 0)")
+    pol = sub.add_parser(
+        "polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher"
+    )
+    pol.add_argument(
+        "-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory"
+    )
+    pol.add_argument(
+        "-b", "--bits", dest="bits", type=float, required=True, help="Checkpoint bitrate in bpw"
+    )
+    pol.add_argument(
+        "--mode",
+        choices=("auto", "ridge", "fast", "full", "deep"),
+        default="auto",
+        help="Polish mode (auto: fast <= 3.0, ridge < 4.0, off >= 4.0)",
+    )
+    pol.add_argument(
+        "-i",
+        "--base-model",
+        dest="base_model",
+        default=None,
+        help="BF16/FP16 reference model directory",
+    )
+    pol.add_argument(
+        "-cd",
+        "--cal-data",
+        dest="cal_data",
+        default=None,
+        help="Optional calibration safetensors file",
+    )
+    pol.add_argument(
+        "-d", "--devices", dest="devices", default="0", help="CUDA device index (default: 0)"
+    )
     pol.set_defaults(fn=_cmd_polish)
 
-    evl = sub.add_parser("eval", help="Verify stock exllamav3 export contract and optional diagnostic gates")
+    evl = sub.add_parser(
+        "eval", help="Verify stock exllamav3 export contract and optional diagnostic gates"
+    )
     evl.add_argument("out_dir", help="Exported EXL3 checkpoint directory")
     evl.add_argument("--base-config", default=None, help="Optional base model config.json")
     evl.add_argument("--report-json", default=None, help="Optional DiagReport JSON file")
-    evl.add_argument("--skip-provenance", action="store_true", help="Skip pack_llama provenance check")
+    evl.add_argument(
+        "--skip-provenance", action="store_true", help="Skip pack_llama provenance check"
+    )
     evl.set_defaults(fn=_cmd_eval)
 
-    pub = sub.add_parser("publish", help="Upload a verified EXL3 checkpoint via Xet to Hugging Face")
-    pub.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Verified EXL3 checkpoint directory")
-    pub.add_argument("--repo-id", default=None, help="Target HF repo ID (overrides --org/--model-name/--bits)")
-    pub.add_argument("--org", default=DEFAULT_HF_ORG, help=f"Target HF org (default: {DEFAULT_HF_ORG})")
+    pub = sub.add_parser(
+        "publish", help="Upload a verified EXL3 checkpoint via Xet to Hugging Face"
+    )
+    pub.add_argument(
+        "-o", "--out-dir", dest="out_dir", required=True, help="Verified EXL3 checkpoint directory"
+    )
+    pub.add_argument(
+        "--repo-id", default=None, help="Target HF repo ID (overrides --org/--model-name/--bits)"
+    )
+    pub.add_argument(
+        "--org", default=DEFAULT_HF_ORG, help=f"Target HF org (default: {DEFAULT_HF_ORG})"
+    )
     pub.add_argument("--model-name", default=None, help="Base model name for default repo ID")
-    pub.add_argument("-b", "--bits", dest="bits", type=float, default=None, help="Target bpw for default repo ID")
+    pub.add_argument(
+        "-b", "--bits", dest="bits", type=float, default=None, help="Target bpw for default repo ID"
+    )
     pub.add_argument("--collection", default=None, help="Optional HF collection title")
     pub.add_argument("--namespace", default=None, help="Optional HF collection namespace")
     pub.add_argument("--note", default=None, help="Optional HF collection item note")
-    pub.add_argument("-m", "--message", dest="message", default="Upload pack-llama EXL3 checkpoint", help="Commit message for HF upload")
+    pub.add_argument(
+        "-m",
+        "--message",
+        dest="message",
+        default="Upload pack-llama EXL3 checkpoint",
+        help="Commit message for HF upload",
+    )
     pub.set_defaults(fn=_cmd_publish)
 
     cm = sub.add_parser(
         "convert-mistral",
         help="Losslessly convert Mistral consolidated NemoChonk checkpoint to HF format preserving MXFP4/FP8 packing",
     )
-    cm.add_argument("-i", "--in-dir", dest="in_dir", required=True, help="Mistral consolidated source directory")
-    cm.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output HF NemoChonkForConditionalGeneration directory")
-    cm.add_argument("--dry-run", action="store_true", help="Validate key mapping without writing shards")
+    cm.add_argument(
+        "-i", "--in-dir", dest="in_dir", required=True, help="Mistral consolidated source directory"
+    )
+    cm.add_argument(
+        "-o",
+        "--out-dir",
+        dest="out_dir",
+        required=True,
+        help="Output HF NemoChonkForConditionalGeneration directory",
+    )
+    cm.add_argument(
+        "--dry-run", action="store_true", help="Validate key mapping without writing shards"
+    )
     cm.set_defaults(fn=_cmd_convert_mistral)
 
     return p

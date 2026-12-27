@@ -45,7 +45,9 @@ _MASKABLE_ROLE_TOKENS = (
 )
 
 
-def _adaptive_neff_quadratic_weights(router_w: torch.Tensor, min_neff_frac: float = 0.5) -> torch.Tensor:
+def _adaptive_neff_quadratic_weights(
+    router_w: torch.Tensor, min_neff_frac: float = 0.5
+) -> torch.Tensor:
     """Compute winsorized p_{t,e}^2 weights preserving Kish n_eff >= min_neff_frac * n_e."""
     n = router_w.numel()
     orig_dev = router_w.device
@@ -124,7 +126,9 @@ def accumulate_moe_hessians_with_cold_supplement(
     device = xb.device
     xb64 = xb.to(torch.float64)
 
-    h_sum = [torch.zeros((d_in, d_in), dtype=torch.float64, device=device) for _ in range(num_experts)]
+    h_sum = [
+        torch.zeros((d_in, d_in), dtype=torch.float64, device=device) for _ in range(num_experts)
+    ]
     w_sum = [0.0] * num_experts
     w_sq_sum = [0.0] * num_experts
     base_counts = [0] * num_experts
@@ -144,7 +148,9 @@ def accumulate_moe_hessians_with_cold_supplement(
             base_counts[e] = n_e
             xe = xb64[tok_idx]
             if n_e >= 2 * d_in:
-                we = _adaptive_neff_quadratic_weights(router_w[tok_idx, slot_idx], min_neff_frac=0.5)
+                we = _adaptive_neff_quadratic_weights(
+                    router_w[tok_idx, slot_idx], min_neff_frac=0.5
+                )
             else:
                 we = torch.ones(n_e, dtype=torch.float64, device=device)
             xw = xe * torch.sqrt(we).unsqueeze(-1)
@@ -222,7 +228,11 @@ def shrink_eb_shared(
             f"EB_Shared is strictly restricted to MoE gate_proj/up_proj (got role={role!r}); "
             "use shrink_lw_qis for down_proj."
         )
-    if H_expert.shape != H_shared.shape or H_expert.ndim != 2 or H_expert.shape[0] != H_expert.shape[1]:
+    if (
+        H_expert.shape != H_shared.shape
+        or H_expert.ndim != 2
+        or H_expert.shape[0] != H_expert.shape[1]
+    ):
         raise ValueError(
             f"H_expert {tuple(H_expert.shape)} and H_shared {tuple(H_shared.shape)} must be matching square matrices"
         )
@@ -287,7 +297,9 @@ def shrink_lw_qis(
         h_bw = (min(c * c, 1.0 / (c * c)) ** 0.35) / (float(p) ** 0.35)
         h_bw = max(1e-3, min(1.0, h_bw))
 
-        def _chunked_qis_theta(inv_l_vec: torch.Tensor, bw: float, chunk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+        def _chunked_qis_theta(
+            inv_l_vec: torch.Tensor, bw: float, chunk: int = 512
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             m = inv_l_vec.numel()
             lj = inv_l_vec.unsqueeze(0)
             h2 = (bw * lj) * (bw * lj)
@@ -477,9 +489,16 @@ def concisequant_stage2_target(
     elif dcal.ndim == 1 and dcal.shape[0] == t_count:
         r_t = dcal
     elif dcal.ndim == 1 and dcal.shape[0] == d_out:
-        r_t = torch.full((t_count,), float(torch.dot(dcal, v_unit).item()), dtype=torch.float64, device=w64.device)
+        r_t = torch.full(
+            (t_count,),
+            float(torch.dot(dcal, v_unit).item()),
+            dtype=torch.float64,
+            device=w64.device,
+        )
     else:
-        raise ValueError(f"delta_cal shape {tuple(dcal.shape)} incompatible with T={t_count}, d_out={d_out}")
+        raise ValueError(
+            f"delta_cal shape {tuple(dcal.shape)} incompatible with T={t_count}, d_out={d_out}"
+        )
 
     diag_mean = float(torch.diagonal(h64).mean().item())
     damp = max(float(damp_frac) * max(diag_mean, 1e-12), 1e-12)
@@ -510,10 +529,12 @@ def moe_eb_shared_hessian(
     x_2d_raw = x_cat.detach().reshape(-1, x_cat.shape[-1])
     rw_raw = router_w.detach().reshape(-1)
     if x_2d_raw.shape[0] != n_rows:
-        raise ValueError(
-            f"x_cat rows ({x_2d_raw.shape[0]}) must match router_w length ({n_rows})"
-        )
-    if x_2d_raw.shape[1] != H_shared.shape[0] or H_shared.ndim != 2 or H_shared.shape[0] != H_shared.shape[1]:
+        raise ValueError(f"x_cat rows ({x_2d_raw.shape[0]}) must match router_w length ({n_rows})")
+    if (
+        x_2d_raw.shape[1] != H_shared.shape[0]
+        or H_shared.ndim != 2
+        or H_shared.shape[0] != H_shared.shape[1]
+    ):
         raise ValueError(
             f"x_cat dim ({x_2d_raw.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}"
         )
@@ -585,7 +606,9 @@ def moe_eb_shared_hessian_fast(
     if x_2d.shape[0] != rw_1d.numel():
         raise ValueError(f"x_act rows ({x_2d.shape[0]}) must match rw_act length ({rw_1d.numel()})")
     if x_2d.shape[1] != H_shared.shape[0]:
-        raise ValueError(f"x_act dim ({x_2d.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}")
+        raise ValueError(
+            f"x_act dim ({x_2d.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}"
+        )
     if x_2d.shape[0] == 0:
         return H_shared.detach().clone()
 

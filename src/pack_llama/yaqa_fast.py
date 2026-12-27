@@ -65,7 +65,9 @@ def pack_sym_gpu(mat: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def syrk_upper_cublas_add_(d_f32: torch.Tensor, mat: torch.Tensor, *, block_cols: int = 2560) -> None:
+def syrk_upper_cublas_add_(
+    d_f32: torch.Tensor, mat: torch.Tensor, *, block_cols: int = 2560
+) -> None:
     """Accumulate upper-triangular blocks of `d_f32.T @ d_f32` into `mat` using cuBLAS TF32.
 
     Computes only upper-triangular column blocks `j >= i` (~44% fewer FLOPs than full
@@ -115,7 +117,9 @@ def mix_hessians(
         out_tensors: dict[str, torch.Tensor] = {}
         for k in ta:
             if k in tb:
-                out_tensors[k] = (ta[k].float() * float(weight_a) + tb[k].float() * float(weight_b)).contiguous()
+                out_tensors[k] = (
+                    ta[k].float() * float(weight_a) + tb[k].float() * float(weight_b)
+                ).contiguous()
             else:
                 out_tensors[k] = ta[k]
         tmp = po / f"{fa.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -202,12 +206,12 @@ def plan_yaqa_ram_batches(
 
 def _import_yaqa_hessians() -> Any:
     try:
-        from exllamav3.util import yaqa_hessians as yh  # type: ignore[import-not-found]
+        from exllamav3.util import yaqa_hessians as yh
 
         return yh
     except ImportError:
         try:
-            from util import yaqa_hessians as yh  # type: ignore[import-not-found]
+            from util import yaqa_hessians as yh
 
             return yh
         except ImportError as exc:
@@ -300,7 +304,9 @@ def collect_yaqa_1pass(
     gc_active = False
     if grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
         try:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
             gc_active = True
         except TypeError:
             try:
@@ -331,7 +337,11 @@ def collect_yaqa_1pass(
             pending_targets[name] = (key, mod)
         skipped_cnt = len(targets) - len(pending_targets)
         if skipped_cnt > 0:
-            print(f" -- [yaqa_fast] Resume: skipping {skipped_cnt}/{len(targets)} existing files", file=sys.stderr, flush=True)
+            print(
+                f" -- [yaqa_fast] Resume: skipping {skipped_cnt}/{len(targets)} existing files",
+                file=sys.stderr,
+                flush=True,
+            )
         if not pending_targets:
             del model
             torch.cuda.empty_cache()
@@ -376,7 +386,9 @@ def collect_yaqa_1pass(
             batch_targets = {name: pending_targets[name] for name in batch_names}
             by_dev: dict[int, list[tuple[str, str, torch.nn.Module]]] = {d: [] for d in devices}
             for name, (key, mod) in batch_targets.items():
-                dev_idx = mod.weight.device.index if mod.weight.device.type == "cuda" else devices[0]
+                dev_idx = (
+                    mod.weight.device.index if mod.weight.device.type == "cuda" else devices[0]
+                )
                 by_dev.setdefault(dev_idx, []).append((name, key, mod))
                 if dev_idx not in d2h_streams:
                     d2h_streams[dev_idx] = torch.cuda.Stream(device=torch.device(f"cuda:{dev_idx}"))
@@ -423,7 +435,9 @@ def collect_yaqa_1pass(
                                 if cstream is not None:
                                     cstream.wait_stream(torch.cuda.current_stream(g2.device))
                                     with torch.cuda.stream(cstream):
-                                        host_buf = torch.empty(g2.shape, dtype=torch.bfloat16, pin_memory=True)
+                                        host_buf = torch.empty(
+                                            g2.shape, dtype=torch.bfloat16, pin_memory=True
+                                        )
                                         host_buf.copy_(g2, non_blocking=True)
                                     g2.record_stream(cstream)
                                     _d_buffers[key].append(host_buf)
@@ -491,7 +505,9 @@ def collect_yaqa_1pass(
 
             flush_devs = sorted(by_dev.keys())
 
-            def _flush_all(_flush_dev=_flush_device, _pass_idx=pass_idx, _flush_devs=flush_devs) -> None:
+            def _flush_all(
+                _flush_dev=_flush_device, _pass_idx=pass_idx, _flush_devs=flush_devs
+            ) -> None:
                 tf = time.time()
                 with ThreadPoolExecutor(max_workers=max(1, len(_flush_devs))) as pool:
                     futs = [pool.submit(_flush_dev, d) for d in _flush_devs]
@@ -525,12 +541,18 @@ def collect_yaqa_1pass(
                         grad_flat = torch.empty_like(logits_flat)
                         for t0_idx in range(0, n_toks, chunk_t):
                             t1_idx = min(n_toks, t0_idx + chunk_t)
-                            probs_c = torch.softmax(logits_flat[t0_idx:t1_idx].float() / temperature, dim=-1)
+                            probs_c = torch.softmax(
+                                logits_flat[t0_idx:t1_idx].float() / temperature, dim=-1
+                            )
                             toks = torch.multinomial(probs_c, 1, generator=gen)
-                            probs_c.scatter_add_(-1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype))
+                            probs_c.scatter_add_(
+                                -1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype)
+                            )
                             grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
                             del probs_c, toks
-                        logits.backward(grad_flat.reshape(logits.shape), retain_graph=(k < samples - 1))
+                        logits.backward(
+                            grad_flat.reshape(logits.shape), retain_graph=(k < samples - 1)
+                        )
                         del grad_flat
                     del out, logits, logits_flat
 
@@ -646,7 +668,11 @@ def _cli() -> None:
         )
     elif args.cmd == "mix":
         n = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)
-        print(f" -- [yaqa_fast] Blended {n} Hessian files into {args.out_dir}", file=sys.stderr, flush=True)
+        print(
+            f" -- [yaqa_fast] Blended {n} Hessian files into {args.out_dir}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

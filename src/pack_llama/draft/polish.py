@@ -73,12 +73,7 @@ def build_or_load_target_cache(
     fp = _cache_fingerprint(t_root, profile.target_layer_ids, cal_data, max_rows, max_cols)
     t_fmt = "exl3" if _is_exl3_dir(t_root) else "bf16"
 
-    if (
-        meta_path.is_file()
-        and aux_path.is_file()
-        and ids_path.is_file()
-        and probs_path.is_file()
-    ):
+    if meta_path.is_file() and aux_path.is_file() and ids_path.is_file() and probs_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("fingerprint") == fp:
@@ -194,7 +189,9 @@ def _capture_target_states_live(
     )
     if not batches:
         raise RuntimeError(f"failed to load calibration rows for target {target_dir}")
-    inp_ids = torch.cat([b.reshape(1, -1) if b.ndim == 1 else b for b in batches], dim=0)[:max_rows, :max_cols]
+    inp_ids = torch.cat([b.reshape(1, -1) if b.ndim == 1 else b for b in batches], dim=0)[
+        :max_rows, :max_cols
+    ]
 
     if target_format == "exl3":
         from exllamav3 import Config as Exl3Config
@@ -226,7 +223,11 @@ def _capture_target_states_live(
                 logits = x.detach().float()
                 probs = torch.softmax(logits, dim=-1).max(dim=-1).values.to(torch.float16).cpu()
                 last_probs.append(probs)
-            aux_h = torch.cat([torch.cat(slot, dim=0) for slot in taps], dim=-1) if taps else torch.empty(0)
+            aux_h = (
+                torch.cat([torch.cat(slot, dim=0) for slot in taps], dim=-1)
+                if taps
+                else torch.empty(0)
+            )
             t_probs = torch.cat(last_probs, dim=0)
             return aux_h, inp_ids.cpu(), t_probs
         finally:
@@ -254,9 +255,21 @@ def _capture_target_states_live(
             row = inp_ids[r : r + 1].to(model.device)
             out = model(input_ids=row, output_hidden_states=True, use_cache=False)
             hs = out.hidden_states
-            selected = [hs[min(tid + 1, len(hs) - 1)].detach().to(torch.bfloat16).cpu() for tid in target_layer_ids]
-            taps_all.append(torch.cat(selected, dim=-1) if selected else hs[-1].detach().to(torch.bfloat16).cpu())
-            p_max = torch.softmax(out.logits.detach().float(), dim=-1).max(dim=-1).values.to(torch.float16).cpu()
+            selected = [
+                hs[min(tid + 1, len(hs) - 1)].detach().to(torch.bfloat16).cpu()
+                for tid in target_layer_ids
+            ]
+            taps_all.append(
+                torch.cat(selected, dim=-1)
+                if selected
+                else hs[-1].detach().to(torch.bfloat16).cpu()
+            )
+            p_max = (
+                torch.softmax(out.logits.detach().float(), dim=-1)
+                .max(dim=-1)
+                .values.to(torch.float16)
+                .cpu()
+            )
             probs_all.append(p_max)
     del model
     return torch.cat(taps_all, dim=0), inp_ids.cpu(), torch.cat(probs_all, dim=0)
@@ -311,7 +324,9 @@ def solve_weighted_draft_logit_ridge(
     hq = h_quant.detach().reshape(-1, h_quant.shape[-1]).to(torch.float32)
     hr = h_ref.detach().to(device=hq.device, dtype=torch.float32).reshape(-1, h_ref.shape[-1])
     if hq.shape != hr.shape:
-        raise ValueError(f"h_quant shape {tuple(hq.shape)} must match h_ref shape {tuple(hr.shape)}")
+        raise ValueError(
+            f"h_quant shape {tuple(hq.shape)} must match h_ref shape {tuple(hr.shape)}"
+        )
     n_tok, dim = hq.shape
     w_tok = token_weights.detach().to(device=hq.device, dtype=torch.float32).reshape(n_tok)
     sqrt_w = torch.sqrt(w_tok.clamp(min=1e-8)).unsqueeze(-1)
@@ -364,7 +379,15 @@ def solve_weighted_draft_logit_ridge(
     val_after = _weighted_logit_mse(hq_va, hr_va, apply_mult=True)
     rel_gain = (val_before - val_after) / max(val_before, 1e-18)
     accepted = val_after < val_before * (1.0 - float(min_rel_gain))
-    out_scale = cand_scale if accepted else (base_scale.detach().clone() if base_scale is not None else torch.ones((dim,), dtype=hq.dtype, device=hq.device))
+    out_scale = (
+        cand_scale
+        if accepted
+        else (
+            base_scale.detach().clone()
+            if base_scale is not None
+            else torch.ones((dim,), dtype=hq.dtype, device=hq.device)
+        )
+    )
 
     return out_scale, {
         "accepted": bool(accepted),
@@ -381,11 +404,7 @@ def _find_svh_shards(out_dir: Path) -> dict[str, Path]:
     if idx_path.is_file():
         try:
             wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
-            return {
-                str(k): out_dir / str(v)
-                for k, v in wmap.items()
-                if str(k).endswith(".svh")
-            }
+            return {str(k): out_dir / str(v) for k, v in wmap.items() if str(k).endswith(".svh")}
         except Exception:
             pass
     out: dict[str, Path] = {}
@@ -508,7 +527,9 @@ def run_draft_weighted_ridge_polish(
             t_cfg = Config.from_directory(str(t_src))
             t_model = Model.from_config(t_cfg)
             embed_modules = 1
-            if len(getattr(t_model, "modules", ())) > 1 and str(getattr(t_model.modules[1], "key", "")).endswith("embed_norm"):
+            if len(getattr(t_model, "modules", ())) > 1 and str(
+                getattr(t_model.modules[1], "key", "")
+            ).endswith("embed_norm"):
                 embed_modules = 2
             loaded_mods: list[Any] = []
             try:
@@ -516,7 +537,9 @@ def run_draft_weighted_ridge_polish(
                     lm_mod = t_model.modules[t_model.logit_layer_idx]
                     lm_mod.load(device=dev)
                     loaded_mods.append(lm_mod)
-                    lm_head_w = _extract_linear_weight_oi(lm_mod, dtype=torch.float32, device_out="cpu")
+                    lm_head_w = _extract_linear_weight_oi(
+                        lm_mod, dtype=torch.float32, device_out="cpu"
+                    )
                     if hasattr(lm_mod, "unload"):
                         lm_mod.unload()
                         loaded_mods.remove(lm_mod)
@@ -561,7 +584,9 @@ def run_draft_weighted_ridge_polish(
                     torch.cuda.empty_cache()
 
             if mask_embed_cpu is None or not target_embeds_by_row:
-                raise RuntimeError("failed to extract target token/mask embeddings for draft polish")
+                raise RuntimeError(
+                    "failed to extract target token/mask embeddings for draft polish"
+                )
 
         def _collect_linears(model: Any) -> dict[str, Any]:
             found: dict[str, Any] = {}
@@ -595,11 +620,15 @@ def run_draft_weighted_ridge_polish(
                         phase = capture_phase[0]
                         if torch.is_tensor(y) and y.ndim >= 2:
                             if phase == "context" and kv_flag:
-                                sink[key_name].append(y.detach().reshape(-1, y.shape[-1]).float().cpu())
+                                sink[key_name].append(
+                                    y.detach().reshape(-1, y.shape[-1]).float().cpu()
+                                )
                             elif phase == "block" and resid_flag:
                                 # Slice to predicted positions 1..block_len-1 (matching dflash2.py:340).
                                 if y.ndim >= 3 and y.shape[1] > 1:
-                                    sink[key_name].append(y[:, 1:, :].detach().reshape(-1, y.shape[-1]).float().cpu())
+                                    sink[key_name].append(
+                                        y[:, 1:, :].detach().reshape(-1, y.shape[-1]).float().cpu()
+                                    )
                                 elif y.ndim == 2 and y.shape[0] > 1:
                                     sink[key_name].append(y[1:, :].detach().float().cpu())
                         return y
@@ -613,14 +642,26 @@ def run_draft_weighted_ridge_polish(
         pred_weight_indices: list[int] = []
 
         def _run_model_capture(mdl: Any, cfg_obj: Any, *, record_indices: bool = False) -> None:
-            blocks = [m for m in getattr(mdl, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")]
+            blocks = [
+                m for m in getattr(mdl, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")
+            ]
             inp_layer = getattr(mdl, "input_layer", None)
-            emb_scale = float(getattr(inp_layer, "input_embedding_scale", 1.0)) if inp_layer is not None else 1.0
-            learned_mask = getattr(inp_layer, "mask_embedding", None) if inp_layer is not None else None
-            if torch.is_tensor(learned_mask):
-                mask_vec = learned_mask.detach().to(device=dev, dtype=torch.float32).reshape(1, 1, -1)
+            emb_scale = (
+                float(getattr(inp_layer, "input_embedding_scale", 1.0))
+                if inp_layer is not None
+                else 1.0
+            )
+            learned_mask = (
+                getattr(inp_layer, "mask_embedding", None) if inp_layer is not None else None
+            )
+            if isinstance(learned_mask, torch.Tensor):
+                mask_vec = (
+                    learned_mask.detach().to(device=dev, dtype=torch.float32).reshape(1, 1, -1)
+                )
             elif mask_embed_cpu is not None:
-                mask_vec = mask_embed_cpu.to(device=dev, dtype=torch.float32).reshape(1, 1, -1) * emb_scale
+                mask_vec = (
+                    mask_embed_cpu.to(device=dev, dtype=torch.float32).reshape(1, 1, -1) * emb_scale
+                )
             else:
                 mask_vec = None
 
@@ -642,7 +683,12 @@ def run_draft_weighted_ridge_polish(
                         norm_h = ctx_h
 
                     if r_i < len(target_embeds_by_row):
-                        q_in = target_embeds_by_row[r_i][:, :take, :].to(device=dev, dtype=torch.float32) * emb_scale
+                        q_in = (
+                            target_embeds_by_row[r_i][:, :take, :].to(
+                                device=dev, dtype=torch.float32
+                            )
+                            * emb_scale
+                        )
                     else:
                         q_in = norm_h.float()
                     row_mask_vec = mask_vec if mask_vec is not None else q_in[:, :1, :]
@@ -671,9 +717,15 @@ def run_draft_weighted_ridge_polish(
                         blk_len = p1 - p0
                         if blk_len <= 1:
                             continue
-                        x_blk = _build_masked_draft_block(q_in[:, p0 : p0 + 1, :], row_mask_vec, blk_len)
+                        x_blk = _build_masked_draft_block(
+                            q_in[:, p0 : p0 + 1, :], row_mask_vec, blk_len
+                        )
                         for b_idx, blk in enumerate(blocks):
-                            layer_type = cfg_obj.layer_types[b_idx] if b_idx < len(getattr(cfg_obj, "layer_types", ())) else "full_attention"
+                            layer_type = (
+                                cfg_obj.layer_types[b_idx]
+                                if b_idx < len(getattr(cfg_obj, "layer_types", ()))
+                                else "full_attention"
+                            )
                             is_causal = (
                                 bool(getattr(cfg_obj, "is_causal", True))
                                 if layer_type == "sliding_attention"
@@ -709,14 +761,20 @@ def run_draft_weighted_ridge_polish(
         try:
             sel_mod = getattr(r_model, "selector", None)
             if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
-                sel_proj_w = _extract_linear_weight_oi(sel_mod.hidden_proj, dtype=torch.float32, device_out="cpu")
+                sel_proj_w = _extract_linear_weight_oi(
+                    sel_mod.hidden_proj, dtype=torch.float32, device_out="cpu"
+                )
             final_norm = next(
-                (m for m in reversed(getattr(r_model, "modules", [])) if getattr(m, "key", "") == "norm"),
+                (
+                    m
+                    for m in reversed(getattr(r_model, "modules", []))
+                    if getattr(m, "key", "") == "norm"
+                ),
                 None,
             )
             if final_norm is not None:
                 fw = getattr(final_norm, "weight", None)
-                if torch.is_tensor(fw):
+                if isinstance(fw, torch.Tensor):
                     final_norm_w = fw.detach().to(torch.float32).cpu()
             _install_cap(r_linears, r_keys, r_outs, r_saved)
             _run_model_capture(r_model, r_cfg, record_indices=True)
@@ -753,9 +811,15 @@ def run_draft_weighted_ridge_polish(
                 torch.cuda.empty_cache()
 
         # Stage shared metric matrices on dev ONCE after models are unloaded.
-        lm_head_dev = lm_head_w.to(device=dev, dtype=torch.float32) if lm_head_w is not None else None
-        sel_proj_dev = sel_proj_w.to(device=dev, dtype=torch.float32) if sel_proj_w is not None else None
-        final_norm_dev = final_norm_w.to(device=dev, dtype=torch.float32) if final_norm_w is not None else None
+        lm_head_dev = (
+            lm_head_w.to(device=dev, dtype=torch.float32) if lm_head_w is not None else None
+        )
+        sel_proj_dev = (
+            sel_proj_w.to(device=dev, dtype=torch.float32) if sel_proj_w is not None else None
+        )
+        final_norm_dev = (
+            final_norm_w.to(device=dev, dtype=torch.float32) if final_norm_w is not None else None
+        )
         del lm_head_w, sel_proj_w, final_norm_w
 
         # Solve closed-form subspace ridge per tensor on dev and patch ONLY accepted .svh tensors in place.
@@ -765,10 +829,22 @@ def run_draft_weighted_ridge_polish(
         softcap = float(getattr(r_cfg, "final_logit_softcapping", 0.0))
 
         n_w = int(weights.numel())
-        ctx_w_idx = torch.tensor([i for i in ctx_weight_indices if i < n_w], dtype=torch.long) if ctx_weight_indices else None
-        pred_w_idx = torch.tensor([i for i in pred_weight_indices if i < n_w], dtype=torch.long) if pred_weight_indices else None
-        ctx_weights = weights[ctx_w_idx] if (ctx_w_idx is not None and ctx_w_idx.numel() > 0) else weights
-        pred_weights = weights[pred_w_idx] if (pred_w_idx is not None and pred_w_idx.numel() > 0) else weights
+        ctx_w_idx = (
+            torch.tensor([i for i in ctx_weight_indices if i < n_w], dtype=torch.long)
+            if ctx_weight_indices
+            else None
+        )
+        pred_w_idx = (
+            torch.tensor([i for i in pred_weight_indices if i < n_w], dtype=torch.long)
+            if pred_weight_indices
+            else None
+        )
+        ctx_weights = (
+            weights[ctx_w_idx] if (ctx_w_idx is not None and ctx_w_idx.numel() > 0) else weights
+        )
+        pred_weights = (
+            weights[pred_w_idx] if (pred_w_idx is not None and pred_w_idx.numel() > 0) else weights
+        )
 
         # Precompute shard updates grouped by shard file (single fsync per shard).
         updates_by_shard: dict[Path, dict[str, torch.Tensor]] = {}
@@ -798,7 +874,9 @@ def run_draft_weighted_ridge_polish(
                     base_svh = f.get_tensor(svh_key).clone()
                 base_d = base_svh.to(device=dev)
 
-                is_final_resid = mk.startswith(final_layer_prefix) and mk.endswith((".o_proj", ".down_proj"))
+                is_final_resid = mk.startswith(final_layer_prefix) and mk.endswith(
+                    (".o_proj", ".down_proj")
+                )
                 if lm_head_dev is not None and hr_d.shape[-1] == lm_head_dev.shape[-1]:
                     new_svh_d, info = solve_subspace_draft_ridge(
                         hq_d,

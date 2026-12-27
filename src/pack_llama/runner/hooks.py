@@ -300,6 +300,7 @@ def quantize_with_pre_ldl_order(
     Never permute post-LDL factor L directly because L is lower-triangular with zero diagonal.
     Permuting H_r before block_ldl preserves exact objective invariance.
     """
+
     def _order(h_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return _fallback_hot_first_order(h_mat, slab_size=slab_size, block_size=block_size)
 
@@ -364,8 +365,7 @@ def install_pack_llama_hooks(
     refit_2hess_fn = _fallback_refit_scales_2hess
     balance_fn = _fallback_balance_su_sv
     eb_shared_fn = (
-        getattr(hessian_mod, "moe_eb_shared_hessian", None)
-        or _fallback_moe_eb_shared_hessian
+        getattr(hessian_mod, "moe_eb_shared_hessian", None) or _fallback_moe_eb_shared_hessian
     )
     eb_shared_fast_fn = getattr(hessian_mod, "moe_eb_shared_hessian_fast", None)
 
@@ -393,7 +393,11 @@ def install_pack_llama_hooks(
             saved.append((obj, attr, getattr(obj, attr)))
             setattr(obj, attr, new_fn)
 
-    if enable_slab_out_scales and hasattr(exl3_quant_mod, "sensitivity_out_scales"):
+    if (
+        enable_slab_out_scales
+        and exl3_quant_mod is not None
+        and hasattr(exl3_quant_mod, "sensitivity_out_scales")
+    ):
         orig_sens = exl3_quant_mod.sensitivity_out_scales
 
         def _pl_sensitivity_out_scales(
@@ -407,7 +411,7 @@ def install_pack_llama_hooks(
 
         _patch(exl3_quant_mod, "sensitivity_out_scales", _pl_sensitivity_out_scales)
 
-    if enable_salience_suh and hasattr(exl3_quant_mod, "regularize"):
+    if enable_salience_suh and exl3_quant_mod is not None and hasattr(exl3_quant_mod, "regularize"):
         orig_reg = exl3_quant_mod.regularize
 
         def _pl_regularize(
@@ -425,7 +429,12 @@ def install_pack_llama_hooks(
                 tls.out_hessian_diag = quant_args.get("out_hessian_diag")
                 tls.x_max_abs = quant_args.get("x_max_abs")
             su_in = su
-            if H_diag is not None and not q_fallback and weight.ndim == 2 and weight.shape[0] >= 128:
+            if (
+                H_diag is not None
+                and not q_fallback
+                and weight.ndim == 2
+                and weight.shape[0] >= 128
+            ):
                 hd = H_diag.reshape(-1)
                 if hd.numel() == weight.shape[0]:
                     sigma = torch.sqrt(
@@ -452,6 +461,7 @@ def install_pack_llama_hooks(
 
     if (
         enable_quadratic_moe_h
+        and exl3_linear_mod is not None
         and hasattr(exl3_linear_mod, "Linear")
         and hasattr(exl3_linear_mod.Linear, "capture_H")
     ):
@@ -482,7 +492,7 @@ def install_pack_llama_hooks(
 
         _patch(exl3_linear_mod.Linear, "capture_H", _pl_capture_H)
 
-    if hasattr(exl3_quant_mod, "prepare_H_out"):
+    if exl3_quant_mod is not None and hasattr(exl3_quant_mod, "prepare_H_out"):
         orig_prep_hout = exl3_quant_mod.prepare_H_out
 
         def _pl_prepare_H_out(
@@ -505,15 +515,19 @@ def install_pack_llama_hooks(
 
         _patch(exl3_quant_mod, "prepare_H_out", _pl_prepare_H_out)
 
-    if (enable_two_sided_refit or enable_fp16_gauge_balance) and hasattr(
-        exl3_quant_mod, "refit_scales"
+    if (
+        (enable_two_sided_refit or enable_fp16_gauge_balance)
+        and exl3_quant_mod is not None
+        and hasattr(exl3_quant_mod, "refit_scales")
     ):
         orig_refit = exl3_quant_mod.refit_scales
 
         def _clamp_su_overflow(su_t: torch.Tensor, x_max: Any) -> torch.Tensor:
             if not isinstance(x_max, torch.Tensor) or x_max.numel() != su_t.numel():
                 return su_t
-            lim = (16376.0 * 0.995) / x_max.detach().to(device=su_t.device, dtype=torch.float32).abs().clamp(min=1e-12).reshape(su_t.shape)
+            lim = (16376.0 * 0.995) / x_max.detach().to(
+                device=su_t.device, dtype=torch.float32
+            ).abs().clamp(min=1e-12).reshape(su_t.shape)
             return torch.clamp(su_t.to(torch.float32), min=-lim, max=lim).to(su_t.dtype)
 
         def _pl_refit_scales(
@@ -556,12 +570,14 @@ def install_pack_llama_hooks(
                     float(((H @ weight) * (weight @ ho_dev)).sum().item()),
                     1e-30,
                 )
-                e_b = float(
-                    ((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item()
-                ) / den_e
-                e_a = float(
-                    ((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item()
-                ) / den_e
+                e_b = (
+                    float(((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item())
+                    / den_e
+                )
+                e_a = (
+                    float(((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item())
+                    / den_e
+                )
                 return wq_new, su_f.view(su.shape), sv_f.view(sv.shape), e_b, e_a
 
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
@@ -696,7 +712,9 @@ def install_pack_llama_hooks(
                             if has_dup_slots and t_e.numel() > 1:
                                 uniq_t, inv_t = torch.unique_consecutive(t_e, return_inverse=True)
                                 if uniq_t.numel() != t_e.numel():
-                                    w_acc = torch.zeros(uniq_t.numel(), dtype=w_e.dtype, device=device)
+                                    w_acc = torch.zeros(
+                                        uniq_t.numel(), dtype=w_e.dtype, device=device
+                                    )
                                     w_acc.index_add_(0, inv_t, w_e)
                                     t_e, w_e = uniq_t, w_acc
                             x_e = x_cat.index_select(0, t_e)
@@ -733,7 +751,11 @@ def install_pack_llama_hooks(
 
         _patch(exl3_moe_aff_mod, "quantize_gate_up", _pl_quantize_gate_up)
 
-    if enable_hot_first and hasattr(exl3_quant_mod, "block_ldl") and hasattr(exl3_quant_mod, "ldlq"):
+    if (
+        enable_hot_first
+        and hasattr(exl3_quant_mod, "block_ldl")
+        and hasattr(exl3_quant_mod, "ldlq")
+    ):
         stats["hot_first_calls"] = 0
 
     try:

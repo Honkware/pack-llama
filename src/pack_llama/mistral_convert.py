@@ -38,7 +38,9 @@ def parse_hybrid_layer_pattern(pattern: str) -> list[dict[str, Any]]:
             if not blocks:
                 raise ValueError(f"FFN {ch!r} at sublayer {sublayer_idx} has no preceding mixer")
             if blocks[-1]["ffn_type"] != "none":
-                raise ValueError(f"Back-to-back FFNs at sublayer {sublayer_idx} in pattern {pattern!r}")
+                raise ValueError(
+                    f"Back-to-back FFNs at sublayer {sublayer_idx} in pattern {pattern!r}"
+                )
             blocks[-1]["ffn_type"] = "dense" if ch == "-" else "moe"
             blocks[-1]["ffn_sublayer_idx"] = sublayer_idx
         else:
@@ -135,7 +137,9 @@ def build_hf_nemochonk_config(params: dict[str, Any]) -> dict[str, Any]:
         "model_type": "nemochonk",
         "num_hidden_layers": n_blocks,
         "pad_token_id": 11,
-        "projector_hidden_act": "gelu_pytorch_tanh" if vis.get("projector_gelu_tanh_approximate", True) else "gelu",
+        "projector_hidden_act": "gelu_pytorch_tanh"
+        if vis.get("projector_gelu_tanh_approximate", True)
+        else "gelu",
         "spatial_merge_size": int(vis.get("spatial_merge_size", 2)),
         "text_config": text_cfg,
         "tie_word_embeddings": bool(params.get("tied_embeddings", False)),
@@ -378,7 +382,13 @@ def convert_mistral_nemochonk_to_hf(
     (dst / "config.json").write_text(json.dumps(hf_cfg, indent=2) + "\n", encoding="utf-8")
 
     # Copy tokenizer/license metadata files if present.
-    for fname in ("tekken.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "LICENSE.md"):
+    for fname in (
+        "tekken.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "LICENSE.md",
+    ):
         sp = src / fname
         if sp.is_file():
             shutil.copy2(sp, dst / fname)
@@ -397,7 +407,9 @@ def convert_mistral_nemochonk_to_hf(
     for idx, sh_name in enumerate(shards_sorted, start=1):
         out_name = f"model-{idx:05d}-of-{len(shards_sorted):05d}.safetensors"
         if log:
-            log(f"converting shard {idx}/{len(shards_sorted)}: {sh_name} -> {out_name} ({len(by_shard[sh_name])} tensors)")
+            log(
+                f"converting shard {idx}/{len(shards_sorted)}: {sh_name} -> {out_name} ({len(by_shard[sh_name])} tensors)"
+            )
         tensors_out: dict[str, Any] = {}
         with safe_open(str(src / sh_name), framework="pt", device="cpu") as f:
             for old_k in by_shard[sh_name]:
@@ -411,7 +423,9 @@ def convert_mistral_nemochonk_to_hf(
         "metadata": {"converted_by": "pack-llama mistral_convert", "packed_mxfp4": True},
         "weight_map": new_weight_map,
     }
-    (dst / "model.safetensors.index.json").write_text(json.dumps(idx_out, indent=2) + "\n", encoding="utf-8")
+    (dst / "model.safetensors.index.json").write_text(
+        json.dumps(idx_out, indent=2) + "\n", encoding="utf-8"
+    )
 
     return {
         "src_dir": str(src),

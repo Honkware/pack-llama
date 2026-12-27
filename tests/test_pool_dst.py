@@ -101,7 +101,9 @@ def test_seeded_dst_across_1_2_4_8_and_heterogeneous_rigs() -> None:
 
             tid = rng.choice(active_ids)
             if rng.random() < 0.3:
-                state, _ = step_pool(state, PoolEvent(kind="progress", task_id=tid, progress=0.5, now=t))
+                state, _ = step_pool(
+                    state, PoolEvent(kind="progress", task_id=tid, progress=0.5, now=t)
+                )
             else:
                 state, _ = step_pool(state, PoolEvent(kind="task_done", task_id=tid, now=t))
             _assert_pool_invariants(state)
@@ -160,4 +162,3 @@ def test_task_failed_drops_transitive_dependents() -> None:
     assert {"quant", "polish", "verify"}.issubset(state.failed)
     assert all(t.task_id == "other" for t in state.pending) or "other" in state.active
     assert "polish" not in state.active and "verify" not in state.active
-

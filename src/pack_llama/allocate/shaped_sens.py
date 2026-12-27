@@ -75,20 +75,20 @@ def _estimate_scalar_rfn_anchor(
 
 def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
     """Collect kernel-aligned quantization target groups under one exllamav3 module."""
-    from exllamav3.modules import Linear  # type: ignore[import-not-found]
+    from exllamav3.modules import Linear
 
     try:
-        from exllamav3.modules import Attention, SlidingAttention  # type: ignore[import-not-found]
+        from exllamav3.modules import Attention, SlidingAttention
     except Exception:
-        Attention = SlidingAttention = ()  # type: ignore[assignment,misc]
+        Attention = SlidingAttention = ()
     try:
-        from exllamav3.modules import GatedDeltaNet  # type: ignore[import-not-found]
+        from exllamav3.modules import GatedDeltaNet
     except Exception:
-        GatedDeltaNet = ()  # type: ignore[assignment,misc]
+        GatedDeltaNet = ()
     try:
-        from exllamav3.modules import BlockSparseMLP, GatedMLP  # type: ignore[import-not-found]
+        from exllamav3.modules import BlockSparseMLP, GatedMLP
     except Exception:
-        BlockSparseMLP = GatedMLP = ()  # type: ignore[assignment,misc]
+        BlockSparseMLP = GatedMLP = ()
 
     targets: list[tuple[str, list[Any], str]] = []
     grouped_ids: set[int] = set()
@@ -97,7 +97,9 @@ def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
         valid = [
             lin
             for lin in linears
-            if lin is not None and getattr(lin, "qmap", None) is not None and id(lin) not in grouped_ids
+            if lin is not None
+            and getattr(lin, "qmap", None) is not None
+            and id(lin) not in grouped_ids
         ]
         if len(valid) > 1:
             qbk = str(getattr(valid[0], "qbits_key", "bits"))
@@ -141,7 +143,11 @@ def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
             gates = list(getattr(m, "gates", []))
             ups = list(getattr(m, "ups", []))
             _add_group(m, "gate_up", gates + ups)
-        if isinstance(m, Linear) and getattr(m, "qmap", None) is not None and id(m) not in grouped_ids:
+        if (
+            isinstance(m, Linear)
+            and getattr(m, "qmap", None) is not None
+            and id(m) not in grouped_ids
+        ):
             targets.append((str(m.key), [m], str(getattr(m, "qbits_key", "bits"))))
         for ch in getattr(m, "modules", []):
             _walk(ch)
@@ -187,8 +193,8 @@ def measure_shaped_noise_sensitivities(
 
     import torch
     import torch.nn.functional as F
-    from exllamav3 import Config, Model  # type: ignore[import-not-found]
-    from exllamav3.modules.quant.exl3_lib.quantize import (  # type: ignore[import-not-found]
+    from exllamav3 import Config, Model
+    from exllamav3.modules.quant.exl3_lib.quantize import (
         finalize_capture_H,
         get_hadamard_dt,
     )
@@ -205,8 +211,10 @@ def measure_shaped_noise_sensitivities(
     def _norm_seqs(batches: Sequence[Any]) -> list[torch.Tensor]:
         out: list[torch.Tensor] = []
         for b in batches:
-            t = (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long)).detach().to(
-                dtype=torch.long, device="cpu"
+            t = (
+                (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long))
+                .detach()
+                .to(dtype=torch.long, device="cpu")
             )
             out.append(t if t.ndim == 2 else t.unsqueeze(0))
         return out
@@ -249,7 +257,10 @@ def measure_shaped_noise_sensitivities(
             and all(torch.is_tensor(s) for s in states)
             and len({tuple(s.shape) for s in states}) == 1
             and len({tuple(s.shape) for s in seqs}) == 1
-            and all(set(p.keys()).issubset({"input_ids", "layer_instance", "attn_mode"}) for p in params_rows)
+            and all(
+                set(p.keys()).issubset({"input_ids", "layer_instance", "attn_mode"})
+                for p in params_rows
+            )
         ):
             try:
                 base_p = dict(params_rows[0])
@@ -304,7 +315,9 @@ def measure_shaped_noise_sensitivities(
         return ht
 
     @torch.no_grad()
-    def _build_shaped_noise_crn(lin: Any, seed: int, L: Any, su: Any) -> tuple[Any | None, float, float, float]:
+    def _build_shaped_noise_crn(
+        lin: Any, seed: int, L: Any, su: Any
+    ) -> tuple[Any | None, float, float, float]:
         """Build a single CRN shaped noise tensor (when n <= cols_per_chunk) and exact LDLQ amplification."""
         w = lin.inner.weight
         k, n = w.shape
@@ -322,7 +335,9 @@ def measure_shaped_noise_sensitivities(
         col_scale.clamp_(min=1e-4)
 
         # Isotropic reference E[||su_col * col_scale * Z||_F^2] when L = I; sqrt(dw_sq / iso_sq) is exact LDLQ amp.
-        iso_sq = max(float(su_col.square().sum().item()) * float(col_scale.square().sum().item()), 1e-20)
+        iso_sq = max(
+            float(su_col.square().sum().item()) * float(col_scale.square().sum().item()), 1e-20
+        )
         cols_per_chunk = max(had_k, (1 << 26) // max(k, 1))
 
         if n <= cols_per_chunk:
@@ -412,7 +427,7 @@ def measure_shaped_noise_sensitivities(
         head_inner = getattr(head_mod, "inner", None)
         fast_w = getattr(head_inner, "weight", None)
         if (
-            torch.is_tensor(fast_w)
+            isinstance(fast_w, torch.Tensor)
             and fast_w.ndim == 2
             and getattr(head_inner, "bias", None) is None
             and float(getattr(head_mod, "post_scale", 1.0)) == 1.0
@@ -545,7 +560,7 @@ def measure_shaped_noise_sensitivities(
         return tot_kl / max(tot_tok, 1)
 
     has_sep_cal = cal_batches is not None
-    eval_params = [{} for _ in eval_seqs]
+    eval_params: list[dict[str, Any]] = [{} for _ in eval_seqs]
     eval_cur: list[Any] = [s for s in eval_seqs]
     targets_by_step: dict[int, list[tuple[str, list[Any], str]]] = {}
     teacher_h: list[Any] = []
@@ -568,11 +583,23 @@ def measure_shaped_noise_sensitivities(
                         use_fast_head_kl = _head_fast_spec(mod) is not None
                         if not use_fast_head_kl:
                             teacher_logits = _run_rows(
-                                mod, inst, eval_cur, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                                mod,
+                                inst,
+                                eval_cur,
+                                eval_params,
+                                eval_seqs,
+                                step_idx=step_idx,
+                                keep_on_dev=False,
                             )
                     else:
                         eval_cur = _run_rows(
-                            mod, inst, eval_cur, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                            mod,
+                            inst,
+                            eval_cur,
+                            eval_params,
+                            eval_seqs,
+                            step_idx=step_idx,
+                            keep_on_dev=False,
                         )
                 finally:
                     _release_if_transient_primary(step_idx, mod)
@@ -582,9 +609,11 @@ def measure_shaped_noise_sensitivities(
 
         # Helper to propagate a wave of perturbed branch states from start_step..logit_idx -> mean KL.
         # Keeps branch states on GPU when VRAM allows and streams chunked KL directly at logit_idx.
-        def _eval_wave_kls(start_step: int, branch_states: list[list[Any]], dev: torch.device) -> list[float]:
+        def _eval_wave_kls(
+            start_step: int, branch_states: list[list[Any]], dev: torch.device
+        ) -> list[float]:
             cur = branch_states
-            b_params = [[{} for _ in eval_seqs] for _ in cur]
+            b_params: list[list[dict[str, Any]]] = [[{} for _ in eval_seqs] for _ in cur]
             use_primary = dev == primary_dev
             m_cfg = cfg if use_primary else Config.from_directory(str(ref_dir))
             m_local = model if use_primary else Model.from_config(m_cfg)
@@ -606,13 +635,24 @@ def measure_shaped_noise_sensitivities(
                                 w_head, pre_sc, sc_val = fw_spec
                                 for bi in range(len(cur)):
                                     kls[bi] = _branch_kl_from_hidden(
-                                        cur[bi], w_head, w_head, pre_scale=pre_sc, softcap=sc_val, dev=dev
+                                        cur[bi],
+                                        w_head,
+                                        w_head,
+                                        pre_scale=pre_sc,
+                                        softcap=sc_val,
+                                        dev=dev,
                                     )
                                     cur[bi] = []
                             else:
                                 for bi in range(len(cur)):
                                     logits_bi = _run_rows(
-                                        mod, inst, cur[bi], b_params[bi], eval_seqs, step_idx=si, keep_on_dev=False
+                                        mod,
+                                        inst,
+                                        cur[bi],
+                                        b_params[bi],
+                                        eval_seqs,
+                                        step_idx=si,
+                                        keep_on_dev=False,
                                     )
                                     kls[bi] = _branch_kl_from_logits(logits_bi, dev=dev)
                                     cur[bi] = []
@@ -621,7 +661,13 @@ def measure_shaped_noise_sensitivities(
                             keep_gpu = _gpu_has_headroom(dev)
                             for bi in range(len(cur)):
                                 cur[bi] = _run_rows(
-                                    mod, inst, cur[bi], b_params[bi], eval_seqs, step_idx=si, keep_on_dev=keep_gpu
+                                    mod,
+                                    inst,
+                                    cur[bi],
+                                    b_params[bi],
+                                    eval_seqs,
+                                    step_idx=si,
+                                    keep_on_dev=keep_gpu,
                                 )
                     finally:
                         if use_primary:
@@ -645,17 +691,29 @@ def measure_shaped_noise_sensitivities(
             if step_idx > max_target_step:
                 break
             mod, inst = _unpack_step(steps[step_idx])
-            tlist = targets_by_step.pop(step_idx, None)
+            tlist = targets_by_step.pop(step_idx, [])
             if not tlist:
                 _ensure_loaded_primary(step_idx, mod)
                 try:
                     with torch.no_grad():
                         eval_cur = _run_rows(
-                            mod, inst, eval_cur, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                            mod,
+                            inst,
+                            eval_cur,
+                            eval_params,
+                            eval_seqs,
+                            step_idx=step_idx,
+                            keep_on_dev=False,
                         )
                         if has_sep_cal and step_idx < max_target_step:
                             cap_cur = _run_rows(
-                                mod, inst, cap_cur, cap_params, cap_seqs, step_idx=step_idx, keep_on_dev=False
+                                mod,
+                                inst,
+                                cap_cur,
+                                cap_params,
+                                cap_seqs,
+                                step_idx=step_idx,
+                                keep_on_dev=False,
                             )
                 finally:
                     _release_if_transient_primary(step_idx, mod)
@@ -668,7 +726,9 @@ def measure_shaped_noise_sensitivities(
             _ensure_loaded_primary(step_idx, mod)
             branch_meta: list[dict[str, Any]] = []
             branch_states: list[list[Any]] = []
-            direct_head_kls: list[float] | None = [] if (step_idx == logit_idx and use_fast_head_kl) else None
+            direct_head_kls: list[float] | None = (
+                [] if (step_idx == logit_idx and use_fast_head_kl) else None
+            )
             try:
                 uniq_linears = []
                 seen_ids: set[int] = set()
@@ -688,7 +748,9 @@ def measure_shaped_noise_sensitivities(
                         y_c = mod.forward(x_c, p_r)
                         p_r.pop("capture", None)
                         if has_sep_cal:
-                            cap_cur[r] = _to_cpu_state(y_c) if (step_idx < max_target_step) else None
+                            cap_cur[r] = (
+                                _to_cpu_state(y_c) if (step_idx < max_target_step) else None
+                            )
                         elif step_idx < max_target_step:
                             next_eval.append(_to_cpu_state(y_c))
                         del x_c, y_c
@@ -711,7 +773,11 @@ def measure_shaped_noise_sensitivities(
                 for lin in uniq_linears:
                     k_dim = int(lin.inner.weight.shape[0])
                     qmap_val = getattr(lin, "qmap", None)
-                    if qmap_val is not None and k_dim % had_k == 0 and str(qmap_val) in factors_by_qmap:
+                    if (
+                        qmap_val is not None
+                        and k_dim % had_k == 0
+                        and str(qmap_val) in factors_by_qmap
+                    ):
                         L_mat, su_vec = factors_by_qmap[str(qmap_val)]
                         factors[id(lin)] = (
                             L_mat.to(lin.inner.weight.device),
@@ -721,9 +787,7 @@ def measure_shaped_noise_sensitivities(
 
                 # Perturb each target at 2 octaves anchored to its scalar crest RFN
                 keep_branch_gpu = (
-                    step_idx != logit_idx
-                    and len(dev_idxs) < 2
-                    and _gpu_has_headroom(primary_dev)
+                    step_idx != logit_idx and len(dev_idxs) < 2 and _gpu_has_headroom(primary_dev)
                 )
                 head_spec = _head_fast_spec(mod) if direct_head_kls is not None else None
                 with torch.no_grad():
@@ -746,7 +810,9 @@ def measure_shaped_noise_sensitivities(
                             )
                             if fid in factors:
                                 L_mat, su_vec = factors[fid]
-                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(lin, seed, L_mat, su_vec)
+                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(
+                                    lin, seed, L_mat, su_vec
+                                )
                                 m_anchor = min(max(base_anchor * ldlq_amp, 0.04), 0.45)
                                 member_specs.append(
                                     {
@@ -766,7 +832,9 @@ def measure_shaped_noise_sensitivities(
                                 w_sq_m = max(float(sw.float().square().sum().item()), 1e-20)
                                 gen_u = torch.Generator(device=sw.device)
                                 gen_u.manual_seed(seed)
-                                x_u = torch.randn(sw.shape, generator=gen_u, device=sw.device, dtype=torch.float32)
+                                x_u = torch.randn(
+                                    sw.shape, generator=gen_u, device=sw.device, dtype=torch.float32
+                                )
                                 dw_sq = max(float(x_u.square().sum().item()), 1e-20)
                                 m_anchor = min(max(base_anchor, 0.04), 0.45)
                                 member_specs.append(
@@ -786,7 +854,9 @@ def measure_shaped_noise_sensitivities(
                             anchor_w_sq_sum += w_sq_m
                             anchor_err_sq_sum += w_sq_m * (m_anchor**2)
 
-                        group_anchor_rfn = math.sqrt(anchor_err_sq_sum / max(anchor_w_sq_sum, 1e-20))
+                        group_anchor_rfn = math.sqrt(
+                            anchor_err_sq_sum / max(anchor_w_sq_sum, 1e-20)
+                        )
                         lo_ratio = lo_val / max(hi_val, 1e-12)
                         t_levels: list[dict[str, Any]] = []
                         try:
@@ -813,15 +883,24 @@ def measure_shaped_noise_sensitivities(
                                     else:
                                         shaped_ok = False
                                         wn = math.sqrt(spec["w_sq"])
-                                        sc_u = m_rfn * math.sqrt(spec["w_sq"] / max(spec["dw_sq"], 1e-20))
-                                        lin.inner.weight.copy_((sw.float() + spec["x_crn"] * sc_u).to(sw.dtype))
+                                        sc_u = m_rfn * math.sqrt(
+                                            spec["w_sq"] / max(spec["dw_sq"], 1e-20)
+                                        )
+                                        lin.inner.weight.copy_(
+                                            (sw.float() + spec["x_crn"] * sc_u).to(sw.dtype)
+                                        )
                                         r_act = float(
-                                            (lin.inner.weight.float() - sw.float()).norm().item() / max(wn, 1e-20)
+                                            (lin.inner.weight.float() - sw.float()).norm().item()
+                                            / max(wn, 1e-20)
                                         )
                                     err_sq += (r_act * wn) ** 2
                                     w_sq += wn**2
 
-                                if direct_head_kls is not None and head_spec is not None and len(member_specs) == 1:
+                                if (
+                                    direct_head_kls is not None
+                                    and head_spec is not None
+                                    and len(member_specs) == 1
+                                ):
                                     _w_cur, pre_sc, sc_val = head_spec
                                     kl_direct = _branch_kl_from_hidden(
                                         in_eval,
@@ -833,7 +912,7 @@ def measure_shaped_noise_sensitivities(
                                     )
                                     direct_head_kls.append(kl_direct)
                                 else:
-                                    p_eval_rows = [{} for _ in eval_seqs]
+                                    p_eval_rows: list[dict[str, Any]] = [{} for _ in eval_seqs]
                                     out_b = _run_rows(
                                         mod,
                                         inst,
@@ -880,7 +959,13 @@ def measure_shaped_noise_sensitivities(
                     if has_sep_cal:
                         with torch.no_grad():
                             eval_cur = _run_rows(
-                                mod, inst, in_eval, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                                mod,
+                                inst,
+                                in_eval,
+                                eval_params,
+                                eval_seqs,
+                                step_idx=step_idx,
+                                keep_on_dev=False,
                             )
                     else:
                         eval_cur = next_eval
@@ -902,7 +987,9 @@ def measure_shaped_noise_sensitivities(
                     for bi, states in enumerate(branch_states):
                         ei = bi // 2
                         li = bi % 2
-                        branch_meta[ei]["levels"][li]["kld"] = _branch_kl_from_logits(states, dev=primary_dev)
+                        branch_meta[ei]["levels"][li]["kld"] = _branch_kl_from_logits(
+                            states, dev=primary_dev
+                        )
             else:
                 has_cpu_heavy_tail = any(
                     _is_cpu_heavy(_unpack_step(steps[si])[0])
@@ -1008,7 +1095,7 @@ def _get_exl3_linear_weight(lin: Any) -> Any | None:
             w = inner.weight
     if w is None and torch.is_tensor(getattr(lin, "weight", None)):
         w = lin.weight
-    if not torch.is_tensor(w) or w.ndim != 2:
+    if not isinstance(w, torch.Tensor) or w.ndim != 2:
         return None
     in_f = int(lin.in_features)
     out_f = int(lin.out_features)
@@ -1139,7 +1226,7 @@ def _norm_weight_vec(norm_mod: Any, dev: Any) -> Any | None:
     if norm_mod is None:
         return None
     w = getattr(norm_mod, "weight", None)
-    if not torch.is_tensor(w):
+    if not isinstance(w, torch.Tensor):
         return None
     wf = w.detach().to(device=dev, dtype=torch.float32).reshape(-1)
     cb = float(getattr(norm_mod, "constant_bias", 0.0) or 0.0)
@@ -1162,7 +1249,9 @@ def _apply_norm_2d(norm_mod: Any, x_2d: Any) -> tuple[Any, Any | None]:
     mean_inv_rms_sq = float(inv_rms_sq.mean().item())
     if wf is not None and wf.numel() == xf.shape[-1]:
         return x_hat * wf.unsqueeze(0), (wf * wf) * mean_inv_rms_sq
-    return x_hat, torch.full((xf.shape[-1],), mean_inv_rms_sq, dtype=torch.float32, device=xf.device)
+    return x_hat, torch.full(
+        (xf.shape[-1],), mean_inv_rms_sq, dtype=torch.float32, device=xf.device
+    )
 
 
 def _compute_exact_logit_fisher_diag(
@@ -1190,7 +1279,11 @@ def _compute_exact_logit_fisher_diag(
     post_scale = float(getattr(head_mod, "post_scale", 1.0) or 1.0)
     softcap = float(getattr(head_mod, "softcap", 0.0) or 0.0)
     bias = getattr(getattr(head_mod, "inner", None), "bias", getattr(head_mod, "bias", None))
-    bias_f = bias.detach().to(device=dev, dtype=torch.float32).reshape(1, -1) if torch.is_tensor(bias) else None
+    bias_f = (
+        bias.detach().to(device=dev, dtype=torch.float32).reshape(1, -1)
+        if isinstance(bias, torch.Tensor)
+        else None
+    )
 
     g_h = torch.zeros((d_in,), dtype=torch.float32, device=dev)
     g_z = torch.zeros((vocab,), dtype=torch.float32, device=dev)
@@ -1296,8 +1389,10 @@ def measure_hout_diag_exl3_native(
 
     eval_seqs: list[Any] = []
     for b in input_batches:
-        t = (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long)).detach().to(
-            dtype=torch.long, device="cpu"
+        t = (
+            (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long))
+            .detach()
+            .to(dtype=torch.long, device="cpu")
         )
         eval_seqs.append(t if t.ndim == 2 else t.unsqueeze(0))
 
@@ -1308,7 +1403,7 @@ def measure_hout_diag_exl3_native(
         else:
             cfg, model = None, built
     else:
-        from exllamav3 import Config, Model  # type: ignore[import-not-found]
+        from exllamav3 import Config, Model
 
         cfg = Config.from_directory(str(ref_dir))
         model = Model.from_config(cfg)
@@ -1330,7 +1425,11 @@ def measure_hout_diag_exl3_native(
             cfg.stc.close()
 
     def _clone_state(st: Any) -> Any:
-        return st.detach().to("cpu").clone() if torch.is_tensor(st) else _move_tensor_tree(st, "cpu", clone=True)
+        return (
+            st.detach().to("cpu").clone()
+            if torch.is_tensor(st)
+            else _move_tensor_tree(st, "cpu", clone=True)
+        )
 
     def _is_excluded(key: str) -> bool:
         return any(sub in key for sub in exclude_substrings)
@@ -1379,7 +1478,7 @@ def measure_hout_diag_exl3_native(
         return out
 
     # Pass 1: clean layer-streamed forward saving lightweight CPU inputs per step and exact logit Fisher at logit_idx.
-    eval_params = [{} for _ in eval_seqs]
+    eval_params: list[dict[str, Any]] = [{} for _ in eval_seqs]
     cur: list[Any] = [s for s in eval_seqs]
     inputs_by_step: dict[int, list[Any]] = {}
     g_h_norm: Any | None = None
@@ -1403,7 +1502,11 @@ def measure_hout_diag_exl3_native(
                         p_r["layer_instance"] = inst
                         if dev.type == "cuda":
                             p_r.setdefault("attn_mode", "flash_attn_nc")
-                        x_in = mod.prepare_for_device(_clone_state(cur[r]), p_r) if hasattr(mod, "prepare_for_device") else _clone_state(cur[r]).to(dev)
+                        x_in = (
+                            mod.prepare_for_device(_clone_state(cur[r]), p_r)
+                            if hasattr(mod, "prepare_for_device")
+                            else _clone_state(cur[r]).to(dev)
+                        )
                         y_out = mod.forward(x_in, p_r)
                         nxt.append(_clone_state(y_out))
                         del x_in
@@ -1471,7 +1574,11 @@ def measure_hout_diag_exl3_native(
         act_fn = str(getattr(mlp, "activation_fn", "silu"))
         act_limit = getattr(mlp, "act_limit", None)
         g_in_total = torch.zeros_like(g_out_res)
-        x_e = float(x_mlp_2d.square().mean().item()) if x_mlp_2d is not None and x_mlp_2d.numel() > 0 else 1.0
+        x_e = (
+            float(x_mlp_2d.square().mean().item())
+            if x_mlp_2d is not None and x_mlp_2d.numel() > 0
+            else 1.0
+        )
 
         n_slices = max(len(downs), len(ups), len(gates))
         for si in range(n_slices):
@@ -1487,8 +1594,14 @@ def measure_hout_diag_exl3_native(
                     g_act = _pullback_linear_diag(w_d.to(dev), g_out_res)
                     del w_d
             if g_act is None:
-                dim_act = int(up.out_features) if up is not None else (int(gate.out_features) if gate is not None else int(g_out_res.numel()))
-                g_act = torch.full((dim_act,), float(g_out_res.mean().item()), dtype=torch.float32, device=dev)
+                dim_act = (
+                    int(up.out_features)
+                    if up is not None
+                    else (int(gate.out_features) if gate is not None else int(g_out_res.numel()))
+                )
+                g_act = torch.full(
+                    (dim_act,), float(g_out_res.mean().item()), dtype=torch.float32, device=dev
+                )
 
             mult_up = None
             mult_gate = None
@@ -1519,14 +1632,18 @@ def measure_hout_diag_exl3_native(
                 return mf.clamp(min=max(med * 0.05, 1e-6))
 
             if up is not None:
-                g_up = _match_vector_len(g_act, int(up.out_features)).to(dev) * _floor_mult(mult_up, int(up.out_features))
+                g_up = _match_vector_len(g_act, int(up.out_features)).to(dev) * _floor_mult(
+                    mult_up, int(up.out_features)
+                )
                 _record_linear(up, g_up, x_energy=x_e)
                 w_u = _get_exl3_linear_weight(up)
                 if w_u is not None and int(w_u.shape[0]) == int(g_in_total.numel()):
                     g_in_total += _pullback_linear_diag(w_u.to(dev), g_up)
                     del w_u
             if gate is not None:
-                g_gate = _match_vector_len(g_act, int(gate.out_features)).to(dev) * _floor_mult(mult_gate, int(gate.out_features))
+                g_gate = _match_vector_len(g_act, int(gate.out_features)).to(dev) * _floor_mult(
+                    mult_gate, int(gate.out_features)
+                )
                 _record_linear(gate, g_gate, x_energy=x_e)
                 w_g = _get_exl3_linear_weight(gate)
                 if w_g is not None and int(w_g.shape[0]) == int(g_in_total.numel()):
@@ -1535,7 +1652,9 @@ def measure_hout_diag_exl3_native(
 
         return g_in_total
 
-    def _process_moe_mlp(mlp: Any, g_out_res: Any, x_mlp_2d: Any | None, x_alt_2d: Any | None) -> Any:
+    def _process_moe_mlp(
+        mlp: Any, g_out_res: Any, x_mlp_2d: Any | None, x_alt_2d: Any | None
+    ) -> Any:
         g_in_total = torch.zeros_like(g_out_res)
 
         # Shared experts (if present) output directly to residual.
@@ -1544,14 +1663,18 @@ def measure_hout_diag_exl3_native(
             g_in_total += _process_dense_mlp(shared, g_out_res, x_mlp_2d)
 
         x_moe = x_alt_2d if x_alt_2d is not None else x_mlp_2d
-        x_e = float(x_moe.square().mean().item()) if x_moe is not None and x_moe.numel() > 0 else 1.0
+        x_e = (
+            float(x_moe.square().mean().item()) if x_moe is not None and x_moe.numel() > 0 else 1.0
+        )
 
         # Latent output projection (e.g. NemoChonk routed_expert_up_proj: [latent, hidden]).
         latent_out = getattr(mlp, "latent_out", None)
         if latent_out is not None and _is_exl3_linear_like(latent_out):
             _record_linear(latent_out, g_out_res, x_energy=x_e)
             w_lo = _get_exl3_linear_weight(latent_out)
-            g_exp_out = _pullback_linear_diag(w_lo.to(dev), g_out_res) if w_lo is not None else g_out_res
+            g_exp_out = (
+                _pullback_linear_diag(w_lo.to(dev), g_out_res) if w_lo is not None else g_out_res
+            )
             del w_lo
         else:
             g_exp_out = g_out_res
@@ -1583,7 +1706,11 @@ def measure_hout_diag_exl3_native(
         router = getattr(mlp, "gate", None)
         if x_moe is not None and x_moe.numel() > 0 and router is not None:
             w_r = _get_exl3_linear_weight(router)
-            if w_r is not None and int(w_r.shape[0]) == int(x_moe.shape[-1]) and int(w_r.shape[1]) >= num_exp:
+            if (
+                w_r is not None
+                and int(w_r.shape[0]) == int(x_moe.shape[-1])
+                and int(w_r.shape[1]) >= num_exp
+            ):
                 r_logits = x_moe @ w_r[:, :num_exp].to(dev).float()
                 k_top = max(1, min(int(getattr(mlp, "num_experts_per_tok", 1) or 1), num_exp))
                 topk_idx = torch.topk(r_logits, k=k_top, dim=-1).indices
@@ -1612,7 +1739,9 @@ def measure_hout_diag_exl3_native(
                         u_gate = xe @ w_ge.to(dev).float()
                         val_sq, deriv_sq = _act_and_deriv_sq(u_gate, act_fn, act_limit)
                         active_mult_up[e_id] = val_sq.mean(dim=0).detach().cpu()
-                        active_mult_gate[e_id] = (deriv_sq * u_up.square()).mean(dim=0).detach().cpu()
+                        active_mult_gate[e_id] = (
+                            (deriv_sq * u_up.square()).mean(dim=0).detach().cpu()
+                        )
                         del u_gate, val_sq, deriv_sq, w_ge
                 else:
                     _, deriv_sq = _act_and_deriv_sq(u_up, act_fn, act_limit)
@@ -1631,7 +1760,9 @@ def measure_hout_diag_exl3_native(
             else None
         )
 
-        exp_in_dim = int(ups[0].in_features) if ups and ups[0] is not None else int(g_out_res.numel())
+        exp_in_dim = (
+            int(ups[0].in_features) if ups and ups[0] is not None else int(g_out_res.numel())
+        )
         g_exp_in_acc = torch.zeros((exp_in_dim,), dtype=torch.float32, device=dev)
         shared_down_cache: dict[int, tuple[Any, Path | None]] = {}
 
@@ -1677,7 +1808,9 @@ def measure_hout_diag_exl3_native(
                     mf = _match_vector_len(m_u, int(up_e.out_features)).to(dev)
                     pos = mf[torch.isfinite(mf) & (mf > 0.0)]
                     med = float(torch.median(pos).item()) if pos.numel() > 0 else 1.0
-                    g_up_e = _match_vector_len(g_interm, int(up_e.out_features)).to(dev) * mf.clamp(min=max(med * 0.05, 1e-6))
+                    g_up_e = _match_vector_len(g_interm, int(up_e.out_features)).to(dev) * mf.clamp(
+                        min=max(med * 0.05, 1e-6)
+                    )
                 else:
                     g_up_e = _match_vector_len(g_interm, int(up_e.out_features)).to(dev)
                 _record_linear(up_e, g_up_e, x_energy=x_e)
@@ -1692,7 +1825,9 @@ def measure_hout_diag_exl3_native(
                     mf = _match_vector_len(m_g, int(gate_e.out_features)).to(dev)
                     pos = mf[torch.isfinite(mf) & (mf > 0.0)]
                     med = float(torch.median(pos).item()) if pos.numel() > 0 else 1.0
-                    g_gate_e = _match_vector_len(g_interm, int(gate_e.out_features)).to(dev) * mf.clamp(min=max(med * 0.05, 1e-6))
+                    g_gate_e = _match_vector_len(g_interm, int(gate_e.out_features)).to(
+                        dev
+                    ) * mf.clamp(min=max(med * 0.05, 1e-6))
                 else:
                     g_gate_e = _match_vector_len(g_interm, int(gate_e.out_features)).to(dev)
                 _record_linear(gate_e, g_gate_e, x_energy=x_e)
@@ -1704,7 +1839,11 @@ def measure_hout_diag_exl3_native(
         g_exp_in_mean = g_exp_in_acc / float(max(num_exp, 1))
         if latent_in is not None and _is_exl3_linear_like(latent_in):
             w_ln = _norm_weight_vec(lat_norm, dev)
-            g_lat_in = g_exp_in_mean * (w_ln * w_ln) if (w_ln is not None and w_ln.numel() == g_exp_in_mean.numel()) else g_exp_in_mean
+            g_lat_in = (
+                g_exp_in_mean * (w_ln * w_ln)
+                if (w_ln is not None and w_ln.numel() == g_exp_in_mean.numel())
+                else g_exp_in_mean
+            )
             _record_linear(latent_in, g_lat_in, x_energy=x_e)
             w_li = _get_exl3_linear_weight(latent_in)
             if w_li is not None and int(w_li.shape[0]) == int(g_in_total.numel()):
@@ -1717,7 +1856,11 @@ def measure_hout_diag_exl3_native(
 
     def _process_attn_or_mixer(attn: Any, g_out_res: Any, x_attn_2d: Any | None) -> Any:
         g_in_total = torch.zeros_like(g_out_res)
-        x_e = float(x_attn_2d.square().mean().item()) if x_attn_2d is not None and x_attn_2d.numel() > 0 else 1.0
+        x_e = (
+            float(x_attn_2d.square().mean().item())
+            if x_attn_2d is not None and x_attn_2d.numel() > 0
+            else 1.0
+        )
 
         o_proj = getattr(attn, "o_proj", None)
         g_inner = None
@@ -1769,7 +1912,9 @@ def measure_hout_diag_exl3_native(
 
         # Determine head geometry for V / Q / K projection pullbacks.
         num_q_heads = int(getattr(attn, "num_q_heads", getattr(attn, "num_v_heads", 0)) or 0)
-        num_kv_heads = int(getattr(attn, "num_kv_heads", getattr(attn, "num_k_heads", num_q_heads)) or 0)
+        num_kv_heads = int(
+            getattr(attn, "num_kv_heads", getattr(attn, "num_k_heads", num_q_heads)) or 0
+        )
         head_dim = int(getattr(attn, "head_dim", getattr(attn, "v_head_dim", 0)) or 0)
         k_head_dim = int(getattr(attn, "k_head_dim", head_dim) or head_dim)
         if num_q_heads <= 0 or head_dim <= 0 or num_q_heads * head_dim != int(g_inner.numel()):
@@ -1784,12 +1929,20 @@ def measure_hout_diag_exl3_native(
             v_out = int(v_proj.out_features)
             if v_out == int(g_inner.numel()):
                 g_v_vec = g_inner
-            elif num_kv_heads > 0 and num_q_heads % num_kv_heads == 0 and num_kv_heads * head_dim == v_out:
+            elif (
+                num_kv_heads > 0
+                and num_q_heads % num_kv_heads == 0
+                and num_kv_heads * head_dim == v_out
+            ):
                 gqa = num_q_heads // num_kv_heads
                 g_v_vec = g_inner.view(num_kv_heads, gqa, head_dim).sum(dim=1).reshape(v_out)
             elif v_out % int(g_inner.numel()) == 0:
                 mult = v_out // int(g_inner.numel())
-                g_v_vec = g_inner.view(num_q_heads, 1, head_dim).expand(num_q_heads, mult, head_dim).reshape(v_out)
+                g_v_vec = (
+                    g_inner.view(num_q_heads, 1, head_dim)
+                    .expand(num_q_heads, mult, head_dim)
+                    .reshape(v_out)
+                )
             else:
                 g_v_vec = _match_vector_len(g_inner, v_out).to(dev)
             _record_linear(v_proj, g_v_vec, x_energy=x_e)
@@ -1804,7 +1957,11 @@ def measure_hout_diag_exl3_native(
             w = _get_exl3_linear_weight(lin)
             if w is None:
                 return None
-            if x_attn_2d is not None and x_attn_2d.numel() > 0 and int(w.shape[0]) == int(x_attn_2d.shape[-1]):
+            if (
+                x_attn_2d is not None
+                and x_attn_2d.numel() > 0
+                and int(w.shape[0]) == int(x_attn_2d.shape[-1])
+            ):
                 y = x_attn_2d @ w.to(dev).float()
                 e = y.square().mean(dim=0)
                 del y
@@ -1823,12 +1980,23 @@ def measure_hout_diag_exl3_native(
             if q_out % num_q_heads == 0:
                 q_hd = q_out // num_q_heads
                 g_q = head_sens.unsqueeze(1).expand(num_q_heads, q_hd).reshape(q_out)
-                if k_e is not None and num_kv_heads > 0 and num_q_heads % num_kv_heads == 0 and int(k_e.numel()) == num_kv_heads * q_hd:
+                if (
+                    k_e is not None
+                    and num_kv_heads > 0
+                    and num_q_heads % num_kv_heads == 0
+                    and int(k_e.numel()) == num_kv_heads * q_hd
+                ):
                     gqa = num_q_heads // num_kv_heads
-                    k_exp = k_e.view(num_kv_heads, 1, q_hd).expand(num_kv_heads, gqa, q_hd).reshape(q_out)
+                    k_exp = (
+                        k_e.view(num_kv_heads, 1, q_hd)
+                        .expand(num_kv_heads, gqa, q_hd)
+                        .reshape(q_out)
+                    )
                     g_q = g_q * k_exp
             else:
-                g_q = torch.full((q_out,), float(head_sens.mean().item()), dtype=torch.float32, device=dev)
+                g_q = torch.full(
+                    (q_out,), float(head_sens.mean().item()), dtype=torch.float32, device=dev
+                )
             _record_linear(q_proj, g_q, x_energy=x_e)
             w_q = _get_exl3_linear_weight(q_proj)
             if w_q is not None and int(w_q.shape[0]) == int(g_in_total.numel()):
@@ -1844,11 +2012,22 @@ def measure_hout_diag_exl3_native(
             if int(kv_sens.numel()) > 0 and k_out % int(kv_sens.numel()) == 0:
                 k_hd = k_out // int(kv_sens.numel())
                 g_k = kv_sens.unsqueeze(1).expand(int(kv_sens.numel()), k_hd).reshape(k_out)
-                if q_e is not None and num_kv_heads > 0 and num_q_heads % num_kv_heads == 0 and int(q_e.numel()) == num_q_heads * k_hd:
-                    q_grp = q_e.view(num_kv_heads, num_q_heads // num_kv_heads, k_hd).mean(dim=1).reshape(k_out)
+                if (
+                    q_e is not None
+                    and num_kv_heads > 0
+                    and num_q_heads % num_kv_heads == 0
+                    and int(q_e.numel()) == num_q_heads * k_hd
+                ):
+                    q_grp = (
+                        q_e.view(num_kv_heads, num_q_heads // num_kv_heads, k_hd)
+                        .mean(dim=1)
+                        .reshape(k_out)
+                    )
                     g_k = g_k * q_grp
             else:
-                g_k = torch.full((k_out,), float(head_sens.mean().item()), dtype=torch.float32, device=dev)
+                g_k = torch.full(
+                    (k_out,), float(head_sens.mean().item()), dtype=torch.float32, device=dev
+                )
             _record_linear(k_proj, g_k, x_energy=x_e)
             w_k = _get_exl3_linear_weight(k_proj)
             if w_k is not None and int(w_k.shape[0]) == int(g_in_total.numel()):
@@ -1877,7 +2056,11 @@ def measure_hout_diag_exl3_native(
                         g_inner,
                         g_inner,
                     ]
-                g_f = torch.cat(parts_f, dim=0) if parts_f else _match_vector_len(g_inner, f_out).to(dev)
+                g_f = (
+                    torch.cat(parts_f, dim=0)
+                    if parts_f
+                    else _match_vector_len(g_inner, f_out).to(dev)
+                )
                 _record_linear(fused, g_f, x_energy=x_e)
                 w_f = _get_exl3_linear_weight(fused)
                 if w_f is not None and int(w_f.shape[0]) == int(g_in_total.numel()):
@@ -1958,14 +2141,20 @@ def measure_hout_diag_exl3_native(
                     if w_ap is not None and w_ap.numel() == g_attn_out.numel():
                         g_attn_out = g_attn_out * (w_ap * w_ap)
 
-                    x_attn_2d, j_attn_norm = _apply_norm_2d(getattr(mod, "attn_norm", None), x_step_2d)
+                    x_attn_2d, j_attn_norm = _apply_norm_2d(
+                        getattr(mod, "attn_norm", None), x_step_2d
+                    )
                     g_in_attn = _process_attn_or_mixer(attn, g_attn_out, x_attn_2d)
                     if j_attn_norm is not None and j_attn_norm.numel() == g_in_attn.numel():
                         g_in_attn = g_in_attn * j_attn_norm
                     g_branch += g_in_attn
 
                 # Generic sweep for any remaining quantizable Linear (e.g. DSAIndexer, MLA, custom heads)
-                x_e_step = float(x_step_2d.square().mean().item()) if x_step_2d is not None and x_step_2d.numel() > 0 else 1.0
+                x_e_step = (
+                    float(x_step_2d.square().mean().item())
+                    if x_step_2d is not None and x_step_2d.numel() > 0
+                    else 1.0
+                )
                 for lin in sub_linears:
                     lkey = str(getattr(lin, "key", ""))
                     if not lkey or lkey in recorded_keys or _is_excluded(lkey):
@@ -1983,7 +2172,12 @@ def measure_hout_diag_exl3_native(
                             g_lin = (col_e / mean_ce) * float(g_dev.mean().item())
                             del w_l
                         else:
-                            g_lin = torch.full((out_f,), float(g_dev.mean().item()), dtype=torch.float32, device=dev)
+                            g_lin = torch.full(
+                                (out_f,),
+                                float(g_dev.mean().item()),
+                                dtype=torch.float32,
+                                device=dev,
+                            )
                     _record_linear(lin, g_lin, x_energy=x_e_step)
 
                 # Propagate residual Fisher diagonal backward with bounded branch gain.

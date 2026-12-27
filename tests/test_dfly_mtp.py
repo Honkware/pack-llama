@@ -32,7 +32,9 @@ from pack_llama.specs import ArchTrait
 from pack_llama.traits import inspect_topology as inspect_model_topology
 
 
-def _make_dfly_dir(root: Path, *, dfly_layers: int | None, include_dfly_tensors: bool = True) -> Path:
+def _make_dfly_dir(
+    root: Path, *, dfly_layers: int | None, include_dfly_tensors: bool = True
+) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     cfg: dict[str, object] = {
         "architectures": ["HyV4FlashForCausalLM"],
@@ -93,7 +95,9 @@ def test_dfly_mtp_topology_and_traits_detection(tmp_path: Path) -> None:
     assert bool(topo_dt.traits & ArchTrait.SPECULATIVE_HEAD) is False
 
     # Tensor-only fallback when dfly_num_hidden_layers is omitted
-    fallback_dir = _make_dfly_dir(tmp_path / "fallback", dfly_layers=None, include_dfly_tensors=True)
+    fallback_dir = _make_dfly_dir(
+        tmp_path / "fallback", dfly_layers=None, include_dfly_tensors=True
+    )
     topo_ft = inspect_model_topology(fallback_dir)
     topo_fc = detect_topology(fallback_dir)
     assert topo_ft.has_dfly_mtp is True
@@ -129,7 +133,10 @@ def test_publish_dfly_shard_isolation_and_v176_default() -> None:
         "lm_head.weight": 100,
     }
     plan = build_deterministic_shard_plan(sizes)
-    assert plan["model.dfly_layers.0.self_attn.q_proj.weight"] == plan["model.dfly_layers.eh_proj.weight"]
+    assert (
+        plan["model.dfly_layers.0.self_attn.q_proj.weight"]
+        == plan["model.dfly_layers.eh_proj.weight"]
+    )
     assert plan["model.dfly_layers.eh_proj.weight"] != plan["model.layers.0.mlp.down_proj.weight"]
     assert plan["model.dfly_layers.eh_proj.weight"] != plan["lm_head.weight"]
     assert plan["model.dfly_layers.eh_proj.weight"] != plan["model.embed_tokens.weight"]
@@ -196,8 +203,14 @@ def test_mtp_opt_cpu_primitives() -> None:
     for _k, bit_k in recipe["tensors"].items():
         assert 3 <= bit_k <= 8
     # Critical high-KL small projections should receive strictly more bits than large low-KL gate_proj.
-    assert recipe["tensors"]["model.dfly_layers.eh_proj"] > recipe["tensors"]["model.dfly_layers.0.mlp.gate_proj"]
-    assert recipe["tensors"]["model.dfly_layers.logit_correction.down_proj"] > recipe["tensors"]["model.dfly_layers.0.mlp.gate_proj"]
+    assert (
+        recipe["tensors"]["model.dfly_layers.eh_proj"]
+        > recipe["tensors"]["model.dfly_layers.0.mlp.gate_proj"]
+    )
+    assert (
+        recipe["tensors"]["model.dfly_layers.logit_correction.down_proj"]
+        > recipe["tensors"]["model.dfly_layers.0.mlp.gate_proj"]
+    )
 
     # Gated .svh ridge solver: recovers known per-channel scale on clean data.
     g = torch.Generator().manual_seed(42)
@@ -231,7 +244,9 @@ def test_mtp_opt_cpu_primitives() -> None:
 
     # build_mtp_h_data wraps pre-normalized covariance with count=1.
     h_in = torch.eye(8, dtype=torch.float64)
-    hd = build_mtp_h_data(h_in, key="model.dfly_layers.eh_proj", in_features=8, num_total=128, device="cpu")
+    hd = build_mtp_h_data(
+        h_in, key="model.dfly_layers.eh_proj", in_features=8, num_total=128, device="cpu"
+    )
     assert hd["count"] == 1
     assert hd["packed"] is False
     assert hd["finalized"] is False

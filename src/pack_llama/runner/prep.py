@@ -173,7 +173,17 @@ def estimate_model_footprint(
                 b_bf16 = numel * 2
             _ = b_raw
             m = _LAYER_IDX_HDR_RE.search(key)
-            if m and not any(s in key for s in ("vision_encoder", "vision_tower", "visual.", "mtp", "dfly_layers", "dfly.")):
+            if m and not any(
+                s in key
+                for s in (
+                    "vision_encoder",
+                    "vision_tower",
+                    "visual.",
+                    "mtp",
+                    "dfly_layers",
+                    "dfly.",
+                )
+            ):
                 l_idx = int(m.group(1))
                 layer_bytes[l_idx] = layer_bytes.get(l_idx, 0) + b_bf16
             if "lm_head" in key or key in ("output.weight", "output.bias"):
@@ -325,9 +335,15 @@ def plan_preflight(
         )
     elif hout_mode == "streamed":
         cal_src = "respects -cd" if cfg.cal_data else "standard_cal_data"
-        hout_action = f"auto 1-pass Fisher (layer-streamed, ~{stream_vram_req_gb:.1f} GB VRAM, {cal_src})"
+        hout_action = (
+            f"auto 1-pass Fisher (layer-streamed, ~{stream_vram_req_gb:.1f} GB VRAM, {cal_src})"
+        )
     else:
-        hout_action = "auto 1-pass Fisher (respects -cd)" if cfg.cal_data else "auto 1-pass Fisher (standard_cal_data)"
+        hout_action = (
+            "auto 1-pass Fisher (respects -cd)"
+            if cfg.cal_data
+            else "auto 1-pass Fisher (standard_cal_data)"
+        )
 
     stream_tag = " (layer-streamed)" if hout_mode == "streamed" else ""
     if cfg.recipe_path is not None:
@@ -352,12 +368,15 @@ def plan_preflight(
         elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
             recipe_action = f"two-level Block-KL MILP{stream_tag} (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
         elif bf16_fits and footprint.get("has_weights"):
-            recipe_action = (
-                f"two-level Block-KL MILP{stream_tag} (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
-            )
+            recipe_action = f"two-level Block-KL MILP{stream_tag} (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
         else:
             recipe_action = "0-VRAM MoE hybrid" if topo.is_moe else "0-VRAM launch recipe"
-    elif effort == "fast" or not cfg.enable_adjoint_alloc or not bf16_fits or not footprint.get("has_weights"):
+    elif (
+        effort == "fast"
+        or not cfg.enable_adjoint_alloc
+        or not bf16_fits
+        or not footprint.get("has_weights")
+    ):
         recipe_action = "0-VRAM MoE hybrid" if topo.is_moe else "0-VRAM launch recipe"
     else:
         recipe_action = f"1-pass Fisher MILP{stream_tag}"
@@ -376,7 +395,11 @@ def plan_preflight(
         if auto_act == "off":
             polish_action = f"auto -> off (bpw >= {POLISH_HARD_DISABLE_BPW:g})"
         elif auto_act == "ridge":
-            polish_action = "auto -> closed-form ridge (VRAM-safe fallback)" if cfg.target_bpw <= POLISH_AUTO_MAX_BPW else "auto -> closed-form ridge (< 4 GB VRAM)"
+            polish_action = (
+                "auto -> closed-form ridge (VRAM-safe fallback)"
+                if cfg.target_bpw <= POLISH_AUTO_MAX_BPW
+                else "auto -> closed-form ridge (< 4 GB VRAM)"
+            )
         else:
             polish_action = f"auto -> Stage 5 ({auto_act}) with ridge fallback"
     else:
@@ -418,9 +441,13 @@ def plan_preflight(
 
 def format_preflight_banner(plan: dict[str, Any]) -> str:
     """Format a compact, readable preflight summary for stderr."""
-    gpu_desc = ", ".join(
-        f"{g['index']}:{g['name']} ({g['vram_gb']:.0f} GB)" for g in plan.get("selected_gpus", [])
-    ) or "CPU"
+    gpu_desc = (
+        ", ".join(
+            f"{g['index']}:{g['name']} ({g['vram_gb']:.0f} GB)"
+            for g in plan.get("selected_gpus", [])
+        )
+        or "CPU"
+    )
     hb_txt = "recipe" if plan.get("head_bits") is None else f"{plan['head_bits']:g}"
     lines = [
         f"[pack-llama] {plan['arch']} (BF16 ~{plan['bf16_gb']:.1f} GB) -> {plan['target_bpw']:g} bpw (hb={hb_txt}) | effort={plan['effort']}",
@@ -440,7 +467,9 @@ def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None
 
 
 def _trait_names(traits: ArchTrait) -> list[str]:
-    return [flag.name for flag in ArchTrait if flag != ArchTrait.NONE and (traits & flag) and flag.name]
+    return [
+        flag.name for flag in ArchTrait if flag != ArchTrait.NONE and (traits & flag) and flag.name
+    ]
 
 
 def inspect_model(
@@ -465,11 +494,7 @@ def inspect_model(
     layers_geo: list[dict[str, Any]] = []
     pinned_bf16: list[str] = []
     scan_summary: dict[str, int] = {}
-    if (
-        geometry_mod is not None
-        and p.is_dir()
-        and hasattr(geometry_mod, "inspect_checkpoint")
-    ):
+    if geometry_mod is not None and p.is_dir() and hasattr(geometry_mod, "inspect_checkpoint"):
         try:
             try:
                 _, scanned = geometry_mod.inspect_checkpoint(p, summary_out=scan_summary)
@@ -535,7 +560,11 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
     has_exllamav3 = exl3_spec is not None
     cuda_patch_mod = _optional_import("cuda_patch")
     viterbi_v2_ready = False
-    if has_exllamav3 and cuda_patch_mod is not None and hasattr(cuda_patch_mod, "verify_cuda_patch"):
+    if (
+        has_exllamav3
+        and cuda_patch_mod is not None
+        and hasattr(cuda_patch_mod, "verify_cuda_patch")
+    ):
         origin = getattr(exl3_spec, "origin", None)
         if origin:
             qdir = Path(origin).parent / "exllamav3_ext" / "quant"
@@ -592,9 +621,7 @@ def run_verify(
         require_provenance=require_provenance,
     )
     red_flags = (
-        evaluate_red_flags(report, stock_wiki2_med=stock_wiki2_med)
-        if report is not None
-        else []
+        evaluate_red_flags(report, stock_wiki2_med=stock_wiki2_med) if report is not None else []
     )
     passed = (not violations) and (not red_flags)
     return {
@@ -626,7 +653,9 @@ def _load_cal_split_rows(
         if row_len >= 2:
             rows.append(ids[i : i + 1, :row_len].contiguous())
     if not rows:
-        rows = [ids[i : i + 1, : min(int(ids.shape[1]), max_len)].contiguous() for i in range(n_rows)]
+        rows = [
+            ids[i : i + 1, : min(int(ids.shape[1]), max_len)].contiguous() for i in range(n_rows)
+        ]
     n_valid = len(rows)
     g_shuf = torch.Generator(device="cpu").manual_seed(2026)
     perm = torch.randperm(n_valid, generator=g_shuf).tolist()

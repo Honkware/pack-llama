@@ -372,7 +372,9 @@ def test_cli_polish_ridge_allowed_above_4bpw_and_version(tmp_path: Path, capsys)
     assert "pack-llama" in capsys.readouterr().out
 
 
-def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path: Path, capsys) -> None:
+def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(
+    tmp_path: Path, capsys
+) -> None:
     import argparse
 
     from pack_llama import encode as enc_mod
@@ -396,7 +398,9 @@ def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path
         had_k=128,
         had_n=128,
         codebook_scale=1.24371088,
-        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(
+            x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12
+        ),
         blockwise_preapply_had_r_=lambda x, n: x,
         blockwise_preapply_had_l_=lambda x, k: x,
         g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
@@ -427,14 +431,18 @@ def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path
     def _mock_main(in_args, _state):
         o_p = Path(in_args.out_dir)
         o_p.mkdir(parents=True, exist_ok=True)
-        (o_p / "config.json").write_text((in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (o_p / "config.json").write_text(
+            (in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
         (o_p / "quantization_config.json").write_text(
             json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 3.5, "head_bits": 6}),
             encoding="utf-8",
         )
         save_file(
             {
-                "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 40), dtype=torch.int16),
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
                 "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
                 "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
@@ -466,7 +474,9 @@ def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path
             enable_salience_suh=True,
             enable_two_sided_refit=True,
         ),
-        convert_mod=SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main),
+        convert_mod=SimpleNamespace(
+            parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+        ),
         exl3_quant_mod=q_mod,
         exl3_linear_mod=SimpleNamespace(),
     )
@@ -902,8 +912,12 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
             "layers.0.self_attn.q_proj.weight": torch.zeros((128, 128), dtype=torch.float16),
             "layers.0.self_attn.o_proj.weight": torch.zeros((128, 128), dtype=torch.float16),
             "layers.0.mlp.down_proj.weight": torch.zeros((128, 256), dtype=torch.float16),
-            "layers.0.attention_conv.kernel_projection.weight": torch.zeros((128, 128), dtype=torch.float16),
-            "layers.0.mlp_conv.kernel_projection.weight": torch.zeros((128, 128), dtype=torch.float16),
+            "layers.0.attention_conv.kernel_projection.weight": torch.zeros(
+                (128, 128), dtype=torch.float16
+            ),
+            "layers.0.mlp_conv.kernel_projection.weight": torch.zeros(
+                (128, 128), dtype=torch.float16
+            ),
             "hidden_norm.weight": torch.ones((128,), dtype=torch.float16),
             "norm.weight": torch.ones((128,), dtype=torch.float16),
         },
@@ -935,12 +949,33 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
     # Underscore CLI aliases + replay command -vb inclusion.
     parser = build_parser()
     parsed = parser.parse_args(
-        ["quant", "-i", "m", "-w", "w", "-o", "o", "-b", "4.25", "--vision_bits", "4", "--head_bits", "8"]
+        [
+            "quant",
+            "-i",
+            "m",
+            "-w",
+            "w",
+            "-o",
+            "o",
+            "-b",
+            "4.25",
+            "--vision_bits",
+            "4",
+            "--head_bits",
+            "8",
+        ]
     )
     assert parsed.vision_bits == 4
     assert parsed.head_bits == 8
     replay = format_replay_command(
-        {"model": "m", "work_dir": "w", "out_dir": "o", "bits": 4.25, "head_bits": 8, "vision_bits": 4}
+        {
+            "model": "m",
+            "work_dir": "w",
+            "out_dir": "o",
+            "bits": 4.25,
+            "head_bits": 8,
+            "vision_bits": 4,
+        }
     )
     assert "-vb 4" in replay
 
@@ -976,7 +1011,10 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
     hout_dir = prep_dir / "hout_diag"
     hout_dir.mkdir(parents=True)
     (prep_dir / "block_kl.json").write_text("{}", encoding="utf-8")
-    save_file({"hout_diag": torch.ones((16,), dtype=torch.float32)}, str(hout_dir / "layers.0.q_proj.safetensors"))
+    save_file(
+        {"hout_diag": torch.ones((16,), dtype=torch.float32)},
+        str(hout_dir / "layers.0.q_proj.safetensors"),
+    )
     cfg = runner_mod.QuantJobConfig(
         in_dir=d_dir,
         work_dir=tmp_path / "work",
@@ -984,9 +1022,8 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
         target_bpw=4.0,
         effort="max",
     )
-    host = HostProfile(gpus=(), ram_gb=64.0, shm_free_gb=16.0, disk_free_gb=200.0, ram_available_gb=60.0)
+    host = HostProfile(
+        gpus=(), ram_gb=64.0, shm_free_gb=16.0, disk_free_gb=200.0, ram_available_gb=60.0
+    )
     plan = plan_preflight(cfg, d_topo, host, fp_draft)
     assert "use cached" in plan["hout_action"]
-
-
-

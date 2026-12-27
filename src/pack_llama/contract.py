@@ -35,9 +35,23 @@ _SAFE_NEW_BIAS_RE = re.compile(
     r"|conv1d|in_proj_a|in_proj_b|beta_proj|decay_proj)\.bias$"
 )
 _INTERM_BIAS_LEAVES: frozenset[str] = frozenset(
-    {"q_proj", "k_proj", "v_proj", "g_proj", "o_gate_proj", "gate_proj", "up_proj", "in_proj_qkv", "in_proj_z", "w1", "w3"}
+    {
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "g_proj",
+        "o_gate_proj",
+        "gate_proj",
+        "up_proj",
+        "in_proj_qkv",
+        "in_proj_z",
+        "w1",
+        "w3",
+    }
 )
-_OUTPUT_BIAS_LEAVES: frozenset[str] = frozenset({"o_proj", "out_proj", "down_proj", "w2", "shared_w2"})
+_OUTPUT_BIAS_LEAVES: frozenset[str] = frozenset(
+    {"o_proj", "out_proj", "down_proj", "w2", "shared_w2"}
+)
 
 _SAFETENSORS_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
     "F16": torch.float16,
@@ -117,7 +131,9 @@ def patch_tensor_in_place(
     if expected_dtype is None:
         raise ValueError(f"unsupported safetensors dtype {meta['dtype']!r} for {key}")
     if list(tensor.shape) != list(meta["shape"]):
-        raise ValueError(f"shape mismatch for {key}: got {list(tensor.shape)}, expected {meta['shape']}")
+        raise ValueError(
+            f"shape mismatch for {key}: got {list(tensor.shape)}, expected {meta['shape']}"
+        )
 
     start, end = meta["data_offsets"]
     expected_nbytes = end - start
@@ -125,7 +141,9 @@ def patch_tensor_in_place(
     # numpy does not support bfloat16 directly; view raw bytes via uint8.
     raw = arr.view(torch.uint8).numpy().tobytes()
     if len(raw) != expected_nbytes:
-        raise ValueError(f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}")
+        raise ValueError(
+            f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}"
+        )
 
     fd = os.open(path, os.O_RDWR)
     try:
@@ -160,13 +178,17 @@ def patch_tensors_in_place_batched(
         if expected_dtype is None:
             raise ValueError(f"unsupported safetensors dtype {meta['dtype']!r} for {key}")
         if list(tensor.shape) != list(meta["shape"]):
-            raise ValueError(f"shape mismatch for {key}: got {list(tensor.shape)}, expected {meta['shape']}")
+            raise ValueError(
+                f"shape mismatch for {key}: got {list(tensor.shape)}, expected {meta['shape']}"
+            )
         start, end = meta["data_offsets"]
         expected_nbytes = end - start
         arr = tensor.detach().to(device="cpu", dtype=expected_dtype).contiguous()
         raw = arr.view(torch.uint8).numpy().tobytes()
         if len(raw) != expected_nbytes:
-            raise ValueError(f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}")
+            raise ValueError(
+                f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}"
+            )
         prepared.append((key, base + start, raw))
 
     fd = os.open(path, os.O_RDWR)
@@ -289,7 +311,9 @@ def validate_export_contract(
             and ".vision_tower." not in key
             and _FORBIDDEN_NEW_BIAS_RE.search(key)
         ):
-            errors.append(f"{key}: synthesized bias on fused projection disables stock v1.7.5 fast paths")
+            errors.append(
+                f"{key}: synthesized bias on fused projection disables stock v1.7.5 fast paths"
+            )
 
     # Verify every EXL3 linear uses mul1 and has matching suh/svh (stock NG8 n-gram PLE shards use trellis-only layout).
     for prefix, info in modules.items():
@@ -297,7 +321,9 @@ def validate_export_contract(
             continue
         cb = info.get("codebook", "3inst")
         if cb != CODEBOOK_LOCK:
-            errors.append(f"{prefix}: codebook is {cb!r}, must be {CODEBOOK_LOCK!r} to keep stock v1.7.5 fast paths")
+            errors.append(
+                f"{prefix}: codebook is {cb!r}, must be {CODEBOOK_LOCK!r} to keep stock v1.7.5 fast paths"
+            )
         if "suh" not in info or "svh" not in info:
             errors.append(f"{prefix}: missing suh or svh tensor alongside trellis")
 
@@ -342,7 +368,7 @@ def validate_export_contract(
             gdp_bits = {leaves[k].get("bits") for k in gdp_sibs}
             if len(gdp_bits) > 1 or 16.0 in gdp_bits:
                 errors.append(
-                    f"{parent}: GDP3 sibling bitrates {sorted(gdp_bits)} break BC_GatedDeltaNetSplit fusion"
+                    f"{parent}: GDP3 sibling bitrates {sorted(b for b in gdp_bits if b is not None)} break BC_GatedDeltaNetSplit fusion"
                 )
 
         # BC_GatedMLP pybind11 crash in stock v1.7.5 (mlp.py:908) when gate/up are EXL3 and down_proj is FP16.
@@ -356,11 +382,15 @@ def validate_export_contract(
         # QSA/DSA index_qk_proj double-trap: FP16 disables BC_Attention CUDA graphs; K != 8 risks sparse collapse;
         # and stock attn.py:554 multi_qkv_bc fuses {q_proj, k_proj, v_proj, indexer.index_qk_proj} when bitrates match.
         for idx_fp in (f"{parent}.index_qk_proj.weight", f"{parent}.indexer.index_qk_proj.weight"):
-            if idx_fp in all_meta and any(k in leaves for k in ("q_proj", "k_proj", "v_proj", "o_proj")):
+            if idx_fp in all_meta and any(
+                k in leaves for k in ("q_proj", "k_proj", "v_proj", "o_proj")
+            ):
                 errors.append(
                     f"{idx_fp}: FP16 index_qk_proj disables stock BC_Attention CUDA graphs on QSA/DSA layers (pin to 8-bit EXL3)"
                 )
-        idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get("index_qk_proj")
+        idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get(
+            "index_qk_proj"
+        )
         if idx_leaf is not None and not (
             parent.startswith(("mtp.", "dfly_layers.", "model.dfly_layers."))
             or ".mtp." in parent
@@ -381,10 +411,14 @@ def validate_export_contract(
         # Stock graph.cu:219-248 silent CUDA-graph OOB bug when BOTH an intermediate projection and an output
         # projection on the same block carry newly synthesized .bias tensors.
         new_interm_b = [
-            k for k in _INTERM_BIAS_LEAVES if f"{parent}.{k}.bias" in all_meta and f"{parent}.{k}.bias" not in known_base_biases
+            k
+            for k in _INTERM_BIAS_LEAVES
+            if f"{parent}.{k}.bias" in all_meta and f"{parent}.{k}.bias" not in known_base_biases
         ]
         new_out_b = [
-            k for k in _OUTPUT_BIAS_LEAVES if f"{parent}.{k}.bias" in all_meta and f"{parent}.{k}.bias" not in known_base_biases
+            k
+            for k in _OUTPUT_BIAS_LEAVES
+            if f"{parent}.{k}.bias" in all_meta and f"{parent}.{k}.bias" not in known_base_biases
         ]
         if new_interm_b and new_out_b:
             errors.append(
@@ -400,7 +434,9 @@ def validate_export_contract(
             moe_roles[(m.group(1), m.group(2))].add((info["bits"], info.get("codebook", "3inst")))
     for (root_key, role), combos in moe_roles.items():
         if len(combos) > 1:
-            errors.append(f"{root_key}.*.{role}: non-uniform expert (K, codebook) {sorted(combos)} breaks fused MoE")
+            errors.append(
+                f"{root_key}.*.{role}: non-uniform expert (K, codebook) {sorted(combos)} breaks fused MoE"
+            )
     moe_roots = {r for r, _ in moe_roles}
     for root_key in sorted(moe_roots):
         for g_role, u_role in (("gate_proj", "up_proj"), ("w1", "w3")):
@@ -416,7 +452,9 @@ def validate_export_contract(
     if topo is not None and (topo.has_dflash2 or topo.is_dflash_draft) and qcfg_path.exists():
         qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
         if qcfg.get("spinquant_r1_applied"):
-            errors.append("spinquant_r1_applied=True on DFlash-2 target breaks stock DFlash-2 drafter taps")
+            errors.append(
+                "spinquant_r1_applied=True on DFlash-2 target breaks stock DFlash-2 drafter taps"
+            )
 
     # Enforce Glimmer EOS 200008 when checkpoint config or topology identifies Glimmer.
     if _is_glimmer_checkpoint(root, topo):
@@ -489,4 +527,3 @@ def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None
         data.update(extra)
     qcfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return qcfg_path
-

@@ -105,7 +105,11 @@ def test_topk_cakld_loss_matches_exact_fkl_and_backprops() -> None:
 
     loss_fkl = topk_cakld_loss(s_logits, t_logits, topk=32, mode="fkl")
     p = torch.softmax(t_logits, dim=-1)
-    exact = (p * (torch.log_softmax(t_logits, dim=-1) - torch.log_softmax(s_logits, dim=-1))).sum(dim=-1).mean()
+    exact = (
+        (p * (torch.log_softmax(t_logits, dim=-1) - torch.log_softmax(s_logits, dim=-1)))
+        .sum(dim=-1)
+        .mean()
+    )
     assert torch.allclose(loss_fkl, exact, atol=1e-6)
 
     loss_cakld = topk_cakld_loss(s_logits, t_logits, topk=16, mode="cakld")

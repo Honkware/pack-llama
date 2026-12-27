@@ -13,7 +13,7 @@ from ..contract import VALID_EXL3_BITS
 from ..specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
 
 try:
-    import exllamav3_ext  # type: ignore[import-not-found]
+    import exllamav3_ext
 
     _HAS_EXLLAMAV3_EXT = hasattr(exllamav3_ext, "reconstruct_had_slice")
     _HAS_HGEMM_RECON = hasattr(exllamav3_ext, "hgemm_recon")
@@ -21,6 +21,7 @@ except ImportError:
     exllamav3_ext = None
     _HAS_EXLLAMAV3_EXT = False
     _HAS_HGEMM_RECON = False
+
 
 def should_run_polish(bpw: float, force: bool = False) -> bool:
     """Synergy X3 hard auto-gate for post-refit scale polish.
@@ -89,9 +90,13 @@ def validate_reconstruct_slice_args(
     """Enforce all 8 reconstruct.cu TORCH_CHECK invariants before slice reconstruction."""
     # 1. unpacked is 2D [K, N_slice] kHalf contiguous.
     if unpacked.ndim != 2 or unpacked.shape != (k_dim, n_slice):
-        raise ValueError(f"unpacked must have shape ({k_dim}, {n_slice}), got {tuple(unpacked.shape)}")
+        raise ValueError(
+            f"unpacked must have shape ({k_dim}, {n_slice}), got {tuple(unpacked.shape)}"
+        )
     if unpacked.dtype != torch.float16 or not unpacked.is_contiguous():
-        raise ValueError(f"unpacked must be contiguous float16, got {unpacked.dtype} contiguous={unpacked.is_contiguous()}")
+        raise ValueError(
+            f"unpacked must be contiguous float16, got {unpacked.dtype} contiguous={unpacked.is_contiguous()}"
+        )
 
     # 2. K, N, N_slice, and n_offset are multiples of 128.
     if k_dim <= 0 or k_dim % 128 != 0:
@@ -106,7 +111,12 @@ def validate_reconstruct_slice_args(
         )
 
     # 3. suh is 1D [K] contiguous kHalf.
-    if suh.ndim != 1 or suh.shape[0] != k_dim or suh.dtype != torch.float16 or not suh.is_contiguous():
+    if (
+        suh.ndim != 1
+        or suh.shape[0] != k_dim
+        or suh.dtype != torch.float16
+        or not suh.is_contiguous()
+    ):
         raise ValueError(
             f"suh must be contiguous 1D float16 of length {k_dim}, "
             f"got shape={tuple(suh.shape)} dtype={suh.dtype} contiguous={suh.is_contiguous()}"
@@ -127,7 +137,9 @@ def validate_reconstruct_slice_args(
     # 5. All tensors live on the same device.
     dev = unpacked.device
     if w_or_trellis.device != dev or suh.device != dev or svh_slice.device != dev:
-        raise ValueError("unpacked, weight/trellis, suh, and svh_slice must reside on the same device")
+        raise ValueError(
+            "unpacked, weight/trellis, suh, and svh_slice must reside on the same device"
+        )
 
     # 6. Weight/trellis layout check.
     if w_or_trellis.ndim == 3:
@@ -144,9 +156,13 @@ def validate_reconstruct_slice_args(
             raise ValueError(f"k_bits={k_bits} mismatches trellis inferred bitrate {inferred_bits}")
     elif w_or_trellis.ndim == 2:
         if w_or_trellis.shape != (k_dim, n_dim):
-            raise ValueError(f"w_rot must have shape ({k_dim}, {n_dim}), got {tuple(w_or_trellis.shape)}")
+            raise ValueError(
+                f"w_rot must have shape ({k_dim}, {n_dim}), got {tuple(w_or_trellis.shape)}"
+            )
     else:
-        raise ValueError(f"w_or_trellis must be 2D [K, N] or 3D trellis, got ndim={w_or_trellis.ndim}")
+        raise ValueError(
+            f"w_or_trellis must be 2D [K, N] or 3D trellis, got ndim={w_or_trellis.ndim}"
+        )
 
 
 class EXL3SvhAutograd(torch.autograd.Function):
@@ -160,7 +176,7 @@ class EXL3SvhAutograd(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(  # type: ignore[override]
+    def forward(
         ctx: Any,
         x: torch.Tensor,
         svh: torch.Tensor,
@@ -174,7 +190,9 @@ class EXL3SvhAutograd(torch.autograd.Function):
         k_dim = x.shape[-1]
         n_dim = svh.shape[0]
         if k_dim % 128 != 0 or n_dim % 128 != 0:
-            raise ValueError(f"EXL3SvhAutograd requires K ({k_dim}) and N ({n_dim}) divisible by 128")
+            raise ValueError(
+                f"EXL3SvhAutograd requires K ({k_dim}) and N ({n_dim}) divisible by 128"
+            )
         if slice_cols <= 0 or slice_cols % 128 != 0:
             raise ValueError(f"slice_cols ({slice_cols}) must be a positive multiple of 128")
         if suh.ndim != 1 or suh.shape[0] != k_dim:
@@ -217,8 +235,10 @@ class EXL3SvhAutograd(torch.autograd.Function):
 
         ctx.save_for_backward(x, suh_f16, svh_f16, w_or_trellis, u_saved)
         ctx.slice_cols = slice_cols
-        ctx.k_bits = float(k_bits) if k_bits else (
-            float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0
+        ctx.k_bits = (
+            float(k_bits)
+            if k_bits
+            else (float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0)
         )
         ctx.mcg = bool(getattr(exl3_linear, "mcg", False)) if exl3_linear is not None else False
         ctx.mul1 = bool(getattr(exl3_linear, "mul1", True)) if exl3_linear is not None else True
@@ -230,7 +250,7 @@ class EXL3SvhAutograd(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
+    def backward(ctx: Any, dy: torch.Tensor):
         x, suh_f16, svh_f16, w_or_trellis, u_saved = ctx.saved_tensors
         k_dim: int = ctx.k_dim
         n_dim: int = ctx.n_dim
@@ -245,7 +265,9 @@ class EXL3SvhAutograd(torch.autograd.Function):
         suh32 = None if ctx.use_ext else suh_f16.to(torch.float32)
         max_slice = min(slice_cols, n_dim)
         unpacked_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=x.device)
-        ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=x.device) if ctx.use_ext else None
+        ones_buf = (
+            torch.ones((max_slice,), dtype=torch.float16, device=x.device) if ctx.use_ext else None
+        )
 
         for n_offset in range(0, n_dim, slice_cols):
             n_slice = min(slice_cols, n_dim - n_offset)
@@ -329,7 +351,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(  # type: ignore[override]
+    def forward(
         ctx: Any,
         x: torch.Tensor,
         suh: torch.Tensor,
@@ -343,7 +365,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         k_dim = x.shape[-1]
         n_dim = svh.shape[0]
         if k_dim % 128 != 0 or n_dim % 128 != 0:
-            raise ValueError(f"EXL3BilateralAutograd requires K ({k_dim}) and N ({n_dim}) divisible by 128")
+            raise ValueError(
+                f"EXL3BilateralAutograd requires K ({k_dim}) and N ({n_dim}) divisible by 128"
+            )
         if slice_cols <= 0 or slice_cols % 128 != 0:
             raise ValueError(f"slice_cols ({slice_cols}) must be a positive multiple of 128")
         if suh.ndim != 1 or suh.shape[0] != k_dim:
@@ -353,8 +377,10 @@ class EXL3BilateralAutograd(torch.autograd.Function):
 
         suh_f16 = suh.detach().contiguous().half()
         svh_f16 = svh.detach().contiguous().half()
-        eff_k_bits = float(k_bits) if k_bits else (
-            float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0
+        eff_k_bits = (
+            float(k_bits)
+            if k_bits
+            else (float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0)
         )
         mcg = bool(getattr(exl3_linear, "mcg", False)) if exl3_linear is not None else False
         mul1 = bool(getattr(exl3_linear, "mul1", True)) if exl3_linear is not None else True
@@ -370,7 +396,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             # no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
             x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
             y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
-            w_buf = torch.empty((k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device)
+            w_buf = torch.empty(
+                (k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device
+            )
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
@@ -425,7 +453,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
+    def backward(ctx: Any, dy: torch.Tensor):
         x, suh_f16, svh_f16, u_saved = ctx.saved_tensors
         w_or_trellis = ctx.w_or_trellis
         k_dim: int = ctx.k_dim
@@ -491,7 +519,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                 w_had32 = _fwht_128(_fwht_128(w_rot_slice).T).T
                 dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
                 dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
-                dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_flat[:, n_offset : n_offset + n_slice]).sum(dim=0)
+                dsvh[n_offset : n_offset + n_slice] = (
+                    dy_slice * u_flat[:, n_offset : n_offset + n_slice]
+                ).sum(dim=0)
                 gx_s = gx_s + dy_s @ w_had32.T
 
         dsuh = (gx_s * x_flat).sum(dim=0)
@@ -521,14 +551,16 @@ def exl3_bilateral_linear(
     exl3_linear: Any = None,
 ) -> torch.Tensor:
     """Apply EXL3BilateralAutograd with trainable suh, svh, and optional bias."""
-    return EXL3BilateralAutograd.apply(x, suh, svh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear)
+    return EXL3BilateralAutograd.apply(
+        x, suh, svh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear
+    )
 
 
 class _ChunkedSkewedFKLFn(torch.autograd.Function):
     """Exact 2-pass vocab-chunked skewed forward KL with softcap, log-Huber, and confidence weighting."""
 
     @staticmethod
-    def forward(  # type: ignore[override]
+    def forward(
         ctx: Any,
         h_student: torch.Tensor,
         h_teacher: torch.Tensor,
@@ -546,7 +578,9 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         hs = h_student.detach().to(torch.float32).reshape(-1, d_model)
         ht = h_teacher.detach().to(torch.float32).reshape(-1, d_model)
         if hs.shape != ht.shape:
-            raise ValueError(f"h_student shape {tuple(hs.shape)} != h_teacher shape {tuple(ht.shape)}")
+            raise ValueError(
+                f"h_student shape {tuple(hs.shape)} != h_teacher shape {tuple(ht.shape)}"
+            )
 
         w = lm_head_weight.detach().to(device=hs.device)
         if w.ndim != 2:
@@ -557,7 +591,9 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         elif w.shape[0] == d_model:
             transposed = True
         else:
-            raise ValueError(f"lm_head_weight shape {tuple(w.shape)} incompatible with hidden dim {d_model}")
+            raise ValueError(
+                f"lm_head_weight shape {tuple(w.shape)} incompatible with hidden dim {d_model}"
+            )
 
         n_tok = hs.shape[0]
         vocab = w.shape[1] if transposed else w.shape[0]
@@ -570,7 +606,9 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         csize = max(1, int(chunk_size))
         eps = 1e-12
 
-        def _chunk_logits(h_mat: torch.Tensor, wc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        def _chunk_logits(
+            h_mat: torch.Tensor, wc: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
             z = (h_mat @ wc.T) * out_mult
             if softcap > 0.0:
                 t = torch.tanh(z / softcap)
@@ -647,7 +685,7 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         return loss_tok.sum() / denom
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor):  # type: ignore[override]
+    def backward(ctx: Any, grad_out: torch.Tensor):
         (grad_h,) = ctx.saved_tensors
         return (
             grad_h * grad_out.to(grad_h.dtype),
@@ -769,7 +807,7 @@ class DiagonalFisherTrustRegion(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def step(self, closure: Any = None) -> Any:  # type: ignore[override]
+    def step(self, closure: Any = None) -> Any:
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -886,7 +924,10 @@ def evaluate_polish_rollback(
     p99_limit = b_p99 * (1.0 + max_p99_regress)
     if b_p99 > 0.0 and a_p99 > p99_limit:
         pct = 100.0 * (a_p99 / b_p99 - 1.0)
-        return False, f"rejected: p99 regressed +{pct:.2f}% (> {max_p99_regress * 100.0:.1f}% limit)"
+        return (
+            False,
+            f"rejected: p99 regressed +{pct:.2f}% (> {max_p99_regress * 100.0:.1f}% limit)",
+        )
 
     if a_mean > b_mean:
         return False, f"rejected: mean KLD regressed ({b_mean:.5g} -> {a_mean:.5g})"
@@ -898,5 +939,3 @@ def evaluate_polish_rollback(
         True,
         f"accepted: mean {b_mean:.5g}->{a_mean:.5g}, med {b_med:.5g}->{a_med:.5g}, p99 {b_p99:.5g}->{a_p99:.5g}",
     )
-
-

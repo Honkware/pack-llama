@@ -192,7 +192,9 @@ _FRAC_2SIDED_REPL = """                half2 d = __hsub2(values[(b * groups + g)
 
 # argmin_cost() off-by-1 and bounds guard anchors
 
-_KERNEL_ARGMIN_ANCHOR = """        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);"""
+_KERNEL_ARGMIN_ANCHOR = (
+    """        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);"""
+)
 _KERNEL_ARGMIN_REPL = """        // PACK_LLAMA_VITERBI_V2: argmin_cost off-by-1 and upper-bound guard
         const int pl_edge = best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);
         return pl_edge >= edges ? (edges - 1) : pl_edge;"""
@@ -202,7 +204,9 @@ _OPT_ARGMIN_REPL = """        // PACK_LLAMA_VITERBI_V2: argmin_cost off-by-1 and
         const int pl_edge = best >= 0x7c000000u ? 0 : (int)(((rank & 31) << 10) | v);
         return pl_edge >= edges ? (edges - 1) : pl_edge;"""
 
-_FRAC_KERNEL_ARGMIN_ANCHOR = """        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);"""
+_FRAC_KERNEL_ARGMIN_ANCHOR = (
+    """        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);"""
+)
 _FRAC_KERNEL_ARGMIN_REPL = """        // PACK_LLAMA_VITERBI_V2: argmin_cost off-by-1 and upper-bound guard
         const int pl_edge = best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);
         return pl_edge >= edges_last ? (edges_last - 1) : pl_edge;"""

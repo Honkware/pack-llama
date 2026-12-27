@@ -19,9 +19,7 @@ from ..specs import ModelTopology
 DRAFT_CACHE_MAX_BYTES = 6 * 1024**3
 DEFAULT_DRAFT_BPW = 6.0
 
-_PINNED_16BIT_ROLES: frozenset[str] = frozenset(
-    {"dflash_selector", "norm", "conv1d"}
-)
+_PINNED_16BIT_ROLES: frozenset[str] = frozenset({"dflash_selector", "norm", "conv1d"})
 _HIGH_FLOOR_ROLES: frozenset[str] = frozenset({"dflash_fc", "attn_k", "attn_v"})
 _QUANTIZABLE_DRAFT_ROLES: frozenset[str] = frozenset(
     {
@@ -124,60 +122,260 @@ DRAFT_PROMPT_SUITE: tuple[dict[str, str], ...] = (
 # Disjoint 50-prompt suite (10 code, 10 math, 10 reasoning, 10 chat, 10 structured) for no-regression gating.
 DRAFT_EVAL_SUITE_50: tuple[dict[str, str], ...] = (
     # Code (10)
-    {"id": "eval_code_01", "category": "code", "prompt": "Write a Python function to merge overlapping integer intervals sorted in ascending order."},
-    {"id": "eval_code_02", "category": "code", "prompt": "Implement an iterative binary search in Rust that returns Option<usize> for the leftmost match."},
-    {"id": "eval_code_03", "category": "code", "prompt": "Write a TypeScript generic debounce utility with cancel() and flush() methods."},
-    {"id": "eval_code_04", "category": "code", "prompt": "Write a Python context manager that atomically replaces a target file using a temp file and os.replace."},
-    {"id": "eval_code_05", "category": "code", "prompt": "Implement topological sort with cycle detection using Kahn's algorithm in Python."},
-    {"id": "eval_code_06", "category": "code", "prompt": "Write a Go HTTP middleware that logs method, path, status code, and duration in milliseconds."},
-    {"id": "eval_code_07", "category": "code", "prompt": "Implement a circular ring buffer of fixed capacity in C with push and pop returning bool."},
-    {"id": "eval_code_08", "category": "code", "prompt": "Write a Python decorator that retries a function on transient exceptions with exponential backoff and jitter."},
-    {"id": "eval_code_09", "category": "code", "prompt": "Implement a trie data structure in Python supporting insert, search, and starts_with."},
-    {"id": "eval_code_10", "category": "code", "prompt": "Write a bash function that safely trims leading and trailing whitespace without spawning awk or sed."},
+    {
+        "id": "eval_code_01",
+        "category": "code",
+        "prompt": "Write a Python function to merge overlapping integer intervals sorted in ascending order.",
+    },
+    {
+        "id": "eval_code_02",
+        "category": "code",
+        "prompt": "Implement an iterative binary search in Rust that returns Option<usize> for the leftmost match.",
+    },
+    {
+        "id": "eval_code_03",
+        "category": "code",
+        "prompt": "Write a TypeScript generic debounce utility with cancel() and flush() methods.",
+    },
+    {
+        "id": "eval_code_04",
+        "category": "code",
+        "prompt": "Write a Python context manager that atomically replaces a target file using a temp file and os.replace.",
+    },
+    {
+        "id": "eval_code_05",
+        "category": "code",
+        "prompt": "Implement topological sort with cycle detection using Kahn's algorithm in Python.",
+    },
+    {
+        "id": "eval_code_06",
+        "category": "code",
+        "prompt": "Write a Go HTTP middleware that logs method, path, status code, and duration in milliseconds.",
+    },
+    {
+        "id": "eval_code_07",
+        "category": "code",
+        "prompt": "Implement a circular ring buffer of fixed capacity in C with push and pop returning bool.",
+    },
+    {
+        "id": "eval_code_08",
+        "category": "code",
+        "prompt": "Write a Python decorator that retries a function on transient exceptions with exponential backoff and jitter.",
+    },
+    {
+        "id": "eval_code_09",
+        "category": "code",
+        "prompt": "Implement a trie data structure in Python supporting insert, search, and starts_with.",
+    },
+    {
+        "id": "eval_code_10",
+        "category": "code",
+        "prompt": "Write a bash function that safely trims leading and trailing whitespace without spawning awk or sed.",
+    },
     # Math (10)
-    {"id": "eval_math_01", "category": "math", "prompt": "Compute the eigenvalues and normalized eigenvectors of the matrix [[4, 1], [1, 4]]."},
-    {"id": "eval_math_02", "category": "math", "prompt": "Prove by induction that the sum of the first n odd positive integers equals n squared."},
-    {"id": "eval_math_03", "category": "math", "prompt": "Find the integral of x * e^(2x) dx using integration by parts and verify by differentiating."},
-    {"id": "eval_math_04", "category": "math", "prompt": "How many distinct 5-card poker hands contain exactly one pair? Show the combinatorial derivation."},
-    {"id": "eval_math_05", "category": "math", "prompt": "Solve the recurrence a_n = 5 a_{n-1} - 6 a_{n-2} with a_0 = 2 and a_1 = 5."},
-    {"id": "eval_math_06", "category": "math", "prompt": "Show that sqrt(3) is irrational using a concise proof by contradiction."},
-    {"id": "eval_math_07", "category": "math", "prompt": "Compute 7^100 mod 13 using Fermat's little theorem and show every reduction step."},
-    {"id": "eval_math_08", "category": "math", "prompt": "A coin lands heads with probability p. Derive the variance of the number of flips until the first head."},
-    {"id": "eval_math_09", "category": "math", "prompt": "Find the minimum distance from the point (2, 3) to the line 3x + 4y - 10 = 0."},
-    {"id": "eval_math_10", "category": "math", "prompt": "Explain why the harmonic series diverges using Cauchy's grouping comparison test."},
+    {
+        "id": "eval_math_01",
+        "category": "math",
+        "prompt": "Compute the eigenvalues and normalized eigenvectors of the matrix [[4, 1], [1, 4]].",
+    },
+    {
+        "id": "eval_math_02",
+        "category": "math",
+        "prompt": "Prove by induction that the sum of the first n odd positive integers equals n squared.",
+    },
+    {
+        "id": "eval_math_03",
+        "category": "math",
+        "prompt": "Find the integral of x * e^(2x) dx using integration by parts and verify by differentiating.",
+    },
+    {
+        "id": "eval_math_04",
+        "category": "math",
+        "prompt": "How many distinct 5-card poker hands contain exactly one pair? Show the combinatorial derivation.",
+    },
+    {
+        "id": "eval_math_05",
+        "category": "math",
+        "prompt": "Solve the recurrence a_n = 5 a_{n-1} - 6 a_{n-2} with a_0 = 2 and a_1 = 5.",
+    },
+    {
+        "id": "eval_math_06",
+        "category": "math",
+        "prompt": "Show that sqrt(3) is irrational using a concise proof by contradiction.",
+    },
+    {
+        "id": "eval_math_07",
+        "category": "math",
+        "prompt": "Compute 7^100 mod 13 using Fermat's little theorem and show every reduction step.",
+    },
+    {
+        "id": "eval_math_08",
+        "category": "math",
+        "prompt": "A coin lands heads with probability p. Derive the variance of the number of flips until the first head.",
+    },
+    {
+        "id": "eval_math_09",
+        "category": "math",
+        "prompt": "Find the minimum distance from the point (2, 3) to the line 3x + 4y - 10 = 0.",
+    },
+    {
+        "id": "eval_math_10",
+        "category": "math",
+        "prompt": "Explain why the harmonic series diverges using Cauchy's grouping comparison test.",
+    },
     # Reasoning (10)
-    {"id": "eval_reas_01", "category": "reasoning", "prompt": "Three switches outside a closed room control three incandescent bulbs inside. You may enter once. How do you identify each switch?"},
-    {"id": "eval_reas_02", "category": "reasoning", "prompt": "A database replica lags behind primary every night at 2 AM during low user traffic. List four likely causes and how to verify each."},
-    {"id": "eval_reas_03", "category": "reasoning", "prompt": "You have 12 coins and one counterfeit coin of unknown weight (lighter or heavier). Outline a 3-weighing balance scale plan."},
-    {"id": "eval_reas_04", "category": "reasoning", "prompt": "Compare optimistic locking and pessimistic locking for a high-contention inventory checkout service."},
-    {"id": "eval_reas_05", "category": "reasoning", "prompt": "A microservice shows rising RSS memory over days despite flat heap usage in the language profiler. Diagnose the top suspects."},
-    {"id": "eval_reas_06", "category": "reasoning", "prompt": "Explain the trade-offs between write-through, write-back, and write-around caching for an analytics dashboard."},
-    {"id": "eval_reas_07", "category": "reasoning", "prompt": "Two trains start 180 km apart toward each other at 40 km/h and 50 km/h. A bird flies back and forth at 80 km/h until they meet. Total bird distance?"},
-    {"id": "eval_reas_08", "category": "reasoning", "prompt": "A distributed job queue processes some tasks twice after a network partition. Explain how to make the consumer idempotent."},
-    {"id": "eval_reas_09", "category": "reasoning", "prompt": "Why does adding an index speed up SELECT queries yet slow down high-throughput INSERT workloads?"},
-    {"id": "eval_reas_10", "category": "reasoning", "prompt": "You deploy a new model version and latency improves 20%, yet conversion drops 2%. Design an investigation checklist."},
+    {
+        "id": "eval_reas_01",
+        "category": "reasoning",
+        "prompt": "Three switches outside a closed room control three incandescent bulbs inside. You may enter once. How do you identify each switch?",
+    },
+    {
+        "id": "eval_reas_02",
+        "category": "reasoning",
+        "prompt": "A database replica lags behind primary every night at 2 AM during low user traffic. List four likely causes and how to verify each.",
+    },
+    {
+        "id": "eval_reas_03",
+        "category": "reasoning",
+        "prompt": "You have 12 coins and one counterfeit coin of unknown weight (lighter or heavier). Outline a 3-weighing balance scale plan.",
+    },
+    {
+        "id": "eval_reas_04",
+        "category": "reasoning",
+        "prompt": "Compare optimistic locking and pessimistic locking for a high-contention inventory checkout service.",
+    },
+    {
+        "id": "eval_reas_05",
+        "category": "reasoning",
+        "prompt": "A microservice shows rising RSS memory over days despite flat heap usage in the language profiler. Diagnose the top suspects.",
+    },
+    {
+        "id": "eval_reas_06",
+        "category": "reasoning",
+        "prompt": "Explain the trade-offs between write-through, write-back, and write-around caching for an analytics dashboard.",
+    },
+    {
+        "id": "eval_reas_07",
+        "category": "reasoning",
+        "prompt": "Two trains start 180 km apart toward each other at 40 km/h and 50 km/h. A bird flies back and forth at 80 km/h until they meet. Total bird distance?",
+    },
+    {
+        "id": "eval_reas_08",
+        "category": "reasoning",
+        "prompt": "A distributed job queue processes some tasks twice after a network partition. Explain how to make the consumer idempotent.",
+    },
+    {
+        "id": "eval_reas_09",
+        "category": "reasoning",
+        "prompt": "Why does adding an index speed up SELECT queries yet slow down high-throughput INSERT workloads?",
+    },
+    {
+        "id": "eval_reas_10",
+        "category": "reasoning",
+        "prompt": "You deploy a new model version and latency improves 20%, yet conversion drops 2%. Design an investigation checklist.",
+    },
     # Chat (10)
-    {"id": "eval_chat_01", "category": "chat", "prompt": "Give three practical tips for adjusting to a 9-hour eastward jet lag shift over a long weekend."},
-    {"id": "eval_chat_02", "category": "chat", "prompt": "Explain how noise-canceling headphones work to a curious middle-school student in plain language."},
-    {"id": "eval_chat_03", "category": "chat", "prompt": "Write a brief, polite email declining a meeting invite while proposing an async written update."},
-    {"id": "eval_chat_04", "category": "chat", "prompt": "Compare cast iron, carbon steel, and stainless steel skillets for everyday home cooking."},
-    {"id": "eval_chat_05", "category": "chat", "prompt": "Suggest a balanced beginner 3-day-per-week bodyweight strength routine requiring no equipment."},
-    {"id": "eval_chat_06", "category": "chat", "prompt": "Why do stars twinkle at night while planets usually appear to shine steadily?"},
-    {"id": "eval_chat_07", "category": "chat", "prompt": "Outline the core steps to brew a clean pour-over coffee using a V60 dripper."},
-    {"id": "eval_chat_08", "category": "chat", "prompt": "Give five concise editing habits that make technical documentation easier to scan and trust."},
-    {"id": "eval_chat_09", "category": "chat", "prompt": "Explain the difference between weather and climate using one concrete everyday analogy."},
-    {"id": "eval_chat_10", "category": "chat", "prompt": "Recommend a packing checklist for a 3-day rainy mountain cabin trip with limited car space."},
+    {
+        "id": "eval_chat_01",
+        "category": "chat",
+        "prompt": "Give three practical tips for adjusting to a 9-hour eastward jet lag shift over a long weekend.",
+    },
+    {
+        "id": "eval_chat_02",
+        "category": "chat",
+        "prompt": "Explain how noise-canceling headphones work to a curious middle-school student in plain language.",
+    },
+    {
+        "id": "eval_chat_03",
+        "category": "chat",
+        "prompt": "Write a brief, polite email declining a meeting invite while proposing an async written update.",
+    },
+    {
+        "id": "eval_chat_04",
+        "category": "chat",
+        "prompt": "Compare cast iron, carbon steel, and stainless steel skillets for everyday home cooking.",
+    },
+    {
+        "id": "eval_chat_05",
+        "category": "chat",
+        "prompt": "Suggest a balanced beginner 3-day-per-week bodyweight strength routine requiring no equipment.",
+    },
+    {
+        "id": "eval_chat_06",
+        "category": "chat",
+        "prompt": "Why do stars twinkle at night while planets usually appear to shine steadily?",
+    },
+    {
+        "id": "eval_chat_07",
+        "category": "chat",
+        "prompt": "Outline the core steps to brew a clean pour-over coffee using a V60 dripper.",
+    },
+    {
+        "id": "eval_chat_08",
+        "category": "chat",
+        "prompt": "Give five concise editing habits that make technical documentation easier to scan and trust.",
+    },
+    {
+        "id": "eval_chat_09",
+        "category": "chat",
+        "prompt": "Explain the difference between weather and climate using one concrete everyday analogy.",
+    },
+    {
+        "id": "eval_chat_10",
+        "category": "chat",
+        "prompt": "Recommend a packing checklist for a 3-day rainy mountain cabin trip with limited car space.",
+    },
     # Structured (10)
-    {"id": "eval_str_01", "category": "structured", "prompt": "Return a JSON object describing a REST endpoint for creating an invoice with fields path, method, request_body, and response_codes."},
-    {"id": "eval_str_02", "category": "structured", "prompt": "Write a SQL query using a CTE and window function to find the top 3 earners per department."},
-    {"id": "eval_str_03", "category": "structured", "prompt": "Write a valid GitHub Actions YAML workflow that runs pytest and ruff on pull requests to main."},
-    {"id": "eval_str_04", "category": "structured", "prompt": "Convert this sentence into JSON with keys person, action, location, and date: 'Alice presented the Q4 audit in Seattle on January 14.'"},
-    {"id": "eval_str_05", "category": "structured", "prompt": "Write a PostgreSQL DDL table definition for orders with UUID primary key, foreign key to customers, status check constraint, and created_at."},
-    {"id": "eval_str_06", "category": "structured", "prompt": "Write a concise Dockerfile for a multi-stage Python 3.12 application running as a non-root user."},
-    {"id": "eval_str_07", "category": "structured", "prompt": "Provide a Markdown table comparing SQLite, PostgreSQL, and DuckDB across concurrency, hosting model, and best use case."},
-    {"id": "eval_str_08", "category": "structured", "prompt": "Write a JSON Schema (draft 2020-12) validating a user profile with required username, email, and optional integer age >= 0."},
-    {"id": "eval_str_09", "category": "structured", "prompt": "Write a SQL query to detect duplicate emails in a users table and return each email with its occurrence count."},
-    {"id": "eval_str_10", "category": "structured", "prompt": "Write a clean nginx server block proxying /api/ to localhost:8000 with standard forwarded headers."},
+    {
+        "id": "eval_str_01",
+        "category": "structured",
+        "prompt": "Return a JSON object describing a REST endpoint for creating an invoice with fields path, method, request_body, and response_codes.",
+    },
+    {
+        "id": "eval_str_02",
+        "category": "structured",
+        "prompt": "Write a SQL query using a CTE and window function to find the top 3 earners per department.",
+    },
+    {
+        "id": "eval_str_03",
+        "category": "structured",
+        "prompt": "Write a valid GitHub Actions YAML workflow that runs pytest and ruff on pull requests to main.",
+    },
+    {
+        "id": "eval_str_04",
+        "category": "structured",
+        "prompt": "Convert this sentence into JSON with keys person, action, location, and date: 'Alice presented the Q4 audit in Seattle on January 14.'",
+    },
+    {
+        "id": "eval_str_05",
+        "category": "structured",
+        "prompt": "Write a PostgreSQL DDL table definition for orders with UUID primary key, foreign key to customers, status check constraint, and created_at.",
+    },
+    {
+        "id": "eval_str_06",
+        "category": "structured",
+        "prompt": "Write a concise Dockerfile for a multi-stage Python 3.12 application running as a non-root user.",
+    },
+    {
+        "id": "eval_str_07",
+        "category": "structured",
+        "prompt": "Provide a Markdown table comparing SQLite, PostgreSQL, and DuckDB across concurrency, hosting model, and best use case.",
+    },
+    {
+        "id": "eval_str_08",
+        "category": "structured",
+        "prompt": "Write a JSON Schema (draft 2020-12) validating a user profile with required username, email, and optional integer age >= 0.",
+    },
+    {
+        "id": "eval_str_09",
+        "category": "structured",
+        "prompt": "Write a SQL query to detect duplicate emails in a users table and return each email with its occurrence count.",
+    },
+    {
+        "id": "eval_str_10",
+        "category": "structured",
+        "prompt": "Write a clean nginx server block proxying /api/ to localhost:8000 with standard forwarded headers.",
+    },
 )
 
 
@@ -262,11 +460,13 @@ def resolve_drafter_profile(
     cfg_path = root / "config.json"
     if cfg_path.is_file():
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    dflash_cfg = raw_cfg.get("dflash_config") if isinstance(raw_cfg.get("dflash_config"), dict) else {}
+    dflash_cfg = (
+        raw_cfg.get("dflash_config") if isinstance(raw_cfg.get("dflash_config"), dict) else {}
+    )
 
-    tids_raw = dflash_cfg.get("target_layer_ids") or raw_cfg.get("target_layer_ids") or ()
+    tids_raw = (dflash_cfg or {}).get("target_layer_ids") or raw_cfg.get("target_layer_ids") or ()
     target_layer_ids = tuple(int(x) for x in tids_raw)
-    block_size = int(dflash_cfg.get("block_size") or raw_cfg.get("block_size") or 16)
+    block_size = int((dflash_cfg or {}).get("block_size") or raw_cfg.get("block_size") or 16)
     version = int(t.dflash_version or 2)
     family = f"dflash{version}"
 
@@ -407,7 +607,9 @@ def build_draft_recipe(
     diag_vals = sorted(
         float(v["mean_diag"])
         for k, v in hm.items()
-        if not k.startswith("_") and isinstance(v, dict) and float(v.get("mean_diag", 0.0) or 0.0) > 0.0
+        if not k.startswith("_")
+        and isinstance(v, dict)
+        and float(v.get("mean_diag", 0.0) or 0.0) > 0.0
     )
     med_diag = diag_vals[len(diag_vals) // 2] if diag_vals else 0.0
 
@@ -417,7 +619,9 @@ def build_draft_recipe(
     high_numel = sum(n for _, r, n in quant_items if r in profile.high_floor_roles)
     low_numel = total_q_numel - high_numel
     lo_min = min(base_rates)
-    while chosen_floor > lo_min and (high_numel * chosen_floor + low_numel * lo_min) > (total_q_numel * float(target_bpw) + 1e-6):
+    while chosen_floor > lo_min and (high_numel * chosen_floor + low_numel * lo_min) > (
+        total_q_numel * float(target_bpw) + 1e-6
+    ):
         below = [b for b in _VALID_DRAFT_BITS if b < chosen_floor]
         chosen_floor = below[-1] if below else lo_min
 

@@ -117,7 +117,11 @@ def recommend_hreg(
         return float(base_hreg)
     candidates.sort()
     mid = len(candidates) // 2
-    med = candidates[mid] if len(candidates) % 2 == 1 else 0.5 * (candidates[mid - 1] + candidates[mid])
+    med = (
+        candidates[mid]
+        if len(candidates) % 2 == 1
+        else 0.5 * (candidates[mid - 1] + candidates[mid])
+    )
     return round(float(max(min_hreg, min(max_hreg, med))), 5)
 
 
@@ -144,7 +148,9 @@ def optimal_shrink_hessian(
     - ``"linear"``: Simple inverse sample-ratio shrinkage (legacy fallback).
     """
     if method not in ("oas", "ledoit_wolf", "linear"):
-        raise ValueError(f"unsupported shrinkage method {method!r}; expected 'oas', 'ledoit_wolf', or 'linear'")
+        raise ValueError(
+            f"unsupported shrinkage method {method!r}; expected 'oas', 'ledoit_wolf', or 'linear'"
+        )
 
     m = 0.5 * (h_mat.detach().to(torch.float32) + h_mat.detach().to(torch.float32).T)
     dim = int(m.shape[0])
@@ -225,7 +231,9 @@ def optimal_shrink_hessian(
 
     # Effective-rank adaptive ridge: stronger when empirical rank is much smaller than dim.
     rank_deficit = max(0.0, 1.0 - eff_rank / max(p, 1.0))
-    adaptive_ridge = float(base_ridge) * (1.0 + 9.0 * rank_deficit * max(0.0, 1.0 - ratio / max(min_full_rank_ratio, 1e-6)))
+    adaptive_ridge = float(base_ridge) * (
+        1.0 + 9.0 * rank_deficit * max(0.0, 1.0 - ratio / max(min_full_rank_ratio, 1e-6))
+    )
     shrunk.diagonal().add_(adaptive_ridge * mean_diag)
 
     lam_max, lam_min = _estimate_spectral_bounds(shrunk)
@@ -292,10 +300,14 @@ def compute_survival_weighted_token_weights(
        ``use_exact_survival=False``.
     """
     t = target_probs_or_logits.detach().to(torch.float64)
-    has_full_logits = t.ndim >= 2 and t.shape[-1] > 1 and (
-        (draft_ref_logits is not None and t.shape == draft_ref_logits.shape)
-        or t.min().item() < 0.0
-        or t.max().item() > 1.0 + 1e-3
+    has_full_logits = (
+        t.ndim >= 2
+        and t.shape[-1] > 1
+        and (
+            (draft_ref_logits is not None and t.shape == draft_ref_logits.shape)
+            or t.min().item() < 0.0
+            or t.max().item() > 1.0 + 1e-3
+        )
     )
 
     mean_tv = 0.0
@@ -332,11 +344,9 @@ def compute_survival_weighted_token_weights(
         pad = n_full * b_draft - n_tok
 
         if use_exact_survival:
-            a_blk = (
-                F.pad(flat_alpha, (0, pad), value=0.0)
-                if pad > 0
-                else flat_alpha
-            ).reshape(n_full, b_draft)
+            a_blk = (F.pad(flat_alpha, (0, pad), value=0.0) if pad > 0 else flat_alpha).reshape(
+                n_full, b_draft
+            )
             # Prefix survival S_{j-1} = prod_{l < j} alpha_l (with S_{-1} = 1).
             ones = torch.ones((n_full, 1), dtype=torch.float64, device=a_blk.device)
             prefix = torch.cumprod(torch.cat([ones, a_blk[:, :-1]], dim=1), dim=1)
@@ -346,7 +356,9 @@ def compute_survival_weighted_token_weights(
                 cont[:, j] = 1.0 + a_blk[:, j + 1] * cont[:, j + 1]
             pos_w = (prefix * cont).reshape(-1)[:n_tok]
         else:
-            pos_idx = torch.arange(n_tok, device=flat_alpha.device, dtype=torch.float64) % float(b_draft)
+            pos_idx = torch.arange(n_tok, device=flat_alpha.device, dtype=torch.float64) % float(
+                b_draft
+            )
             pos_w = torch.pow(float(gamma_pos), pos_idx)
 
         raw = raw.reshape(-1) * pos_w.clamp(min=eps)
@@ -437,7 +449,9 @@ def compute_draft_subspace_metric(
 
             w_sub = head_w[idx] * jac_scale.unsqueeze(-1)  # [b, k, d]
             w_bar = torch.einsum("bk,bkd->bd", p_k, w_sub).unsqueeze(1)
-            centered = (w_sub - w_bar) * torch.sqrt((p_k * wt[r0:r1].unsqueeze(-1)).clamp(min=0.0)).unsqueeze(-1)
+            centered = (w_sub - w_bar) * torch.sqrt(
+                (p_k * wt[r0:r1].unsqueeze(-1)).clamp(min=0.0)
+            ).unsqueeze(-1)
             flat_m = centered.reshape(-1, dim)
             lm_gram.addmm_(flat_m.T, flat_m)
         lm_gram = (0.5 * (lm_gram + lm_gram.T)) / w_sum
@@ -451,7 +465,12 @@ def compute_draft_subspace_metric(
         w_sel = selector_hidden_proj.detach().to(device=head_w.device, dtype=torch.float32)
         rank = int(w_sel.shape[0])
         if selector_pair_energy is not None:
-            lam_sel = selector_pair_energy.detach().to(device=head_w.device, dtype=torch.float32).reshape(rank).clamp(min=0.0)
+            lam_sel = (
+                selector_pair_energy.detach()
+                .to(device=head_w.device, dtype=torch.float32)
+                .reshape(rank)
+                .clamp(min=0.0)
+            )
         else:
             lam_sel = torch.ones((rank,), dtype=torch.float32, device=head_w.device)
         # Match scale relative to unary Fisher trace so selector_eta is dimensionless.
@@ -508,7 +527,9 @@ def compute_draft_hout_diag_from_grads(
     return out
 
 
-def _apply_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6) -> torch.Tensor:
+def _apply_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6
+) -> torch.Tensor:
     rms = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + float(eps))
     y = x * rms
     if weight is not None:
@@ -582,10 +603,17 @@ def solve_subspace_draft_ridge(
     hq = h_quant.detach().reshape(-1, h_quant.shape[-1]).to(torch.float32)
     hr = h_ref.detach().to(device=hq.device, dtype=torch.float32).reshape(-1, h_ref.shape[-1])
     if hq.shape != hr.shape:
-        raise ValueError(f"h_quant shape {tuple(hq.shape)} must match h_ref shape {tuple(hr.shape)}")
+        raise ValueError(
+            f"h_quant shape {tuple(hq.shape)} must match h_ref shape {tuple(hr.shape)}"
+        )
 
     n_tok, dim = int(hq.shape[0]), int(hq.shape[1])
-    w_tok = token_weights.detach().to(device=hq.device, dtype=torch.float32).reshape(n_tok).clamp(min=1e-8)
+    w_tok = (
+        token_weights.detach()
+        .to(device=hq.device, dtype=torch.float32)
+        .reshape(n_tok)
+        .clamp(min=1e-8)
+    )
     sqrt_w = torch.sqrt(w_tok).unsqueeze(-1)
 
     val_n = max(1, int(round(n_tok * float(val_fraction)))) if n_tok >= 4 else 0
@@ -626,7 +654,9 @@ def solve_subspace_draft_ridge(
         a_mat.diagonal().add_(lam)
         rhs = b_vec + lam
         try:
-            s_raw = torch.linalg.solve(a_mat.to(torch.float64), rhs.to(torch.float64)).to(torch.float32)
+            s_raw = torch.linalg.solve(a_mat.to(torch.float64), rhs.to(torch.float64)).to(
+                torch.float32
+            )
             solver_kind = "coupled_hadamard"
         except RuntimeError:
             num = (hqw * hrw).sum(dim=0) * diag_g + lam
@@ -642,7 +672,9 @@ def solve_subspace_draft_ridge(
 
     lo = 1.0 - float(max_rel_step)
     hi = 1.0 + float(max_rel_step)
-    s_clamped = torch.where(torch.isfinite(s_raw), s_raw, torch.ones_like(s_raw)).clamp(min=lo, max=hi)
+    s_clamped = torch.where(torch.isfinite(s_raw), s_raw, torch.ones_like(s_raw)).clamp(
+        min=lo, max=hi
+    )
 
     if base_scale is not None:
         base_f = base_scale.detach().to(device=hq.device, dtype=torch.float32)
@@ -682,8 +714,7 @@ def solve_subspace_draft_ridge(
     )
     rel_gain = (val_before - val_after) / max(val_before, 1e-18)
     accepted = bool(
-        val_before > float(min_abs_mse)
-        and val_after < val_before * (1.0 - float(min_rel_gain))
+        val_before > float(min_abs_mse) and val_after < val_before * (1.0 - float(min_rel_gain))
     )
 
     if accepted:

@@ -48,15 +48,26 @@ def compute_eh14_scales_with_guards(
     eps = 1e-12
 
     if H_damped.ndim == 2:
-        h_diag = torch.diagonal(H_damped).detach().to(device=device, dtype=torch.float64).clamp(min=0.0)
+        h_diag = (
+            torch.diagonal(H_damped).detach().to(device=device, dtype=torch.float64).clamp(min=0.0)
+        )
     else:
-        h_diag = H_damped.detach().to(device=device, dtype=torch.float64).reshape(in_dim).clamp(min=0.0)
+        h_diag = (
+            H_damped.detach().to(device=device, dtype=torch.float64).reshape(in_dim).clamp(min=0.0)
+        )
 
     if H_out is not None:
         if H_out.ndim == 2:
-            ho_diag = torch.diagonal(H_out).detach().to(device=device, dtype=torch.float64).clamp(min=eps)
+            ho_diag = (
+                torch.diagonal(H_out).detach().to(device=device, dtype=torch.float64).clamp(min=eps)
+            )
         else:
-            ho_diag = H_out.detach().to(device=device, dtype=torch.float64).reshape(out_dim).clamp(min=eps)
+            ho_diag = (
+                H_out.detach()
+                .to(device=device, dtype=torch.float64)
+                .reshape(out_dim)
+                .clamp(min=eps)
+            )
         ho_diag = ho_diag / ho_diag.mean().clamp(min=eps)
     else:
         ho_diag = torch.ones(out_dim, dtype=torch.float64, device=device)
@@ -95,13 +106,17 @@ def compute_eh14_scales_with_guards(
             w_cur = w64 / (su_mag.unsqueeze(1) * sv_mag.clamp(min=eps).unsqueeze(0))
             r_rms = torch.sqrt((w_cur * w_cur).mean(dim=1).clamp(min=eps))
             r_geom = torch.exp(torch.log(r_rms).mean())
-            su_mag = (su_mag * (r_rms / r_geom.clamp(min=eps)).pow(alpha)).clamp(1.0 / max_scale, max_scale)
+            su_mag = (su_mag * (r_rms / r_geom.clamp(min=eps)).pow(alpha)).clamp(
+                1.0 / max_scale, max_scale
+            )
 
             w_cur = w64 / (su_mag.unsqueeze(1) * sv_mag.clamp(min=eps).unsqueeze(0))
             c_rms = torch.sqrt((w_cur * w_cur).mean(dim=0).clamp(min=eps))
             if bool(alive_col.any()):
                 c_geom = torch.exp(torch.log(c_rms[alive_col]).mean())
-                sv_mag = (sv_mag * (c_rms / c_geom.clamp(min=eps)).pow(alpha)).clamp(1.0 / max_scale, max_scale)
+                sv_mag = (sv_mag * (c_rms / c_geom.clamp(min=eps)).pow(alpha)).clamp(
+                    1.0 / max_scale, max_scale
+                )
         # Scale sv_mag to match residual weight magnitude.
         w_scaled = w64 / su_mag.clamp(min=eps).unsqueeze(1)
         sv_mag = torch.sqrt((w_scaled * w_scaled).mean(dim=0))
@@ -121,7 +136,11 @@ def compute_eh14_scales_with_guards(
     alive_row = ~dead_row
     if bool(alive_row.any()):
         u_floor = 0.10 * float(torch.median(su_mag[alive_row]).item())
-        su_mag = torch.where(dead_row, torch.full_like(su_mag, max(u_floor, eps)), su_mag.clamp(min=max(u_floor, eps)))
+        su_mag = torch.where(
+            dead_row,
+            torch.full_like(su_mag, max(u_floor, eps)),
+            su_mag.clamp(min=max(u_floor, eps)),
+        )
     else:
         su_mag = torch.ones_like(su_mag)
 
@@ -129,7 +148,9 @@ def compute_eh14_scales_with_guards(
     if bool(alive_col.any()):
         v_med = float(torch.median(sv_mag[alive_col]).item())
         v_floor = 0.10 * v_med
-        sv_mag = torch.where(alive_col, sv_mag.clamp(min=max(v_floor, eps)), torch.zeros_like(sv_mag))
+        sv_mag = torch.where(
+            alive_col, sv_mag.clamp(min=max(v_floor, eps)), torch.zeros_like(sv_mag)
+        )
     else:
         sv_mag = torch.zeros_like(sv_mag)
 
@@ -168,7 +189,10 @@ def compute_eh14_scales_with_guards(
         prod = su_fp16.abs().to(torch.float32) * xmax32
         over = prod >= FP16_OVERFLOW_LIMIT
         if bool(over.any()):
-            safe_mag = torch.floor((FP16_OVERFLOW_LIMIT * 0.995) / xmax32[over].clamp(min=1e-12) * 1024.0) / 1024.0
+            safe_mag = (
+                torch.floor((FP16_OVERFLOW_LIMIT * 0.995) / xmax32[over].clamp(min=1e-12) * 1024.0)
+                / 1024.0
+            )
             su_fp16[over] = (safe_mag * s_u[over].to(torch.float32)).to(torch.float16)
 
     meta = {
@@ -209,7 +233,9 @@ def compute_block16_hot_first_order(
     offsets = torch.arange(16, dtype=torch.long, device=device)
     perm_full = (block_order.unsqueeze(1) * 16 + offsets.unsqueeze(0)).reshape(-1)
     if n_full < n:
-        perm = torch.cat([perm_full, torch.arange(n_full, n, dtype=torch.long, device=device)], dim=0)
+        perm = torch.cat(
+            [perm_full, torch.arange(n_full, n, dtype=torch.long, device=device)], dim=0
+        )
     else:
         perm = perm_full
     inv_perm = torch.argsort(perm)
@@ -281,9 +307,15 @@ def refit_scales_kronecker_fp16(
     else:
         su_cap = su_max_abs.detach().to(device=device, dtype=work_dtype).reshape(in_dim).abs()
 
-    zv_mask = None if zero_v is None else zero_v.detach().to(device=device, dtype=torch.bool).reshape(out_dim)
+    zv_mask = (
+        None
+        if zero_v is None
+        else zero_v.detach().to(device=device, dtype=torch.bool).reshape(out_dim)
+    )
 
-    def _project_fp16(u_vec: torch.Tensor, v_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _project_fp16(
+        u_vec: torch.Tensor, v_vec: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         u_c = u_vec.clone()
         v_c = v_vec.clone()
         if su_cap is not None:
@@ -306,7 +338,9 @@ def refit_scales_kronecker_fp16(
         sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim),
     )
     hw = hin_w @ w_w
-    init_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype))
+    init_loss = _kronecker_loss(
+        w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype)
+    )
     best_loss = init_loss
 
     cur_su = best_su16.to(work_dtype)
@@ -389,9 +423,13 @@ def refit_scales_kronecker_fp16(
         cur_sv = sv_next
 
         cand_su16, cand_sv16 = _project_fp16(cur_su, cur_sv)
-        cand_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), cand_sv16.to(work_dtype))
+        cand_loss = _kronecker_loss(
+            w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), cand_sv16.to(work_dtype)
+        )
         if sv_ulp_cand is not None:
-            ulp_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), sv_ulp_cand.to(work_dtype))
+            ulp_loss = _kronecker_loss(
+                w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), sv_ulp_cand.to(work_dtype)
+            )
             if ulp_loss < cand_loss:
                 cand_sv16 = sv_ulp_cand
                 cand_loss = ulp_loss
@@ -449,10 +487,15 @@ def refit_scales_kronecker_batch_fp16(
     su_cap = (
         None
         if su_max_abs_batch is None
-        else su_max_abs_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, in_dim).abs()
+        else su_max_abs_batch.detach()
+        .to(device=device, dtype=work_dtype)
+        .reshape(bsz, in_dim)
+        .abs()
     )
 
-    def _project_fp16_b(u_vec: torch.Tensor, v_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _project_fp16_b(
+        u_vec: torch.Tensor, v_vec: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         u_c = u_vec if su_cap is None else torch.clamp(u_vec, min=-su_cap, max=su_cap)
         u16 = u_c.to(torch.float16)
         v16 = v_vec.to(torch.float16)
@@ -538,7 +581,9 @@ def refit_scales_kronecker_batch_fp16(
         cur_sv = torch.where(improved.unsqueeze(1), best_sv16.to(work_dtype), cur_sv)
 
     # Single host sync for all B loss triples.
-    packed_losses = torch.stack((init_loss_b, best_loss_b, den_loss_b), dim=0).to(torch.float64).tolist()
+    packed_losses = (
+        torch.stack((init_loss_b, best_loss_b, den_loss_b), dim=0).to(torch.float64).tolist()
+    )
     return (
         best_su16,
         best_sv16,

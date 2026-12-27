@@ -92,7 +92,10 @@ def test_self_heal_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> None:
 
     groups = [
         TensorGroupSens(
-            name="L46.v_proj", numel=100, kl_by_bits=_c(0.05), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)
+            name="L46.v_proj",
+            numel=100,
+            kl_by_bits=_c(0.05),
+            allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0),
         ),
         TensorGroupSens(
             name="L18.mlp", numel=100, kl_by_bits=_c(0.002), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)
@@ -303,7 +306,18 @@ def test_pack_llama_cli_subcommands(tmp_path: Path) -> None:
     )
     assert q_default.stock_cal is False
     q_stock = parser.parse_args(
-        ["quant", "--model", "m", "--work-dir", "w", "--out-dir", "o", "--bits", "3.0", "--stock-cal"]
+        [
+            "quant",
+            "--model",
+            "m",
+            "--work-dir",
+            "w",
+            "--out-dir",
+            "o",
+            "--bits",
+            "3.0",
+            "--stock-cal",
+        ]
     )
     assert q_stock.stock_cal is True
     p_args = parser.parse_args(["publish", "--out-dir", "o", "--model-name", "M", "--bits", "3.0"])

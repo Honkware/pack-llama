@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 adjoint = ["transformers>=4.45"]
 xet = ["hf-xet>=1.1"]
-dev = ["pytest>=8.3", "ruff>=0.8"]
+dev = ["mypy>=1.14", "pytest>=8.3", "ruff>=0.8"]
 
 [project.scripts]
 pack-llama = "pack_llama.cli:main"
@@ -37,6 +37,12 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
 
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["gpu: requires CUDA GPU"]

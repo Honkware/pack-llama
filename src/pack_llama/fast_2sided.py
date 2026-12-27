@@ -166,14 +166,21 @@ class _PackedSymHandle:
 
     def with_diag_div(self, div_sq: torch.Tensor) -> _PackedSymHandle:
         """Return a shallow handle scaling H_out by diag(div_sq)^{-1/2} on both sides."""
-        inv_d = div_sq.detach().flatten().to(device="cpu", dtype=torch.float32).clamp(min=1e-12).rsqrt()
+        inv_d = (
+            div_sq.detach().flatten().to(device="cpu", dtype=torch.float32).clamp(min=1e-12).rsqrt()
+        )
         new_scale = inv_d if self._diag_scale is None else (self._diag_scale * inv_d)
         new_diag = (
-            (self._diag_cache.float() / div_sq.to(device=self._diag_cache.device, dtype=torch.float32).clamp(min=1e-12))
+            (
+                self._diag_cache.float()
+                / div_sq.to(device=self._diag_cache.device, dtype=torch.float32).clamp(min=1e-12)
+            )
             if self._diag_cache is not None
             else None
         )
-        return _PackedSymHandle(self.packed_1d, self.n, key=self.key, diag_1d=new_diag, diag_scale=new_scale)
+        return _PackedSymHandle(
+            self.packed_1d, self.n, key=self.key, diag_1d=new_diag, diag_scale=new_scale
+        )
 
     def dim(self) -> int:
         return 2
@@ -207,7 +214,11 @@ class _PackedSymHandle:
     def unpack_scaled(self, device: torch.device, scale: torch.Tensor | None) -> torch.Tensor:
         if self._diag_scale is not None:
             ds = self._diag_scale.to(device=device, dtype=torch.float32)
-            eff = ds if scale is None else (scale.flatten().to(device=device, dtype=torch.float32) * ds)
+            eff = (
+                ds
+                if scale is None
+                else (scale.flatten().to(device=device, dtype=torch.float32) * ds)
+            )
         else:
             eff = scale
         return unpack_sym_fast(self.packed_1d, self.n, device, scale=eff)
@@ -236,7 +247,11 @@ def unpack_sym_fast(
     out = torch.empty((n, n), dtype=torch.float32, device=device)
 
     if _HAS_TRITON and device.type == "cuda":
-        s_dev = scale.flatten().to(device=device, dtype=torch.float32).contiguous() if scale is not None else p_dev
+        s_dev = (
+            scale.flatten().to(device=device, dtype=torch.float32).contiguous()
+            if scale is not None
+            else p_dev
+        )
         grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
         _unpack_sym_scaled_kernel[grid](
             p_dev,
@@ -399,14 +414,20 @@ def ribbon_ldlq_2hess(
                         r_vec = ar_m[:cnt]
                         a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=tiles_k - 1)
                         u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
-                        L_win = Lk_band[a_min : a_max + 1, :cnt].permute(0, 2, 1, 3).reshape(T, 16, 16 * cnt)
+                        L_win = (
+                            Lk_band[a_min : a_max + 1, :cnt]
+                            .permute(0, 2, 1, 3)
+                            .reshape(T, 16, 16 * cnt)
+                        )
                         G_win = G_rib[a_grid, u_grid].reshape(T, 16 * cnt, 16)
                         fb_rib = torch.bmm(L_win, G_win)
                     else:
                         fb_rib = 0.0
 
                     tiles = (W4[a, :, c, :] + F4[a, :, c, :] + fb_rib).reshape(-1, 256)
-                    quant_w, quant_i = quant_mod.quantize_tiles_multigpu(tiles[:, perm].contiguous(), quant_args)
+                    quant_w, quant_i = quant_mod.quantize_tiles_multigpu(
+                        tiles[:, perm].contiguous(), quant_args
+                    )
                     quant_w = quant_w[:, perm_i].view(-1, 16, 16)
                     Q4[a, :, c, :] = quant_w
                     encoded[a, c] = quant_i
@@ -530,7 +551,9 @@ def install_fast_2sided_hooks(
 
         def _fast_prepare_H_out(H_out, sv, quant_args, verbose, device):
             dev = torch.device(device)
-            sigma_reg_out = float(quant_args.get("sigma_reg_out", quant_args.get("sigma_reg", 0.025)))
+            sigma_reg_out = float(
+                quant_args.get("sigma_reg_out", quant_args.get("sigma_reg", 0.025))
+            )
             had_n = int(getattr(exl3_quant_mod, "had_n", 128))
             key = str(quant_args.get("key") or "")
             keep_H = bool(verbose or quant_args.get("no_refit"))
@@ -573,7 +596,9 @@ def install_fast_2sided_hooks(
             L_out.diagonal().fill_(0.0)
             L_out_dev = L_out.to(dev)
             if cache_file is not None and not cache_file.is_file():
-                tmp_path = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                tmp_path = cache_file.with_name(
+                    f"{cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                )
                 try:
                     from safetensors.torch import save_file
 
@@ -602,7 +627,13 @@ def install_fast_2sided_hooks(
         orig_had_r = exl3_quant_mod.blockwise_preapply_had_r_
 
         def _fast_blockwise_had_r_(x: torch.Tensor, had_dim: int):
-            if had_dim == 128 and x.is_cuda and x.dtype == torch.float32 and x.is_contiguous() and x.shape[-1] % 128 == 0:
+            if (
+                had_dim == 128
+                and x.is_cuda
+                and x.dtype == torch.float32
+                and x.is_contiguous()
+                and x.shape[-1] % 128 == 0
+            ):
                 x2d = x.view(-1, x.shape[-1])
                 ext_had_r_128(x2d, x2d, None, None, 1.0)
                 return
@@ -612,7 +643,9 @@ def install_fast_2sided_hooks(
 
     # 4. Hook original_H + unrotate_H -> cache H_orig keyed on (su, H, H._version)
     unrot_lock = threading.Lock()
-    unrot_cache: dict[tuple[int, int, int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    unrot_cache: dict[
+        tuple[int, int, int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = {}
     unrot_order: list[tuple[int, int, int, tuple[int, ...], int]] = []
 
     if hasattr(exl3_quant_mod, "unrotate_H"):
@@ -669,7 +702,11 @@ def install_fast_2sided_hooks(
             from safetensors import safe_open
 
             hin = hout = None
-            path = os.path.join(args["hessians"], linear.key + ".safetensors") if args.get("hessians") else None
+            path = (
+                os.path.join(args["hessians"], linear.key + ".safetensors")
+                if args.get("hessians")
+                else None
+            )
             if path and os.path.exists(path):
                 two_sided = not args.get("hessians_one_sided")
                 with safe_open(path, framework="pt", device="cpu") as f:
@@ -685,9 +722,17 @@ def install_fast_2sided_hooks(
                                 t_out, linear.out_features, key=linear.key, diag_1d=t_diag
                             )
                         else:
-                            hout = orig_unpack_sym(t_out, linear.out_features) if orig_unpack_sym else t_out
-                assert hin is None or hin.shape == (linear.in_features, linear.in_features), f"{linear.key}: hin shape"
-                assert hout is None or hout.shape == (linear.out_features, linear.out_features), f"{linear.key}: hout shape"
+                            hout = (
+                                orig_unpack_sym(t_out, linear.out_features)
+                                if orig_unpack_sym
+                                else t_out
+                            )
+                assert hin is None or hin.shape == (linear.in_features, linear.in_features), (
+                    f"{linear.key}: hin shape"
+                )
+                assert hout is None or hout.shape == (linear.out_features, linear.out_features), (
+                    f"{linear.key}: hout shape"
+                )
             if state:
                 return capture_H[linear.qmap], hout
             hd = linear.init_H_data(False)
@@ -732,14 +777,22 @@ def install_fast_2sided_hooks(
             if "vision_" not in first_key:
                 return False
             parts = first_key.split(".")
-            mod_key = ".".join(parts[:-2]) if "layers" in parts and len(parts) >= 4 else ".".join(parts[:-1])
+            mod_key = (
+                ".".join(parts[:-2])
+                if "layers" in parts and len(parts) >= 4
+                else ".".join(parts[:-1])
+            )
             vb = int(args.get("vision_bits", 0) or 0)
             cb = str(args.get("codebook", "mul1"))
             sub = vis_root / f"vb{vb}_{cb}"
             if sub.is_dir():
                 for candidate in sub.glob("*.safetensors"):
                     stem = candidate.stem
-                    if all(str(getattr(ln, "key", "")).startswith(stem + ".") or str(getattr(ln, "key", "")) == stem for ln in linears):
+                    if all(
+                        str(getattr(ln, "key", "")).startswith(stem + ".")
+                        or str(getattr(ln, "key", "")) == stem
+                        for ln in linears
+                    ):
                         with vis_lock:
                             skipped_vision_files.add(f"qtensors/{stem}.safetensors")
                         return True
@@ -750,19 +803,71 @@ def install_fast_2sided_hooks(
                 return True
             return False
 
-        def _fast_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+        def _fast_ql_single(
+            args,
+            linears,
+            config,
+            strategy,
+            idx,
+            devices,
+            device_ratios,
+            capture_H,
+            state,
+            out_sens=None,
+        ):
             if _maybe_skip_vision(args, linears, capture_H, state):
                 return
-            return orig_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=out_sens)
+            return orig_ql_single(
+                args,
+                linears,
+                config,
+                strategy,
+                idx,
+                devices,
+                device_ratios,
+                capture_H,
+                state,
+                out_sens=out_sens,
+            )
 
-        def _fast_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+        def _fast_ql_parallel(
+            args,
+            linears,
+            config,
+            strategy,
+            idx,
+            devices,
+            device_ratios,
+            capture_H,
+            state,
+            out_sens=None,
+        ):
             if _maybe_skip_vision(args, linears, capture_H, state):
                 return
-            return orig_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=out_sens)
+            return orig_ql_parallel(
+                args,
+                linears,
+                config,
+                strategy,
+                idx,
+                devices,
+                device_ratios,
+                capture_H,
+                state,
+                out_sens=out_sens,
+            )
 
         def _fast_save_tensor(tensor, filename: str, args):
-            if isinstance(filename, str) and filename.startswith("qtensors/") and "vision_" in filename:
-                mod_key = filename[len("qtensors/") : -len(".safetensors")] if filename.endswith(".safetensors") else filename[len("qtensors/") :]
+            if (
+                isinstance(filename, str)
+                and filename.startswith("qtensors/")
+                and "vision_" in filename
+            ):
+                mod_key = (
+                    filename[len("qtensors/") : -len(".safetensors")]
+                    if filename.endswith(".safetensors")
+                    else filename[len("qtensors/") :]
+                )
                 cf = _vision_cache_file(args, mod_key)
                 dst = os.path.join(args["work_dir"], filename)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)

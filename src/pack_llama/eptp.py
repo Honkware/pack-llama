@@ -78,7 +78,9 @@ def _right_solve_h(mat: torch.Tensor, h_reg: torch.Tensor | None) -> torch.Tenso
     return torch.linalg.solve(h_reg.T, mat.T).T
 
 
-def _damped_h(h: torch.Tensor | None, lam: float, dim: int, device: torch.device) -> torch.Tensor | None:
+def _damped_h(
+    h: torch.Tensor | None, lam: float, dim: int, device: torch.device
+) -> torch.Tensor | None:
     if h is None:
         return None
     if h.ndim == 1:
@@ -195,7 +197,10 @@ def compute_eptp_target_weight(
 def run_selective_eptp_repack(
     selected_keys: list[str],
     *,
-    get_state_fn: Callable[[str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
+    get_state_fn: Callable[
+        [str],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+    ],
     repack_fn: Callable[[str, torch.Tensor], Any],
     eval_val_kld_fn: Callable[[], float],
     eta: float = 1.0,
@@ -248,7 +253,9 @@ def run_selective_eptp_repack(
     }
 
 
-def _atomic_update_shard(shard_path: Any, updates: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def _atomic_update_shard(
+    shard_path: Any, updates: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
     """Atomically replace selected tensors in a safetensors shard, returning backups for rollback."""
     import os
     import tempfile
@@ -336,9 +343,14 @@ def run_exl3_eptp_job(
     )
 
     if not train_batches or not val_batches:
-        return {"applied": False, "accepted_keys": [], "rejected_keys": [], "reason": "empty_batches"}
+        return {
+            "applied": False,
+            "accepted_keys": [],
+            "rejected_keys": [],
+            "reason": "empty_batches",
+        }
 
-    from exllamav3.modules.quant.exl3_lib import quantize as exl3_q  # type: ignore[import-not-found]
+    from exllamav3.modules.quant.exl3_lib import quantize as exl3_q
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     root = Path(out_dir)
@@ -405,13 +417,20 @@ def run_exl3_eptp_job(
                 mcg=mcg,
                 mul1=mul1,
             )
-            w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(mod.weight.dtype)
+            w_q = (w_unit * svh.to(device=dev, dtype=torch.float16).unsqueeze(1)).to(
+                mod.weight.dtype
+            )
             mod.weight.data.copy_(w_q)
 
     if not linears:
         shard_cache.clear()
         gc.collect()
-        return {"applied": False, "accepted_keys": [], "rejected_keys": [], "reason": "no_exl3_linears"}
+        return {
+            "applied": False,
+            "accepted_keys": [],
+            "rejected_keys": [],
+            "reason": "no_exl3_linears",
+        }
 
     # Capture E2E FKL gradients and input second-moment diagonals H_in_diag across train_batches.
     x_sq_acc: dict[str, torch.Tensor] = {}
@@ -487,7 +506,9 @@ def run_exl3_eptp_job(
                         chunk_size=chunk_size,
                         output_multiplier=eff_out_mult,
                         final_logit_softcapping=eff_softcap,
-                    ).mean().item()
+                    )
+                    .mean()
+                    .item()
                 )
         return float(sum(vals) / max(1, len(vals)))
 
@@ -496,7 +517,11 @@ def run_exl3_eptp_job(
         w_orig = orig_w_cpu[key].T.contiguous().float()
         w_hat = mod.weight.detach().to(torch.float32).cpu().T.contiguous()
         g_e2e = grad_acc[key].T.contiguous().float()
-        h_in_d = (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12) if key in x_sq_acc else None
+        h_in_d = (
+            (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12)
+            if key in x_sq_acc
+            else None
+        )
         h_out = _load_hout_for_key(hessians_dir, key)
         return w_orig, w_hat, g_e2e, h_in_d, h_out
 
@@ -505,7 +530,11 @@ def run_exl3_eptp_job(
         prev_w = mod.weight.data.detach().clone()
         k_bits, mcg, mul1 = q_meta[key]
         d_in = int(w_star.shape[0])
-        h_in_d = (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12) if key in x_sq_acc else torch.ones((d_in,), dtype=torch.float32)
+        h_in_d = (
+            (x_sq_acc[key] / float(max(1, x_obs.get(key, 1)))).clamp(min=1e-12)
+            if key in x_sq_acc
+            else torch.ones((d_in,), dtype=torch.float32)
+        )
         h_mat = torch.diag(h_in_d).to(device=dev, dtype=torch.float32)
         h_data = {"H": h_mat, "count": 1, "finalized": False, "device": dev}
         quant_args: dict[str, Any] = {

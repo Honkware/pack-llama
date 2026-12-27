@@ -71,15 +71,15 @@ def detect_dflash_draft(
     has_target_layer_ids = bool(
         cfg.get("target_layer_ids")
         or raw.get("target_layer_ids")
-        or dflash_cfg.get("target_layer_ids")
+        or (dflash_cfg or {}).get("target_layer_ids")
     )
     has_top_fc = any(n in ("fc.weight", "encoder.fc.weight") for n in name_list)
     if has_top_fc and has_target_layer_ids:
         is_v2 = bool(
-            dflash_cfg.get("selector_rank")
+            (dflash_cfg or {}).get("selector_rank")
             or cfg.get("selector_rank")
             or raw.get("selector_rank")
-            or dflash_cfg.get("conv_kernel_size")
+            or (dflash_cfg or {}).get("conv_kernel_size")
             or cfg.get("conv_kernel_size")
             or any("candidate_selector" in n or "kernel_projection" in n for n in name_list)
         )
@@ -227,10 +227,12 @@ def _extract_nope_and_sliding_layers(
             ):
                 nope_layers = [i for i, flag in enumerate(raw_nrl) if not flag]
             else:
-                nope_layers = [int(i) for i in raw_nrl if isinstance(i, int) and 0 <= i < num_layers]
+                nope_layers = [
+                    int(i) for i in raw_nrl if isinstance(i, int) and 0 <= i < num_layers
+                ]
 
     if not nope_layers and (cfg.get("nope_layer_interval") or cfg.get("no_rope_layer_interval")):
-        iv = int(cfg.get("nope_layer_interval") or cfg.get("no_rope_layer_interval"))
+        iv = int(cfg.get("nope_layer_interval") or cfg.get("no_rope_layer_interval") or 0)
         if iv > 0:
             nope_layers = [i for i in range(num_layers) if (i + 1) % iv == 0]
 
@@ -250,7 +252,9 @@ def _extract_nope_and_sliding_layers(
             and any(isinstance(t, (int, float)) and float(t) > 0.0 for t in raw_thetas)
         ):
             nope_layers = [
-                i for i, t in enumerate(raw_thetas) if isinstance(t, (int, float)) and float(t) == 0.0
+                i
+                for i, t in enumerate(raw_thetas)
+                if isinstance(t, (int, float)) and float(t) == 0.0
             ]
 
     if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
@@ -297,9 +301,10 @@ def detect_traits(
     has_full_in_types = any(
         "full" in str(lt).lower() or "global" in str(lt).lower() for lt in layer_types
     )
-    if (sliding_layers and (has_full_in_types or (num_layers > 0 and len(sliding_layers) < num_layers))) or (
-        bool(cfg.get("sliding_window")) and bool(nope_layers)
-    ):
+    if (
+        sliding_layers
+        and (has_full_in_types or (num_layers > 0 and len(sliding_layers) < num_layers))
+    ) or (bool(cfg.get("sliding_window")) and bool(nope_layers)):
         traits |= ArchTrait.DENSE_GLOBAL_SLID
 
     # SPARSE_MOE: multiple routed experts in config or tensor names.
@@ -317,7 +322,10 @@ def detect_traits(
     # RECURRENT_SSM: GDN, Mamba/Mamba2, DeltaNet, or linear attention layers.
     has_ssm = (
         any(
-            any(tag in str(lt).lower() for tag in ("linear", "mamba", "delta", "ssm", "gdn", "recurrent"))
+            any(
+                tag in str(lt).lower()
+                for tag in ("linear", "mamba", "delta", "ssm", "gdn", "recurrent")
+            )
             for lt in layer_types
         )
         or any(ch in hybrid_pat for ch in ("M", "L", "G"))
@@ -353,10 +361,9 @@ def detect_traits(
         traits |= ArchTrait.MLA_DSA
 
     # SPIKY_VIT: Vision encoder / ViT blocks.
-    has_vit = (
-        bool(config.get("vision_config") or cfg.get("vision_encoder") or config.get("visual"))
-        or any(_VIT_TENSOR_RE.search(n) for n in names)
-    )
+    has_vit = bool(
+        config.get("vision_config") or cfg.get("vision_encoder") or config.get("visual")
+    ) or any(_VIT_TENSOR_RE.search(n) for n in names)
     if has_vit:
         traits |= ArchTrait.SPIKY_VIT
 
@@ -369,39 +376,38 @@ def detect_traits(
         or has_dfly_mtp
         or int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
         or int(cfg.get("mtp_num_hidden_layers", 0) or 0) > 0
-        or bool(cfg.get("mtp") or cfg.get("has_mtp") or cfg.get("dflash_config") or config.get("dflash_config"))
+        or bool(
+            cfg.get("mtp")
+            or cfg.get("has_mtp")
+            or cfg.get("dflash_config")
+            or config.get("dflash_config")
+        )
         or any(_SPEC_TENSOR_RE.search(n) and not _DFLY_TENSOR_RE.search(n) for n in names)
     )
     if has_spec:
         traits |= ArchTrait.SPECULATIVE_HEAD
 
     # HAS_ATTN_GATE: full_gate=True, attn_output_gate, headwise_gate, or self_attn.gate_proj.
-    has_attn_gate = (
-        bool(
-            cfg.get("full_gate")
-            or cfg.get("attn_output_gate")
-            or cfg.get("headwise_gate")
-            or cfg.get("headwise_attn_output_gate")
-            or cfg.get("use_attn_gate")
-        )
-        or any(_ATTN_GATE_TENSOR_RE.search(n) for n in names)
-    )
+    has_attn_gate = bool(
+        cfg.get("full_gate")
+        or cfg.get("attn_output_gate")
+        or cfg.get("headwise_gate")
+        or cfg.get("headwise_attn_output_gate")
+        or cfg.get("use_attn_gate")
+    ) or any(_ATTN_GATE_TENSOR_RE.search(n) for n in names)
     if has_attn_gate:
         traits |= ArchTrait.HAS_ATTN_GATE
 
     # HAS_V_NORM: explicit V-norm flag or v_norm tensor.
-    has_v_norm = (
-        bool(cfg.get("v_norm") or cfg.get("use_v_norm") or cfg.get("value_norm"))
-        or any(_V_NORM_TENSOR_RE.search(n) for n in names)
+    has_v_norm = bool(cfg.get("v_norm") or cfg.get("use_v_norm") or cfg.get("value_norm")) or any(
+        _V_NORM_TENSOR_RE.search(n) for n in names
     )
     if has_v_norm:
         traits |= ArchTrait.HAS_V_NORM
 
     # HAS_ONE_PLUS_W: (1 + w) RMSNorm parameterization via config or norm weight mean < 0.35.
     has_one_plus_w = bool(
-        cfg.get("rms_norm_offset")
-        or cfg.get("one_plus_weight")
-        or cfg.get("norm_add_unit_offset")
+        cfg.get("rms_norm_offset") or cfg.get("one_plus_weight") or cfg.get("norm_add_unit_offset")
     )
     if not has_one_plus_w and norm_weight_means is not None:
         means = [float(m) for m in norm_weight_means]
@@ -500,7 +506,10 @@ def inspect_topology(
     interm = int(
         cfg.get(
             "intermediate_size",
-            cfg.get("hidden_dim", cfg.get("moe_intermediate_size", moe_cfg.get("expert_hidden_dim", hidden * 4))),
+            cfg.get(
+                "hidden_dim",
+                cfg.get("moe_intermediate_size", moe_cfg.get("expert_hidden_dim", hidden * 4)),
+            ),
         )
         or 0
     )
@@ -551,9 +560,9 @@ def inspect_topology(
         else (cfg.get("vision_encoder") if isinstance(cfg.get("vision_encoder"), dict) else {})
     )
     num_vision_layers = int(
-        vision_cfg.get("depth")
-        or vision_cfg.get("num_hidden_layers")
-        or vision_cfg.get("num_layers")
+        (vision_cfg or {}).get("depth")
+        or (vision_cfg or {}).get("num_hidden_layers")
+        or (vision_cfg or {}).get("num_layers")
         or 0
     )
     if num_vision_layers == 0 and names:
@@ -605,7 +614,13 @@ def inspect_topology(
         or any(
             k in n
             for n in names
-            for k in (".mhc.", "hyper_connection", "attention_connection", "ffn_connection", "wide_residual")
+            for k in (
+                ".mhc.",
+                "hyper_connection",
+                "attention_connection",
+                "ffn_connection",
+                "wide_residual",
+            )
         )
     )
     mtype = str(cfg.get("model_type", "")).lower()
@@ -634,9 +649,12 @@ def inspect_topology(
     has_think = bool(traits & ArchTrait.HAS_THINK_TOKENS)
     has_one_plus_w = bool(traits & ArchTrait.HAS_ONE_PLUS_W)
 
-    act_fn = str(cfg.get("ffn_type", cfg.get("hidden_act", cfg.get("activation_function", "silu")))).lower()
+    act_fn = str(
+        cfg.get("ffn_type", cfg.get("hidden_act", cfg.get("activation_function", "silu")))
+    ).lower()
     act_limit = float(
-        cfg.get("squared_relu_tanh_clamp_scale", cfg.get("act_limit", cfg.get("swiglu_limit", 0.0))) or 0.0
+        cfg.get("squared_relu_tanh_clamp_scale", cfg.get("act_limit", cfg.get("swiglu_limit", 0.0)))
+        or 0.0
     )
     partial_rotary = float(cfg.get("partial_rotary_factor", 1.0) or 1.0)
 

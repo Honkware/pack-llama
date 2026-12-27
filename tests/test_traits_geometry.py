@@ -30,9 +30,7 @@ def test_detect_traits_zero_model_name_hardcoding() -> None:
         "full_gate": True,
         "v_norm": True,
         "num_nextn_predict_layers": 1,
-        "layer_types": [
-            "linear_attention" if i % 4 != 3 else "full_attention" for i in range(16)
-        ],
+        "layer_types": ["linear_attention" if i % 4 != 3 else "full_attention" for i in range(16)],
         "vision_config": {"depth": 12},
     }
     tok_cfg = {
@@ -125,7 +123,9 @@ def test_inspect_topology_reads_one_plus_w_and_speculative_tensors(tmp_path: Pat
     save_file(
         {
             "model.layers.0.input_layernorm.weight": torch.full((256,), 0.05, dtype=torch.bfloat16),
-            "model.layers.3.self_attn.gate_proj.weight": torch.randn((256, 256), dtype=torch.float16),
+            "model.layers.3.self_attn.gate_proj.weight": torch.randn(
+                (256, 256), dtype=torch.float16
+            ),
             "visual.blocks.0.attn.qkv.weight": torch.randn((384, 256), dtype=torch.float16),
             "visual.blocks.11.mlp.fc2.weight": torch.randn((256, 512), dtype=torch.float16),
         },
@@ -180,10 +180,14 @@ def test_compute_tensor_geometry_metrics_and_bf16_auto_pins() -> None:
     assert g_eh.force_bf16
 
     # 4. Non-128 in_dim, small out_dim <= 128, and protected roles all force BF16.
-    g_odd = compute_tensor_geometry("model.layers.0.linear.weight", torch.randn((256, 192)), "linear", 0)
+    g_odd = compute_tensor_geometry(
+        "model.layers.0.linear.weight", torch.randn((256, 192)), "linear", 0
+    )
     assert g_odd.force_bf16
 
-    g_small = compute_tensor_geometry("model.layers.0.small.weight", torch.randn((64, 256)), "linear", 0)
+    g_small = compute_tensor_geometry(
+        "model.layers.0.small.weight", torch.randn((64, 256)), "linear", 0
+    )
     assert g_small.force_bf16
 
     for name in (
@@ -335,4 +339,3 @@ def test_geometry_dflash_fc_kernel_projection_and_bare_norms() -> None:
 
     assert classify_tensor_role("visual.blocks.0.mlp.fc1.weight") == ("vit_fc1", 0)
     assert classify_tensor_role("visual.blocks.0.mlp.fc2.weight") == ("vit_fc2", 0)
-

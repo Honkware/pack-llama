@@ -100,11 +100,7 @@ def build_deterministic_shard_plan(
     total = len(shards)
     mapping: dict[str, str] = {}
     for idx, keys in enumerate(shards, start=1):
-        fname = (
-            "model.safetensors"
-            if total == 1
-            else f"model-{idx:05d}-of-{total:05d}.safetensors"
-        )
+        fname = "model.safetensors" if total == 1 else f"model-{idx:05d}-of-{total:05d}.safetensors"
         for k in keys:
             mapping[k] = fname
     return mapping
@@ -379,14 +375,10 @@ def render_model_card(
     cap_hdr = "| Benchmark | " + " | ".join(cap_hdr_cells) + " |"
     cap_align = "| :--- | " + " | ".join("---:" for _ in capability_cols) + " |"
 
-    norm_rows = _normalize_capability_rows(
-        capability_rows, len(capability_cols), is_vlm=is_vlm
-    )
+    norm_rows = _normalize_capability_rows(capability_rows, len(capability_cols), is_vlm=is_vlm)
     t2_lines: list[str] = []
     for row in norm_rows:
-        quant_scored = [
-            (i, s) for i, s in enumerate(row.scores) if i >= 1 and s is not None
-        ]
+        quant_scored = [(i, s) for i, s in enumerate(row.scores) if i >= 1 and s is not None]
         win_idx: int | None = None
         if quant_scored:
             win_idx = (
@@ -394,10 +386,7 @@ def render_model_card(
                 if row.lower_is_better
                 else max(quant_scored, key=lambda pair: pair[1])[0]
             )
-        cells = [
-            f"**{val}**" if idx == win_idx else val
-            for idx, val in enumerate(row.values)
-        ]
+        cells = [f"**{val}**" if idx == win_idx else val for idx, val in enumerate(row.values)]
         t2_lines.append(f"| {row.benchmark} | " + " | ".join(cells) + " |")
 
     default_meta: list[tuple[str, str]] = [

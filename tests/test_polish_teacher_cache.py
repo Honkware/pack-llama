@@ -16,7 +16,10 @@ from pack_llama.polish import (
 def test_teacher_cache_roundtrip_and_fingerprint(tmp_path: Path) -> None:
     ref_dir = tmp_path / "bf16_model"
     ref_dir.mkdir()
-    tr_ids = [torch.arange(16, dtype=torch.int64).reshape(1, 16), torch.arange(16, 32, dtype=torch.int64).reshape(1, 16)]
+    tr_ids = [
+        torch.arange(16, dtype=torch.int64).reshape(1, 16),
+        torch.arange(16, 32, dtype=torch.int64).reshape(1, 16),
+    ]
     va_ids = [torch.arange(32, 48, dtype=torch.int64).reshape(1, 16)]
 
     fp1 = _teacher_cache_fingerprint(ref_dir, tr_ids, va_ids)
