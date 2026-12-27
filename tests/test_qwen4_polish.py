@@ -698,7 +698,7 @@ def test_qwen4_polish_gpu_parity() -> None:
     # First collect actual exllamav3 pre-head hidden states, then unload before loading runner.
     exl3_h, _ = _collect_exl3_pre_head_hiddens(ckpt, [val_ids], dev)
 
-    ple_map, ple_cleanup = _load_cpu_ple_embeddings(ckpt, cfg)
+    ple_map, ple_cleanup = _load_cpu_ple_embeddings(ckpt, cfg, device=dev)
     try:
         (
             embed,

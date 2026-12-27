@@ -1411,47 +1411,60 @@ def _collect_exl3_pre_head_hiddens(
 def _load_cpu_ple_embeddings(
     model_dir: Path,
     cfg: Qwen4PolishConfig,
+    *,
+    device: torch.device | str | None = None,
 ) -> tuple[dict[int, Callable[[torch.Tensor], torch.Tensor]], Callable[[], None]]:
-    """Load exllamav3 PLE n-gram embedding tables on CPU RAM (0 VRAM) for training."""
+    """Load exllamav3 PLE n-gram embedding tables (host/disk-streamed; dequant on target device)."""
     if not cfg.ple_layer_ids:
-        return {}, lambda: None
+
+        def _empty_cleanup() -> None:
+            return None
+
+        return {}, _empty_cleanup
     from exllamav3 import Config, Model
 
+    embed_dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
     ex_cfg = Config.from_directory(str(model_dir))
     ex_model = Model.from_config(ex_cfg)
-    loaded_mods: list[Any] = []
+    loaded_embs: list[Any] = []
     ple_map: dict[int, Callable[[torch.Tensor], torch.Tensor]] = {}
     try:
         for mod in ex_model.modules:
-            if not hasattr(mod, "ple_embedding"):
+            ple_emb = getattr(mod, "ple_embedding", None)
+            if ple_emb is None:
                 continue
             raw_idx = int(getattr(mod, "layer_idx", 0))
             layer_idx = -raw_idx - 1 if raw_idx < 0 else raw_idx
+            # Packed table stays on disk/host RAM; only looked-up rows copy to embed_dev for ngram_dequant.
             ex_cfg.stc.begin_deferred_load()
-            mod.load(torch.device("cpu"))
+            ple_emb.load(embed_dev)
             ex_cfg.stc.end_deferred_load()
-            loaded_mods.append(mod)
+            loaded_embs.append(ple_emb)
 
-            def _make_lookup(m: Any = mod) -> Callable[[torch.Tensor], torch.Tensor]:
+            def _make_lookup(pe: Any = ple_emb) -> Callable[[torch.Tensor], torch.Tensor]:
                 def _lookup(token_history: torch.Tensor) -> torch.Tensor:
                     with torch.no_grad():
-                        return m.ple_embedding.forward(token_history.to("cpu"), {})
+                        return pe.forward(token_history.to("cpu"), {})
 
                 return _lookup
 
-            ple_map[layer_idx] = _make_lookup(mod)
+            ple_map[layer_idx] = _make_lookup(ple_emb)
     except Exception:
-        for mod in loaded_mods:
+        for pe in loaded_embs:
             with suppress(RuntimeError, AttributeError):
-                mod.unload()
+                pe.unload()
         with suppress(RuntimeError, AttributeError):
             ex_cfg.stc.close()
         raise
 
     def _cleanup() -> None:
-        for mod in loaded_mods:
+        for pe in loaded_embs:
             with suppress(RuntimeError, AttributeError):
-                mod.unload()
+                pe.unload()
         with suppress(RuntimeError, AttributeError):
             ex_cfg.stc.close()
 
@@ -1931,7 +1944,7 @@ def run_qwen4_exl3_polish(
     ple_cleanup: Callable[[], None] = _noop_cleanup
     eff_ple_embeddings = ple_embeddings
     if cfg.ple_layer_ids and eff_ple_embeddings is None:
-        eff_ple_embeddings, ple_cleanup = _load_cpu_ple_embeddings(root, cfg)
+        eff_ple_embeddings, ple_cleanup = _load_cpu_ple_embeddings(root, cfg, device=dev)
     lin_cls = compressed_linear_cls or _Qwen4FallbackCompressedLinear
     try:
         (

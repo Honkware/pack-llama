@@ -90,6 +90,10 @@ def test_qwen4_mtp_config_and_estimate_bytes() -> None:
     est = compute_qwen4_mtp_estimate_bytes(cfg)
     assert 290 <= est["total_mib"] <= 340
 
+    raw_lowrank = {"text_config": {**raw["text_config"], "hc_lowrank": 256}}
+    raw_lowrank["text_config"].pop("hc_rank", None)
+    assert Qwen4ExpMTPConfig.from_model_config(raw_lowrank).hc_rank == 256
+
 
 def test_qwen4_gated_residual_matches_exllamav3_reference() -> None:
     torch.manual_seed(0)

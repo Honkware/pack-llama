@@ -50,7 +50,7 @@ class Qwen4ExpMTPConfig:
         tc = raw.get("text_config", raw)
         hidden = int(tc.get("hidden_size", 2048))
         hc_mult = int(tc.get("hc_count", tc.get("hc_mult", 4)))
-        hc_rank = int(tc.get("hc_rank", tc.get("input_mix_rank", 64)))
+        hc_rank = int(tc.get("hc_lowrank", tc.get("hc_rank", tc.get("input_mix_rank", 64))))
         num_q = int(tc.get("num_attention_heads", 16))
         num_kv = int(tc.get("num_key_value_heads", 2))
         head_dim = int(tc.get("head_dim", hidden // max(1, num_q)))
