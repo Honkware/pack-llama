@@ -43,7 +43,7 @@ def _estimate_scalar_rfn_anchor(
     *,
     su: Any | None = None,
     had_k: int = 128,
-    base_rfn: float = 0.25,
+    base_rfn: float = 0.15,
     min_mult: float = 0.5,
     max_mult: float = 2.5,
 ) -> float:
@@ -73,8 +73,15 @@ def _estimate_scalar_rfn_anchor(
     return float(base_rfn) * mult
 
 
-def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
-    """Collect kernel-aligned quantization target groups under one exllamav3 module."""
+def _collect_shaped_targets(
+    mod: Any, *, is_moe: bool | None = None
+) -> list[tuple[str, list[Any], str]]:
+    """Collect kernel-aligned quantization target groups under one exllamav3 module.
+
+    Detects MoE via BlockSparseMLP presence or use_moe flag. On non-MoE dense models,
+    leaves q_proj, k_proj, and v_proj as separate targets instead of grouping into qkv
+    while keeping GatedMLP gate_up and BlockSparseMLP experts.w1/w2 grouped.
+    """
     from exllamav3.modules import Linear
 
     try:
@@ -89,6 +96,15 @@ def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
         from exllamav3.modules import BlockSparseMLP, GatedMLP
     except Exception:
         BlockSparseMLP = GatedMLP = ()
+
+    def _has_moe(node: Any) -> bool:
+        if BlockSparseMLP and isinstance(node, BlockSparseMLP):
+            return True
+        if bool(getattr(node, "use_moe", False)):
+            return True
+        return any(_has_moe(ch) for ch in getattr(node, "modules", []))
+
+    moe_mode = _has_moe(mod) if is_moe is None else bool(is_moe)
 
     targets: list[tuple[str, list[Any], str]] = []
     grouped_ids: set[int] = set()
@@ -108,16 +124,17 @@ def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
 
     def _walk(m: Any) -> None:
         if Attention and isinstance(m, (Attention, SlidingAttention)):
-            qkv = [getattr(m, "q_proj", None), getattr(m, "k_proj", None)]
-            if not getattr(m, "use_k_as_v", False):
-                qkv.append(getattr(m, "v_proj", None))
-            if (
-                getattr(m, "g_proj", None) is not None
-                and getattr(m, "full_gate", False)
-                and not getattr(m, "interleaved_gate", False)
-            ):
-                qkv.append(m.g_proj)
-            _add_group(m, "qkv", qkv)
+            if moe_mode:
+                qkv = [getattr(m, "q_proj", None), getattr(m, "k_proj", None)]
+                if not getattr(m, "use_k_as_v", False):
+                    qkv.append(getattr(m, "v_proj", None))
+                if (
+                    getattr(m, "g_proj", None) is not None
+                    and getattr(m, "full_gate", False)
+                    and not getattr(m, "interleaved_gate", False)
+                ):
+                    qkv.append(m.g_proj)
+                _add_group(m, "qkv", qkv)
         elif GatedDeltaNet and isinstance(m, GatedDeltaNet):
             _add_group(m, "qkvz", [getattr(m, "qkv_proj", None), getattr(m, "z_proj", None)])
         if BlockSparseMLP and isinstance(m, BlockSparseMLP):
@@ -177,7 +194,7 @@ def measure_shaped_noise_sensitivities(
     cal_batches: Sequence[Any] | None = None,
     out_path: Path | str | None = None,
     devices: str = "0",
-    rfn_hi: float = 0.25,
+    rfn_hi: float = 0.15,
     rfn_lo: float | None = None,
     had_k: int = 128,
     max_wave_gb: float = 6.0,
@@ -198,6 +215,21 @@ def measure_shaped_noise_sensitivities(
         finalize_capture_H,
         get_hadamard_dt,
     )
+
+    try:
+        from exllamav3.modules.hyperconnections import hc_flush as _hc_flush
+    except ImportError:
+        _hc_flush = None
+
+    def _flush_hc_pending(params: dict[str, Any]) -> None:
+        if "hc_pending" not in params:
+            return
+        if callable(_hc_flush):
+            _hc_flush(params)
+        else:
+            raise RuntimeError(
+                "params['hc_pending'] remained unflushed after forward() but hc_flush is unavailable"
+            )
 
     if not eval_batches:
         raise ValueError("eval_batches must be non-empty")
@@ -258,7 +290,9 @@ def measure_shaped_noise_sensitivities(
             and len({tuple(s.shape) for s in states}) == 1
             and len({tuple(s.shape) for s in seqs}) == 1
             and all(
-                set(p.keys()).issubset({"input_ids", "layer_instance", "attn_mode"})
+                set(p.keys()).issubset(
+                    {"input_ids", "layer_instance", "attn_mode", "quant_preserve"}
+                )
                 for p in params_rows
             )
         ):
@@ -267,9 +301,12 @@ def measure_shaped_noise_sensitivities(
                 cat_seqs = torch.cat(list(seqs), dim=0)
                 base_p["input_ids"] = cat_seqs
                 base_p["layer_instance"] = inst
+                # exllamav3 HyperConnection/dsv4 write into params["quant_preserve"] as a dict.
+                base_p["quant_preserve"] = {}
                 cat_in = torch.cat([s.detach() for s in states], dim=0)
                 x_b = mod.prepare_for_device(cat_in, base_p)
                 y_b = mod.forward(x_b, base_p)
+                _flush_hc_pending(base_p)
                 del x_b
                 row_bsz = [int(s.shape[0]) for s in states]
                 if (
@@ -292,13 +329,15 @@ def measure_shaped_noise_sensitivities(
 
         out_states: list[Any] = []
         for r in range(len(states)):
-            params = params_rows[r]
+            params = dict(params_rows[r])
             params.setdefault("input_ids", seqs[r])
             params["layer_instance"] = inst
+            params["quant_preserve"] = {}
             st_r = states[r]
             x_arg = st_r.detach() if torch.is_tensor(st_r) else _to_cpu_state(st_r)
             x_in = mod.prepare_for_device(x_arg, params)
             y_out = mod.forward(x_in, params)
+            _flush_hc_pending(params)
             out_states.append(_to_store_state(y_out, keep_on_dev=keep_on_dev))
             del x_in
         return out_states
@@ -448,7 +487,25 @@ def measure_shaped_noise_sensitivities(
 
     # VRAM-budgeted tail-priority resident layer cache on primary_dev.
     resident_steps: set[int] = set()
+    tail_residency_enabled = True
+    did_ctrl_check = False
+    ctrl_kl_val: float | None = None
+    tail_residency_disabled = False
     cfg_stc = getattr(cfg, "stc", None)
+
+    try:
+        from exllamav3.modules import BlockSparseMLP as _BlockSparseMLP
+    except Exception:
+        _BlockSparseMLP = ()
+
+    def _step_has_moe(node: Any) -> bool:
+        if _BlockSparseMLP and isinstance(node, _BlockSparseMLP):
+            return True
+        if bool(getattr(node, "use_moe", False)):
+            return True
+        return any(_step_has_moe(ch) for ch in getattr(node, "modules", []))
+
+    model_is_moe = any(_step_has_moe(_unpack_step(st)[0]) for st in steps)
 
     def _is_cpu_heavy(mod: Any) -> bool:
         if bool((getattr(mod, "caps", None) or {}).get("prefer_cpu")):
@@ -461,7 +518,7 @@ def measure_shaped_noise_sensitivities(
             return
         prefer_cpu = bool((getattr(mod, "caps", None) or {}).get("prefer_cpu"))
         _load_mod_deferred(mod, "cpu" if prefer_cpu else primary_dev, cfg_stc)
-        if _is_cpu_heavy(mod):
+        if not tail_residency_enabled or _is_cpu_heavy(mod):
             return
         if primary_dev.type == "cuda" and torch.cuda.is_available():
             free_b, _ = torch.cuda.mem_get_info(primary_dev)
@@ -475,7 +532,7 @@ def measure_shaped_noise_sensitivities(
                     free_b, _ = torch.cuda.mem_get_info(primary_dev)
                     if free_b >= vram_reserve_bytes:
                         break
-            if free_b >= vram_reserve_bytes:
+            if tail_residency_enabled and free_b >= vram_reserve_bytes:
                 resident_steps.add(step_idx)
 
     def _release_if_transient_primary(step_idx: int, mod: Any) -> None:
@@ -573,7 +630,7 @@ def measure_shaped_noise_sensitivities(
         with torch.no_grad():
             for step_idx in range(logit_idx + 1):
                 mod, inst = _unpack_step(steps[step_idx])
-                tlist = _collect_shaped_targets(mod)
+                tlist = _collect_shaped_targets(mod, is_moe=model_is_moe)
                 if tlist:
                     targets_by_step[step_idx] = tlist
                 _ensure_loaded_primary(step_idx, mod)
@@ -746,6 +803,7 @@ def measure_shaped_noise_sensitivities(
                         p_r["capture"] = cap_h_store
                         x_c = mod.prepare_for_device(_to_cpu_state(in_cap[r]), p_r)
                         y_c = mod.forward(x_c, p_r)
+                        _flush_hc_pending(p_r)
                         p_r.pop("capture", None)
                         if has_sep_cal:
                             cap_cur[r] = (
@@ -754,6 +812,53 @@ def measure_shaped_noise_sensitivities(
                         elif step_idx < max_target_step:
                             next_eval.append(_to_cpu_state(y_c))
                         del x_c, y_c
+
+                # Mandatory 0-perturbation control check on first target step with a resident successor.
+                if not did_ctrl_check and step_idx < logit_idx and (step_idx + 1) in resident_steps:
+                    with torch.no_grad():
+                        ctrl_out = _run_rows(
+                            mod,
+                            inst,
+                            in_eval,
+                            [{} for _ in eval_seqs],
+                            eval_seqs,
+                            step_idx=step_idx,
+                            keep_on_dev=False,
+                        )
+                        ctrl_kl = float(_eval_wave_kls(step_idx + 1, [ctrl_out], primary_dev)[0])
+                        did_ctrl_check = True
+                        ctrl_kl_val = ctrl_kl
+                        if (not math.isfinite(ctrl_kl)) or ctrl_kl >= 1e-5:
+                            import sys as _sys
+
+                            print(
+                                f"[pack-llama] warn: shaped_sens 0-perturbation control "
+                                f"KL={ctrl_kl:.3e} >= 1e-5 at step {step_idx}; "
+                                "disabling tail residency and falling back to streamed replay",
+                                file=_sys.stderr,
+                                flush=True,
+                            )
+                            tail_residency_enabled = False
+                            tail_residency_disabled = True
+                            for ev_idx in sorted(resident_steps):
+                                if ev_idx != step_idx:
+                                    ev_mod, _ = _unpack_step(steps[ev_idx])
+                                    ev_mod.unload()
+                            resident_steps.clear()
+                            ctrl_out_fb = _run_rows(
+                                mod,
+                                inst,
+                                in_eval,
+                                [{} for _ in eval_seqs],
+                                eval_seqs,
+                                step_idx=step_idx,
+                                keep_on_dev=False,
+                            )
+                            ctrl_kl_val = float(
+                                _eval_wave_kls(step_idx + 1, [ctrl_out_fb], primary_dev)[0]
+                            )
+                            del ctrl_out_fb
+                        del ctrl_out
 
                 # Factor H_in -> (L, su) per qmap via exllamav3 finalize_capture_H (matching sc_measure.py)
                 quant_args = {"sigma_reg": 0.025}
@@ -785,7 +890,7 @@ def measure_shaped_noise_sensitivities(
                         )
                 del cap_h_store, factors_by_qmap
 
-                # Perturb each target at 2 octaves anchored to its scalar crest RFN
+                # Perturb each target at 2 octaves anchored directly to hi_val (no crest/LDLQ inflation).
                 keep_branch_gpu = (
                     step_idx != logit_idx and len(dev_idxs) < 2 and _gpu_has_headroom(primary_dev)
                 )
@@ -794,26 +899,17 @@ def measure_shaped_noise_sensitivities(
                     for tkey, lins, qbk in tlist:
                         idx_counter += 1
                         numel = sum(int(lin.inner.weight.numel()) for lin in lins)
-                        # Precompute CRN noise tensor + analytical LDLQ-conditioned 3-bpw RFN anchor ONCE per member.
                         member_specs: list[dict[str, Any]] = []
-                        anchor_w_sq_sum = 0.0
-                        anchor_err_sq_sum = 0.0
                         for mi, lin in enumerate(lins):
                             fid = id(lin)
                             seed = (idx_counter * 1009 + mi * 17) & 0x7FFFFFFF
                             sw = lin.inner.weight.detach().clone()
-                            base_anchor = _estimate_scalar_rfn_anchor(
-                                sw,
-                                su=factors[fid][1] if fid in factors else None,
-                                had_k=had_k,
-                                base_rfn=hi_val,
-                            )
+                            m_anchor = hi_val
                             if fid in factors:
                                 L_mat, su_vec = factors[fid]
-                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(
+                                x_crn, dw_sq, w_sq_m, _ldlq_amp = _build_shaped_noise_crn(
                                     lin, seed, L_mat, su_vec
                                 )
-                                m_anchor = min(max(base_anchor * ldlq_amp, 0.04), 0.45)
                                 member_specs.append(
                                     {
                                         "lin": lin,
@@ -836,7 +932,6 @@ def measure_shaped_noise_sensitivities(
                                     sw.shape, generator=gen_u, device=sw.device, dtype=torch.float32
                                 )
                                 dw_sq = max(float(x_u.square().sum().item()), 1e-20)
-                                m_anchor = min(max(base_anchor, 0.04), 0.45)
                                 member_specs.append(
                                     {
                                         "lin": lin,
@@ -851,12 +946,8 @@ def measure_shaped_noise_sensitivities(
                                         "anchor_rfn": m_anchor,
                                     }
                                 )
-                            anchor_w_sq_sum += w_sq_m
-                            anchor_err_sq_sum += w_sq_m * (m_anchor**2)
 
-                        group_anchor_rfn = math.sqrt(
-                            anchor_err_sq_sum / max(anchor_w_sq_sum, 1e-20)
-                        )
+                        group_anchor_rfn = hi_val
                         lo_ratio = lo_val / max(hi_val, 1e-12)
                         t_levels: list[dict[str, Any]] = []
                         try:
@@ -1041,6 +1132,8 @@ def measure_shaped_noise_sensitivities(
         "mode": "shaped",
         "rfn_hi": hi_val,
         "rfn_lo": lo_val,
+        "control_kl": ctrl_kl_val,
+        "tail_residency_disabled": tail_residency_disabled,
         "results": results,
     }
     if out_path is not None:
@@ -1703,7 +1796,7 @@ def measure_hout_diag_exl3_native(
 
         # Route calibration tokens to identify active experts (cold experts get active median imputation).
         tokens_by_exp: dict[int, Any] = {}
-        router = getattr(mlp, "gate", None)
+        router = getattr(mlp, "routing_gate", None) or getattr(mlp, "gate", None)
         if x_moe is not None and x_moe.numel() > 0 and router is not None:
             w_r = _get_exl3_linear_weight(router)
             if (
@@ -2180,12 +2273,16 @@ def measure_hout_diag_exl3_native(
                             )
                     _record_linear(lin, g_lin, x_energy=x_e_step)
 
-                # Propagate residual Fisher diagonal backward with bounded branch gain.
+                # Propagate residual Fisher diagonal backward with bounded branch gain, preserving RMS.
+                rms_before = float(g_dev.square().mean().clamp(min=1e-30).sqrt().item())
                 mean_r = max(float(g_dev.mean().item()), 1e-30)
                 mean_b = float(g_branch.mean().item())
                 if math.isfinite(mean_b) and mean_b > 0.0:
                     scale_b = min(1.0, 0.25 * mean_r / mean_b)
                     g_dev = g_dev + scale_b * g_branch
+                    rms_after = float(g_dev.square().mean().clamp(min=1e-30).sqrt().item())
+                    if math.isfinite(rms_after) and rms_after > 0.0:
+                        g_dev = g_dev * (rms_before / rms_after)
                 g_mean_new = float(g_dev.mean().item())
                 if g_mean_new > 1e6:
                     g_dev = g_dev * (1e6 / g_mean_new)

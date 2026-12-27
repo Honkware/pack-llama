@@ -37,12 +37,12 @@ from pack_llama.runner import (
 def test_cal_rows_auto_clamp_for_4096_vs_2048_and_explicit_cal_data(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # 1. Bundled standard_cal_data with cal_cols=4096 clamps 250 -> 128 (524,288 token budget).
-    assert _resolve_effective_cal_rows(250, 4096, None) == 128
+    # 1. Bundled standard_cal_data with cal_cols=4096 clamps 250 -> 192 (786,432 token budget).
+    assert _resolve_effective_cal_rows(250, 4096, None) == 192
     err = capsys.readouterr().err
-    assert "clamping standard_cal_data cal_rows 250 -> 128" in err
+    assert "clamping standard_cal_data cal_rows 250 -> 192" in err
 
-    # 2. Bundled standard_cal_data with cal_cols=2048 keeps 250 unchanged (512,000 <= 524,288) and does not log.
+    # 2. Bundled standard_cal_data with cal_cols=2048 keeps 250 unchanged (512,000 <= 786,432) and does not log.
     assert _resolve_effective_cal_rows(250, 2048, None) == 250
     assert capsys.readouterr().err == ""
 
@@ -84,7 +84,7 @@ def test_cal_rows_auto_clamp_for_4096_vs_2048_and_explicit_cal_data(
         topo_hybrid,
     )
     assert argv_bundled[argv_bundled.index("-cc") + 1] == "4096"
-    assert argv_bundled[argv_bundled.index("-cr") + 1] == "128"
+    assert argv_bundled[argv_bundled.index("-cr") + 1] == "192"
 
     argv_explicit = build_convert_argv(
         QuantJobConfig(

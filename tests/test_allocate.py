@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import pytest
 import yaml
 
 from pack_llama.allocate import (
@@ -909,3 +910,402 @@ def test_two_level_milp_hybrid_full_attn_floor() -> None:
         == sol.bits_by_group["model.layers.3.mlp.up_proj"]
     )
     assert abs(sol.total_bits - 4.25) <= 0.15
+
+
+def test_collect_shaped_targets_dense_unties_qkv_and_moe_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from pack_llama.allocate.shaped_sens import _collect_shaped_targets
+
+    class _FakeLinear:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.qmap = f"qmap.{key}"
+            self.qbits_key = "bits"
+            self.modules: list[object] = []
+
+    class _FakeAttention:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.q_proj = _FakeLinear(f"{key}.q_proj")
+            self.k_proj = _FakeLinear(f"{key}.k_proj")
+            self.v_proj = _FakeLinear(f"{key}.v_proj")
+            self.o_proj = _FakeLinear(f"{key}.o_proj")
+            self.modules = [self.q_proj, self.k_proj, self.v_proj, self.o_proj]
+
+    class _FakeGatedMLP:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.gates = [_FakeLinear(f"{key}.gate_proj")]
+            self.ups = [_FakeLinear(f"{key}.up_proj")]
+            self.down = _FakeLinear(f"{key}.down_proj")
+            self.modules = [*self.gates, *self.ups, self.down]
+
+    class _FakeBlockSparseMLP:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.gates = [_FakeLinear(f"{key}.experts.0.gate_proj")]
+            self.ups = [_FakeLinear(f"{key}.experts.0.up_proj")]
+            self.downs = [_FakeLinear(f"{key}.experts.0.down_proj")]
+            self.modules = [*self.gates, *self.ups, *self.downs]
+
+    fake_mods = types.ModuleType("exllamav3.modules")
+    fake_mods.Linear = _FakeLinear  # type: ignore[attr-defined]
+    fake_mods.Attention = _FakeAttention  # type: ignore[attr-defined]
+    fake_mods.SlidingAttention = ()  # type: ignore[attr-defined]
+    fake_mods.GatedDeltaNet = ()  # type: ignore[attr-defined]
+    fake_mods.GatedMLP = _FakeGatedMLP  # type: ignore[attr-defined]
+    fake_mods.BlockSparseMLP = _FakeBlockSparseMLP  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+
+    dense_layer = types.SimpleNamespace(
+        key="model.layers.0",
+        modules=[
+            _FakeAttention("model.layers.0.self_attn"),
+            _FakeGatedMLP("model.layers.0.mlp"),
+        ],
+    )
+    dense_names = [name for name, _, _ in _collect_shaped_targets(dense_layer)]
+    assert "model.layers.0.self_attn.qkv" not in dense_names
+    assert "model.layers.0.self_attn.q_proj" in dense_names
+    assert "model.layers.0.self_attn.k_proj" in dense_names
+    assert "model.layers.0.self_attn.v_proj" in dense_names
+    assert "model.layers.0.mlp.gate_up" in dense_names
+
+    moe_layer = types.SimpleNamespace(
+        key="model.layers.0",
+        modules=[
+            _FakeAttention("model.layers.0.self_attn"),
+            _FakeBlockSparseMLP("model.layers.0.mlp"),
+        ],
+    )
+    moe_names = [name for name, _, _ in _collect_shaped_targets(moe_layer)]
+    assert "model.layers.0.self_attn.qkv" in moe_names
+    assert "model.layers.0.mlp.experts.w1" in moe_names
+    assert "model.layers.0.mlp.experts.w2" in moe_names
+
+
+def test_measure_shaped_noise_hc_flush_anchor_rfn_and_ctrl_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import torch
+
+    from pack_llama.allocate.shaped_sens import measure_shaped_noise_sensitivities
+
+    torch.manual_seed(0)
+    calls: dict[str, int] = {"hc_flush": 0, "quant_preserve_dict": 0, "stale_triggered": 0}
+    w0 = torch.randn((16, 16), dtype=torch.float32) * 0.1
+    # Heavy outlier column that previously inflated anchor_rfn via crest/2.8.
+    w0[:, 0] *= 20.0
+    w_head = torch.randn((16, 12), dtype=torch.float32) * 0.1
+
+    class _FakeLinear:
+        def __init__(self, key: str, weight: torch.Tensor) -> None:
+            self.key = key
+            self.qmap = f"qmap.{key}"
+            self.qbits_key = "bits"
+            self.inner = types.SimpleNamespace(weight=weight.clone(), bias=None)
+            self.modules: list[object] = []
+            self.caps: dict[str, object] = {}
+            self.post_scale = 1.0
+            self.pre_scale = 1.0
+            self.softcap = 0.0
+            self._loaded = False
+
+        def load(self, dev: object) -> None:
+            self._loaded = True
+
+        def unload(self) -> None:
+            self._loaded = False
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            if "quant_preserve" in params and isinstance(params["quant_preserve"], dict):
+                calls["quant_preserve_dict"] += 1
+            if "capture" in params:
+                cap = params["capture"]
+                assert isinstance(cap, dict)
+                cap[self.qmap] = {"dummy": True}
+            y = x.float() @ self.inner.weight.float()
+            params["hc_pending"] = y
+            return y
+
+    class _FakeStep1:
+        def __init__(self) -> None:
+            self.key = "model.layers.1.mlp.down_proj"
+            self.qmap = None
+            self.modules: list[object] = []
+            self.caps: dict[str, object] = {}
+            self.load_count = 0
+
+        def load(self, dev: object) -> None:
+            self.load_count += 1
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            # Force a single resident-cache violation when load_count > 1 on CUDA-like paths.
+            if self.load_count == 2 and calls["stale_triggered"] == 0:
+                calls["stale_triggered"] = 1
+                return x * 2.0
+            return x
+
+    def _fake_hc_flush(params: dict[str, object]) -> None:
+        calls["hc_flush"] += 1
+        params.pop("hc_pending", None)
+
+    l0 = _FakeLinear("model.layers.0.mlp.down_proj", w0)
+    l1 = _FakeStep1()
+    head = _FakeLinear("lm_head", w_head)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.fwd_modules = [(l0, 0), (l1, 1), (head, 2)]
+            self.logit_layer_idx = 2
+
+        @classmethod
+        def from_config(cls, cfg: object) -> _FakeModel:
+            return cls()
+
+    class _FakeConfig:
+        stc = None
+
+        @classmethod
+        def from_directory(cls, path: str) -> _FakeConfig:
+            return cls()
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = _FakeConfig  # type: ignore[attr-defined]
+    fake_exl3.Model = _FakeModel  # type: ignore[attr-defined]
+
+    fake_mods = types.ModuleType("exllamav3.modules")
+    fake_mods.Linear = _FakeLinear  # type: ignore[attr-defined]
+    fake_mods.Attention = ()  # type: ignore[attr-defined]
+    fake_mods.SlidingAttention = ()  # type: ignore[attr-defined]
+    fake_mods.GatedDeltaNet = ()  # type: ignore[attr-defined]
+    fake_mods.GatedMLP = ()  # type: ignore[attr-defined]
+    fake_mods.BlockSparseMLP = ()  # type: ignore[attr-defined]
+
+    fake_hc = types.ModuleType("exllamav3.modules.hyperconnections")
+    fake_hc.hc_flush = _fake_hc_flush  # type: ignore[attr-defined]
+
+    fake_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
+    fake_q.finalize_capture_H = lambda h_data, qargs, _f: (True, None, None, None, None)  # type: ignore[attr-defined]
+    fake_q.get_hadamard_dt = lambda k, dev, dt, sc: torch.eye(k, device=dev, dtype=dt)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.hyperconnections", fake_hc)
+    monkeypatch.setitem(
+        sys.modules, "exllamav3.modules.quant", types.ModuleType("exllamav3.modules.quant")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3.modules.quant.exl3_lib",
+        types.ModuleType("exllamav3.modules.quant.exl3_lib"),
+    )
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", fake_q)
+
+    # Pass float hidden states as eval batches (simulating post-embed rows).
+    eval_rows = [torch.randn((1, 4, 16), dtype=torch.float32)]
+    out_json = tmp_path / "shaped_sens.json"
+    payload = measure_shaped_noise_sensitivities(
+        tmp_path,
+        eval_rows,
+        out_path=out_json,
+        devices="0",
+    )
+    assert payload["rfn_hi"] == 0.15
+    assert payload["results"][0]["anchor_rfn"] == 0.15
+    assert calls["hc_flush"] > 0
+    assert calls["quant_preserve_dict"] > 0
+
+
+def test_measure_hout_diag_exl3_native_routing_gate_and_rms_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import torch
+
+    from pack_llama.allocate.shaped_sens import measure_hout_diag_exl3_native
+
+    torch.manual_seed(7)
+    d = 16
+    interm = 16
+    vocab = 32
+    seen_router: list[str] = []
+
+    class _Lin:
+        def __init__(self, key: str, in_f: int, out_f: int, qmap: str | None = "q") -> None:
+            self.key = key
+            self.in_features = in_f
+            self.out_features = out_f
+            self.qmap = qmap
+            self.inner = types.SimpleNamespace(
+                weight=torch.randn((in_f, out_f), dtype=torch.float32) * 0.25
+            )
+            self.modules: list[object] = []
+
+    class _TrackedRouter(_Lin):
+        def __init__(self, key: str, in_f: int, out_f: int) -> None:
+            super().__init__(key, in_f, out_f, qmap=None)
+
+        @property
+        def weight(self) -> torch.Tensor:
+            seen_router.append(self.key)
+            return self.inner.weight
+
+    class _Embed:
+        vocab_size = vocab
+
+        def __init__(self) -> None:
+            self.key = "model.embed_tokens"
+            self.caps: dict[str, object] = {}
+            self.modules: list[object] = []
+            self.emb = torch.randn((vocab, d), dtype=torch.float32) * 0.1
+
+        def load(self, dev: object) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return self.emb[x.long()]
+
+    class _Head:
+        vocab_size = vocab
+        in_features = d
+        out_features = vocab
+
+        def __init__(self) -> None:
+            self.key = "lm_head"
+            self.caps: dict[str, object] = {}
+            self.modules: list[object] = []
+            self.inner = types.SimpleNamespace(
+                weight=torch.randn((d, vocab), dtype=torch.float32) * 0.1
+            )
+
+        def load(self, dev: object) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x @ self.inner.weight
+
+    class _MoeBlock:
+        def __init__(self, idx: int) -> None:
+            self.key = f"model.layers.{idx}"
+            self.caps: dict[str, object] = {}
+            # Deliberately expose routing_gate (not gate) to verify fallback lookup.
+            rg = _TrackedRouter(f"{self.key}.mlp.routing_gate", d, 2)
+            # Remove inner so weight property is read via _get_exl3_linear_weight.
+            del rg.inner
+            rg.w_raw = torch.randn((d, 2), dtype=torch.float32)
+            gates = [_Lin(f"{self.key}.mlp.experts.{e}.gate_proj", d, interm) for e in range(2)]
+            ups = [_Lin(f"{self.key}.mlp.experts.{e}.up_proj", d, interm) for e in range(2)]
+            downs = [_Lin(f"{self.key}.mlp.experts.{e}.down_proj", interm, d) for e in range(2)]
+            self.mlp = types.SimpleNamespace(
+                num_experts=2,
+                num_experts_per_tok=1,
+                activation_fn="silu",
+                routing_gate=types.SimpleNamespace(
+                    key=rg.key,
+                    in_features=d,
+                    out_features=2,
+                    inner=types.SimpleNamespace(
+                        get_weight_tensor=lambda _rg=rg: seen_router.append(_rg.key) or _rg.w_raw
+                    ),
+                ),
+                gates=gates,
+                ups=ups,
+                downs=downs,
+            )
+            self.modules = [*gates, *ups, *downs]
+
+        def load(self, dev: object) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+    layers = [_MoeBlock(i) for i in range(6)]
+    steps = [_Embed(), *layers, _Head()]
+
+    class _FakeModel:
+        fwd_modules = steps
+        logit_layer_idx = len(steps) - 1
+
+        @classmethod
+        def from_config(cls, cfg: object) -> _FakeModel:
+            return cls()
+
+    class _FakeCfg:
+        stc = None
+
+        @classmethod
+        def from_directory(cls, path: str) -> _FakeCfg:
+            return cls()
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = _FakeCfg  # type: ignore[attr-defined]
+    fake_exl3.Model = _FakeModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+
+    hout_dir = tmp_path / "hout"
+    groups = measure_hout_diag_exl3_native(
+        tmp_path,
+        [torch.randint(0, vocab, (1, 8), dtype=torch.long)],
+        hout_dir=hout_dir,
+        device="cpu",
+    )
+    assert len(groups) > 0
+    assert any("routing_gate" in k for k in seen_router)
+    from safetensors.torch import load_file
+
+    rms_0 = float(
+        load_file(str(hout_dir / "model.layers.0.mlp.experts.0.down_proj.safetensors"))["hout_diag"]
+        .float()
+        .square()
+        .mean()
+        .sqrt()
+        .item()
+    )
+    rms_5 = float(
+        load_file(str(hout_dir / "model.layers.5.mlp.experts.0.down_proj.safetensors"))["hout_diag"]
+        .float()
+        .square()
+        .mean()
+        .sqrt()
+        .item()
+    )
+    # Without RMS normalization, 6 layers of +0.25 would grow by ~3.8x.
+    assert 0.5 * rms_5 <= rms_0 <= 2.0 * rms_5

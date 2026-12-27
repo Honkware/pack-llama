@@ -27,7 +27,6 @@ from ..hooks import Exl3HookStack
 from ..pool import probe_host
 from ..specs import (
     POLISH_AUTO_MAX_BPW,
-    resolve_polish_auto_action,
 )
 from .convert_args import (
     _build_mixed_sc_cal_pack,
@@ -54,6 +53,7 @@ from .prep import (
     _hout_cache_valid,
     _load_cal_split_rows,
     _measure_hout_diag_with_fallback,
+    _resolve_polish_auto_action_compat,
     _select_hf_device_map,
     _write_hout_meta,
     estimate_model_footprint,
@@ -114,7 +114,14 @@ def run_quant_job(
         )
         return run_draft_job(d_cfg, convert_mod=convert_mod)
 
-    eff_hb_val = 6.0 if cfg.head_bits is None else float(cfg.head_bits)
+    if cfg.head_bits is not None:
+        eff_hb_val = float(cfg.head_bits)
+    elif topo.is_moe and cfg.target_bpw >= 3.0:
+        eff_hb_val = 8.0
+    else:
+        eff_hb_val = 6.0
+    cal_seqlen_eff = max(2048, min_cal_seqlen(topo))
+    hout_min_tokens = 32 * max(int(topo.intermediate_size), int(topo.hidden_size), 2048)
     _pkg_estimate_model_footprint = sys.modules.get("pack_llama.runner")
     _fn_estimate_model_footprint = getattr(
         _pkg_estimate_model_footprint, "estimate_model_footprint", estimate_model_footprint
@@ -159,6 +166,16 @@ def run_quant_job(
         warnings_list.append(msg)
         print(f"[pack-llama] WARNING: {msg}", file=sys.stderr)
 
+    def _hout_tokens_ok(batches: Sequence[torch.Tensor]) -> bool:
+        total_tok = sum(int(b.numel()) for b in batches)
+        if total_tok < hout_min_tokens:
+            _warn(
+                f"auto hout_diag skipped: {total_tok} tokens < min {hout_min_tokens} "
+                "(rank-deficient H_out gate)"
+            )
+            return False
+        return True
+
     prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if effort == "max" else cfg.work_dir)
     cal_key = _cal_cache_key(cfg.cal_data)
     recipe_path = cfg.recipe_path
@@ -189,17 +206,18 @@ def run_quant_job(
                     batches = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                     )
-                    _measure_hout_diag_with_fallback(
-                        cfg.in_dir,
-                        batches,
-                        hout_dir=adj_hout_dir,
-                        export_full_hout=not cfg.hessians_one_sided,
-                        device=primary_dev,
-                        use_streamed=use_streamed_hout,
-                        hf_device_map=hf_device_map,
-                    )
-                    _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
-                    eff_hessians_dir = adj_hout_dir
+                    if _hout_tokens_ok(batches):
+                        _measure_hout_diag_with_fallback(
+                            cfg.in_dir,
+                            batches,
+                            hout_dir=adj_hout_dir,
+                            export_full_hout=not cfg.hessians_one_sided,
+                            device=primary_dev,
+                            use_streamed=use_streamed_hout,
+                            hf_device_map=hf_device_map,
+                        )
+                        _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
+                        eff_hessians_dir = adj_hout_dir
                 except Exception as exc:
                     _warn(f"auto hout_diag skipped: {exc}")
     else:
@@ -271,7 +289,12 @@ def run_quant_job(
                         _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
                     )
                     all_s_rows = _fn__load_auto_cal_rows(
-                        cfg.in_dir, cfg.cal_data, max_rows=58, max_cols=1024
+                        cfg.in_dir,
+                        cfg.cal_data,
+                        max_rows=58,
+                        max_cols=cal_seqlen_eff,
+                        exclude_random_tail=True,
+                        shuffle_seed=2026,
                     )
                     if len(all_s_rows) >= 14:
                         eval_batches_s = all_s_rows[:10]
@@ -284,7 +307,7 @@ def run_quant_job(
                         allow_auto_hout and eff_hessians_dir is None and not has_valid_cached_hout
                     )
 
-                    def _run_hout_task() -> None:
+                    def _run_hout_task() -> bool:
                         _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
                         _fn__load_auto_cal_rows = getattr(
                             _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
@@ -292,6 +315,8 @@ def run_quant_job(
                         h_batches_local = _fn__load_auto_cal_rows(
                             cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                         )
+                        if not _hout_tokens_ok(h_batches_local):
+                            return False
                         hout_dev = (
                             torch.device(f"cuda:{dev_list[1]}")
                             if len(dev_list) >= 2 and torch.cuda.is_available()
@@ -309,6 +334,7 @@ def run_quant_job(
                             else hf_device_map,
                         )
                         _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
+                        return True
 
                     def _run_shaped_task() -> None:
                         s_devs = (
@@ -330,9 +356,9 @@ def run_quant_job(
                             f_s = pool.submit(_run_shaped_task)
                             f_s.result()
                             try:
-                                f_h.result()
-                                has_valid_cached_hout = True
-                                eff_hessians_dir = adj_hout_dir
+                                if f_h.result():
+                                    has_valid_cached_hout = True
+                                    eff_hessians_dir = adj_hout_dir
                             except Exception as h_exc:
                                 _warn(
                                     f"parallel hout_diag pass failed (keeping shaped_sens): {h_exc}"
@@ -340,9 +366,9 @@ def run_quant_job(
                     else:
                         if need_hout:
                             try:
-                                _run_hout_task()
-                                has_valid_cached_hout = True
-                                eff_hessians_dir = adj_hout_dir
+                                if _run_hout_task():
+                                    has_valid_cached_hout = True
+                                    eff_hessians_dir = adj_hout_dir
                             except Exception as h_exc:
                                 _warn(
                                     f"hout_diag pass failed (continuing with shaped_sens): {h_exc}"
@@ -380,17 +406,20 @@ def run_quant_job(
                         h_batches = _fn__load_auto_cal_rows(
                             cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                         )
-                        _measure_hout_diag_with_fallback(
-                            cfg.in_dir,
-                            h_batches,
-                            hout_dir=adj_hout_dir,
-                            export_full_hout=not cfg.hessians_one_sided,
-                            device=primary_dev,
-                            use_streamed=use_streamed_hout,
-                            hf_device_map=hf_device_map,
-                        )
-                        _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
-                        has_valid_cached_hout = True
+                        if _hout_tokens_ok(h_batches):
+                            _measure_hout_diag_with_fallback(
+                                cfg.in_dir,
+                                h_batches,
+                                hout_dir=adj_hout_dir,
+                                export_full_hout=not cfg.hessians_one_sided,
+                                device=primary_dev,
+                                use_streamed=use_streamed_hout,
+                                hf_device_map=hf_device_map,
+                            )
+                            _write_hout_meta(
+                                adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided
+                            )
+                            has_valid_cached_hout = True
                     if eff_hessians_dir is None and has_valid_cached_hout:
                         eff_hessians_dir = adj_hout_dir
 
@@ -502,57 +531,15 @@ def run_quant_job(
                     batches = _fn__load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                     )
-                    target_hout_dir = eff_hessians_dir or adj_hout_dir
-                    if use_streamed_hout:
-                        from ..allocate import build_adjoint_milp_recipe_streamed
-
-                        build_adjoint_milp_recipe_streamed(
-                            cfg.in_dir,
-                            batches,
-                            cfg.target_bpw,
-                            head_bits=int(round(eff_hb)),
-                            topo=topo,
-                            out_path=recipe_path,
-                            hout_dir=target_hout_dir,
-                            export_full_hout=not cfg.hessians_one_sided,
-                            device=primary_dev,
-                        )
+                    if not _hout_tokens_ok(batches):
+                        if eff_hessians_dir is None and has_valid_cached_hout:
+                            eff_hessians_dir = adj_hout_dir
                     else:
-                        from .. import allocate as _alloc
+                        target_hout_dir = eff_hessians_dir or adj_hout_dir
+                        if use_streamed_hout:
+                            from ..allocate import build_adjoint_milp_recipe_streamed
 
-                        try:
-                            hf_model = _alloc._load_hf_model_resident(
-                                cfg.in_dir,
-                                dtype=torch.bfloat16,
-                                device_map=hf_device_map,
-                                trust_remote_code=True,
-                            )
-                            if hasattr(hf_model, "gradient_checkpointing_enable"):
-                                hf_model.gradient_checkpointing_enable()
-                            _alloc.build_adjoint_milp_recipe(
-                                hf_model,
-                                batches,
-                                cfg.target_bpw,
-                                head_bits=int(round(eff_hb)),
-                                topo=topo,
-                                out_path=recipe_path,
-                                hout_dir=target_hout_dir,
-                                export_full_hout=not cfg.hessians_one_sided,
-                            )
-                        except Exception as hf_exc:
-                            if not _alloc._is_hf_arch_unsupported_error(hf_exc):
-                                raise
-                            if hf_model is not None:
-                                del hf_model
-                                hf_model = None
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
-                            print(
-                                f"[pack-llama] transformers unsupported ({hf_exc}); "
-                                "falling back to native exllamav3 hout_diag",
-                                file=sys.stderr,
-                            )
-                            _alloc.build_adjoint_milp_recipe_streamed(
+                            build_adjoint_milp_recipe_streamed(
                                 cfg.in_dir,
                                 batches,
                                 cfg.target_bpw,
@@ -563,11 +550,59 @@ def run_quant_job(
                                 export_full_hout=not cfg.hessians_one_sided,
                                 device=primary_dev,
                             )
-                    if eff_hessians_dir is None:
-                        _write_hout_meta(target_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
-                        eff_hessians_dir = target_hout_dir
-                    built_recipe = True
-                    recipe_source = "adjoint_milp"
+                        else:
+                            from .. import allocate as _alloc
+
+                            try:
+                                hf_model = _alloc._load_hf_model_resident(
+                                    cfg.in_dir,
+                                    dtype=torch.bfloat16,
+                                    device_map=hf_device_map,
+                                    trust_remote_code=True,
+                                )
+                                if hasattr(hf_model, "gradient_checkpointing_enable"):
+                                    hf_model.gradient_checkpointing_enable()
+                                _alloc.build_adjoint_milp_recipe(
+                                    hf_model,
+                                    batches,
+                                    cfg.target_bpw,
+                                    head_bits=int(round(eff_hb)),
+                                    topo=topo,
+                                    out_path=recipe_path,
+                                    hout_dir=target_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                )
+                            except Exception as hf_exc:
+                                if not _alloc._is_hf_arch_unsupported_error(hf_exc):
+                                    raise
+                                if hf_model is not None:
+                                    del hf_model
+                                    hf_model = None
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                print(
+                                    f"[pack-llama] transformers unsupported ({hf_exc}); "
+                                    "falling back to native exllamav3 hout_diag",
+                                    file=sys.stderr,
+                                )
+                                _alloc.build_adjoint_milp_recipe_streamed(
+                                    cfg.in_dir,
+                                    batches,
+                                    cfg.target_bpw,
+                                    head_bits=int(round(eff_hb)),
+                                    topo=topo,
+                                    out_path=recipe_path,
+                                    hout_dir=target_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                    device=primary_dev,
+                                )
+                        if eff_hessians_dir is None:
+                            _write_hout_meta(
+                                target_hout_dir, cal_key, one_sided=cfg.hessians_one_sided
+                            )
+                            eff_hessians_dir = target_hout_dir
+                        built_recipe = True
+                        recipe_source = "adjoint_milp"
                 except Exception as exc:
                     _warn(f"auto hout_diag skipped: {exc}")
                     if eff_hessians_dir is None and has_valid_cached_hout:
@@ -801,13 +836,22 @@ def run_quant_job(
         *, max_rows: int | None = None
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if cfg.cal_data and Path(cfg.cal_data).is_file():
-            return _load_cal_split_rows(Path(cfg.cal_data), max_rows=max_rows)
+            return _load_cal_split_rows(
+                Path(cfg.cal_data), max_len=cal_seqlen_eff, max_rows=max_rows
+            )
         n_auto = 32 if max_rows is None else min(32, max_rows)
         _pkg__load_auto_cal_rows = sys.modules.get("pack_llama.runner")
         _fn__load_auto_cal_rows = getattr(
             _pkg__load_auto_cal_rows, "_load_auto_cal_rows", _load_auto_cal_rows
         )
-        rows = _fn__load_auto_cal_rows(cfg.in_dir, None, max_rows=n_auto, max_cols=1024)
+        rows = _fn__load_auto_cal_rows(
+            cfg.in_dir,
+            None,
+            max_rows=n_auto,
+            max_cols=cal_seqlen_eff,
+            exclude_random_tail=True,
+            shuffle_seed=2026,
+        )
         n_rows = len(rows)
         val_n = min(8, max(1, n_rows // 4))
         train_n = max(1, n_rows - val_n)
@@ -863,7 +907,7 @@ def run_quant_job(
                     cfg.in_dir,
                     batches=tr_b + va_b,
                     num_train=len(tr_b),
-                    align_routers=topo.is_moe,
+                    align_routers=(topo.is_moe and cfg.target_bpw < 3.25),
                     device=primary_dev,
                 )
                 res.setdefault("mode", mode_label)
@@ -935,9 +979,10 @@ def run_quant_job(
                 }
 
         if cfg.polish_mode == "auto":
-            auto_act, auto_rsn = resolve_polish_auto_action(
+            auto_act, auto_rsn = _resolve_polish_auto_action_compat(
                 cfg.target_bpw,
                 gpu_only_fits=bool(plan["gpu_only_fits"]),
+                compressed_exl3_fits=bool(plan.get("compressed_exl3_fits", plan["gpu_only_fits"])),
                 stage5_mode=str(preset["polish_stage5_mode"]),
             )
             if auto_act == "off":
@@ -1179,7 +1224,11 @@ def run_sc_job(
     meas_json = cache_dir / "noise_attrib.json"
     recipe_yaml = cache_dir / f"recipe_{cfg.target_bpw:g}bpw.yaml"
     exl3_root = _discover_exllamav3_root(exllamav3_dir)
-    hb_opt = 6 if cfg.head_bits is None else int(round(cfg.head_bits))
+    hb_opt = (
+        int(round(cfg.head_bits))
+        if cfg.head_bits is not None
+        else (8 if (topo.is_moe and cfg.target_bpw >= 3.0) else 6)
+    )
     trace_cc = max(int(cfg.cal_cols), min_cal_seqlen(topo))
 
     dev_idxs = parse_device_indices(cfg.devices)

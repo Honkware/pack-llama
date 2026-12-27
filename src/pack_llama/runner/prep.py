@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import re
@@ -267,6 +268,23 @@ def estimate_model_footprint(
     }
 
 
+def _resolve_polish_auto_action_compat(
+    bpw: float,
+    *,
+    gpu_only_fits: bool,
+    compressed_exl3_fits: bool,
+    stage5_mode: str,
+) -> tuple[str, str]:
+    """Call resolve_polish_auto_action, passing compressed_exl3_fits only if supported."""
+    kw: dict[str, Any] = {
+        "gpu_only_fits": gpu_only_fits,
+        "stage5_mode": stage5_mode,
+    }
+    if "compressed_exl3_fits" in inspect.signature(resolve_polish_auto_action).parameters:
+        kw["compressed_exl3_fits"] = compressed_exl3_fits
+    return resolve_polish_auto_action(bpw, **kw)
+
+
 def plan_preflight(
     cfg: QuantJobConfig,
     topo: ModelTopology,
@@ -283,6 +301,7 @@ def plan_preflight(
     )
     ram_avail_gb = host.ram_available_gb if host.ram_available_gb > 0.0 else host.ram_gb
     bf16_gb = float(footprint.get("bf16_gb", 0.0))
+    est_exl3_gb = float(footprint.get("est_exl3_gb", 0.0))
     adjoint_req_gb = round(1.08 * bf16_gb + 4.0, 2) if bf16_gb > 0.0 else 0.0
     max_layer_gb = float(footprint.get("max_layer_bf16_gb", 0.0))
     head_gb = float(footprint.get("head_bf16_gb", 0.0))
@@ -297,6 +316,9 @@ def plan_preflight(
     )
     stream_ram_req_gb = 4.0 if bf16_gb > 0.0 else 0.0
     gpu_only_fits = (not footprint.get("has_weights")) or (selected_vram_gb >= adjoint_req_gb)
+    compressed_exl3_fits = (not footprint.get("has_weights")) or (
+        est_exl3_gb > 0.0 and selected_vram_gb >= (1.15 * est_exl3_gb + 4.0)
+    )
     stream_fits = (not footprint.get("has_weights")) or (
         selected_vram_gb >= stream_vram_req_gb and ram_avail_gb >= stream_ram_req_gb
     )
@@ -387,9 +409,10 @@ def plan_preflight(
         polish_action = "closed-form ridge (< 4 GB VRAM)"
     elif cfg.polish_mode == "auto":
         stage5_lbl = str(EFFORT_PRESETS[effort]["polish_stage5_mode"])
-        auto_act, _auto_rsn = resolve_polish_auto_action(
+        auto_act, _auto_rsn = _resolve_polish_auto_action_compat(
             cfg.target_bpw,
             gpu_only_fits=gpu_only_fits,
+            compressed_exl3_fits=compressed_exl3_fits,
             stage5_mode=stage5_lbl,
         )
         if auto_act == "off":
@@ -419,7 +442,7 @@ def plan_preflight(
         "head_bits": cfg.head_bits,
         "devices": cfg.devices,
         "bf16_gb": bf16_gb,
-        "est_exl3_gb": float(footprint.get("est_exl3_gb", 0.0)),
+        "est_exl3_gb": est_exl3_gb,
         "selected_gpus": [
             {"index": g.index, "name": g.name, "vram_gb": g.vram_gb, "vram_free_gb": g.vram_free_gb}
             for g in selected_gpus
@@ -429,6 +452,7 @@ def plan_preflight(
         "disk_free_gb": round(host.disk_free_gb, 2),
         "bf16_fits": bf16_fits,
         "gpu_only_fits": gpu_only_fits,
+        "compressed_exl3_fits": compressed_exl3_fits,
         "stream_fits": stream_fits,
         "stream_vram_req_gb": stream_vram_req_gb,
         "hout_mode": hout_mode,
@@ -681,11 +705,16 @@ def run_verify(
 
 
 def _load_cal_split_rows(
-    cal_path: Path, *, max_len: int = 1024, max_rows: int | None = None
+    cal_path: Path,
+    *,
+    max_len: int = 2048,
+    max_rows: int | None = None,
+    topo: ModelTopology | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Load calibration rows from safetensors respecting input_ids and optional lengths (zero pad leakage)."""
     from safetensors.torch import load_file as _st_load
 
+    eff_max_len = max(int(max_len), min_cal_seqlen(topo)) if topo is not None else int(max_len)
     cal_tensors = _st_load(str(cal_path))
     ids = cal_tensors.get("input_ids")
     if ids is None:
@@ -694,14 +723,15 @@ def _load_cal_split_rows(
     n_rows = int(ids.shape[0])
     rows: list[torch.Tensor] = []
     for i in range(n_rows):
-        row_len = min(int(ids.shape[1]), max_len)
+        row_len = min(int(ids.shape[1]), eff_max_len)
         if isinstance(lengths, torch.Tensor) and i < int(lengths.numel()):
             row_len = min(row_len, int(lengths[i].item()))
         if row_len >= 2:
             rows.append(ids[i : i + 1, :row_len].contiguous())
     if not rows:
         rows = [
-            ids[i : i + 1, : min(int(ids.shape[1]), max_len)].contiguous() for i in range(n_rows)
+            ids[i : i + 1, : min(int(ids.shape[1]), eff_max_len)].contiguous()
+            for i in range(n_rows)
         ]
     n_valid = len(rows)
     g_shuf = torch.Generator(device="cpu").manual_seed(2026)

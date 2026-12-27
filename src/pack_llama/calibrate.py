@@ -538,7 +538,7 @@ def unpack_sign_masks(path: Path | str) -> dict[str, torch.Tensor]:
     return out
 
 
-_DEFAULT_STANDARD_CAL_MAX_TOKENS = 200_000
+_DEFAULT_STANDARD_CAL_MAX_TOKENS = 786432
 
 
 def resolve_effective_cal_rows(
@@ -577,8 +577,16 @@ def load_auto_cal_rows(
     max_cols: int = 1024,
     tokenizer_dir: Path | str | None = None,
     max_tokens: int = _DEFAULT_STANDARD_CAL_MAX_TOKENS,
+    exclude_random_tail: bool = False,
+    shuffle_seed: int | None = None,
 ) -> list[torch.Tensor]:
-    """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus."""
+    """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus.
+
+    When cal_data is None and exclude_random_tail is True, strips the trailing random_data
+    bucket from exllamav3's get_default_calibration mix. When shuffle_seed is provided,
+    deterministically permutes the returned rows using a CPU torch.Generator.
+    """
+    rows: list[torch.Tensor]
     if cal_data is not None and Path(cal_data).is_file():
         tensors = load_file(str(cal_data))
         ids = tensors.get("input_ids")
@@ -586,21 +594,33 @@ def load_auto_cal_rows(
             ids = next(iter(tensors.values()))
         lengths = tensors.get("lengths")
         n_rows = min(max_rows, int(ids.shape[0]))
-        rows: list[torch.Tensor] = []
+        rows = []
         for i in range(n_rows):
             row_len = min(max_cols, int(ids.shape[1]))
             if isinstance(lengths, torch.Tensor) and i < int(lengths.numel()):
                 row_len = max(1, min(row_len, int(lengths[i].item())))
             rows.append(ids[i : i + 1, :row_len].contiguous())
-        return rows
+    else:
+        from exllamav3 import Config, Tokenizer
+        from exllamav3.conversion.calibration_data import (
+            get_default_calibration,
+        )
 
-    from exllamav3 import Config, Tokenizer
-    from exllamav3.conversion.calibration_data import (
-        get_default_calibration,
-    )
+        eff_rows = resolve_effective_cal_rows(
+            max_rows, max_cols, cal_data=None, max_tokens=max_tokens
+        )
+        tok_dir = Path(tokenizer_dir) if tokenizer_dir is not None else Path(in_dir)
+        cfg_obj = Config.from_directory(str(tok_dir))
+        tok = Tokenizer.from_config(cfg_obj)
+        rows = list(get_default_calibration({"cal_rows": eff_rows, "cal_cols": max_cols}, tok))
+        if exclude_random_tail and rows:
+            real_count = sum(max(1, int(w / 135 * eff_rows)) for w in (20, 20, 10, 10, 50, 5))
+            if len(rows) > real_count:
+                keep = max(1, min(real_count, len(rows) - 1))
+                rows = rows[:keep]
 
-    eff_rows = resolve_effective_cal_rows(max_rows, max_cols, cal_data=None, max_tokens=max_tokens)
-    tok_dir = Path(tokenizer_dir) if tokenizer_dir is not None else Path(in_dir)
-    cfg_obj = Config.from_directory(str(tok_dir))
-    tok = Tokenizer.from_config(cfg_obj)
-    return get_default_calibration({"cal_rows": eff_rows, "cal_cols": max_cols}, tok)
+    if shuffle_seed is not None and len(rows) > 1:
+        gen = torch.Generator(device="cpu").manual_seed(int(shuffle_seed))
+        perm = torch.randperm(len(rows), generator=gen).tolist()
+        rows = [rows[idx] for idx in perm]
+    return rows

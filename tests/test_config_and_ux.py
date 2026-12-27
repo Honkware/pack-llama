@@ -567,7 +567,7 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
     monkeypatch.setattr(
         runner_mod,
         "_load_auto_cal_rows",
-        lambda *a, **kw: [torch.randint(0, 256, (1, 16), dtype=torch.long)],
+        lambda *a, **kw: [torch.randint(0, 256, (32, 2048), dtype=torch.long)],
     )
 
     def _fake_adj(model, batches, *, hout_dir, export_full_hout=True):
@@ -788,7 +788,7 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
     monkeypatch.setattr(
         runner_mod,
         "_load_auto_cal_rows",
-        lambda *a, **kw: [torch.randint(0, 256, (1, 16), dtype=torch.long)],
+        lambda *a, **kw: [torch.randint(0, 256, (32, 2048), dtype=torch.long)],
     )
 
     def _fake_streamed_adj(ref_dir, batches, *, hout_dir, export_full_hout=True, device=None):

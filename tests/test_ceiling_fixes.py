@@ -276,7 +276,7 @@ def test_compile_recipe_rfn_probe_crn_widened_grid_and_joint_head_bits(tmp_path:
         rfn_probe=probe_path,
         optimize_head_bits=True,
     )
-    assert "shrink=0.50" in yaml_text
+    assert "shrink=0.90" in yaml_text
     assert "head_bits:" in yaml_text
     assert bits["model.layers.0.self_attn.q_proj"] >= bits["model.layers.0.mlp.down_proj"]
 

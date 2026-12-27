@@ -283,7 +283,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
         ),
         topo,
     )
-    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "auto"
+    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "yaqa"
     assert "-hreg" in argv_h and argv_h[argv_h.index("-hreg") + 1] == "0.1"
     assert "-h1" not in argv_h
 
@@ -1321,3 +1321,375 @@ def test_cli_doctor_text_and_json_modes(tmp_path: Path, capsys: pytest.CaptureFi
     ):
         assert key in payload
     assert isinstance(payload["warnings"], list)
+
+
+def test_calibrate_budget_exclude_random_tail_and_shuffle_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    from pack_llama.calibrate import _DEFAULT_STANDARD_CAL_MAX_TOKENS, load_auto_cal_rows
+    from pack_llama.runner.convert_args import _STANDARD_CAL_MAX_TOKENS, _load_auto_cal_rows
+
+    assert _DEFAULT_STANDARD_CAL_MAX_TOKENS == 786432
+    assert _STANDARD_CAL_MAX_TOKENS == 786432
+
+    eff_rows = 20
+    real_count = sum(max(1, int(w / 135 * eff_rows)) for w in (20, 20, 10, 10, 50, 5))
+    fake_rows = [torch.full((1, 8), i, dtype=torch.long) for i in range(eff_rows)]
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = types.SimpleNamespace(from_directory=lambda _d: object())  # type: ignore[attr-defined]
+    fake_exl3.Tokenizer = types.SimpleNamespace(from_config=lambda _c: object())  # type: ignore[attr-defined]
+    fake_cal = types.ModuleType("exllamav3.conversion.calibration_data")
+    fake_cal.get_default_calibration = lambda args, tok: list(fake_rows)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(
+        sys.modules, "exllamav3.conversion", types.ModuleType("exllamav3.conversion")
+    )
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion.calibration_data", fake_cal)
+
+    stripped = load_auto_cal_rows(
+        tmp_path, None, max_rows=eff_rows, max_cols=8, exclude_random_tail=True
+    )
+    assert len(stripped) == real_count
+    assert [int(r[0, 0].item()) for r in stripped] == list(range(real_count))
+
+    shuf_a = _load_auto_cal_rows(
+        tmp_path, None, max_rows=eff_rows, max_cols=8, exclude_random_tail=True, shuffle_seed=2026
+    )
+    shuf_b = load_auto_cal_rows(
+        tmp_path, None, max_rows=eff_rows, max_cols=8, exclude_random_tail=True, shuffle_seed=2026
+    )
+    ids_a = [int(r[0, 0].item()) for r in shuf_a]
+    ids_b = [int(r[0, 0].item()) for r in shuf_b]
+    assert ids_a == ids_b
+    assert sorted(ids_a) == list(range(real_count))
+    assert ids_a != list(range(real_count))
+
+
+def test_compile_recipe_alpha_clamp_crn_huber_floors_and_dense_renorm(tmp_path: Path) -> None:
+    import yaml
+
+    from pack_llama.specs import ModelTopology
+
+    # 1. MoE floors at 3.5 bpw and 3.9 bpw, median_alpha clamped to [1.8, 2.2], 1-draw CRN shrink=0.90.
+    topo_moe = ModelTopology(
+        arch="Qwen4MoeForConditionalGeneration",
+        num_layers=8,
+        hidden_size=2048,
+        intermediate_size=1024,
+        vocab_size=32000,
+        head_dim=128,
+        num_q_heads=16,
+        num_kv_heads=4,
+        num_experts=16,
+        num_experts_per_tok=2,
+        has_shared_expert=True,
+        has_gdn_or_mamba=True,
+        nope_layers=(3, 7),
+    )
+    results = []
+    for lidx in range(6):
+        # Make raw_alpha=4.0 everywhere to test median_alpha clamping at 2.2.
+        # Make layer 0 expert_down a huge outlier (100x) to test Huber +-0.85 clipping.
+        k_mult = 100.0 if lidx == 0 else 1.0
+        results.append(
+            {
+                "key": f"model.layers.{lidx}.mlp.experts.w1",
+                "members": [
+                    f"model.layers.{lidx}.mlp.experts.0.gate_proj",
+                    f"model.layers.{lidx}.mlp.experts.0.up_proj",
+                ],
+                "qbits_key": "bits",
+                "numel": 1_000_000,
+                "crn_levels": True,
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 0.016, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 0.001, "draw": 0},
+                ],
+            }
+        )
+        results.append(
+            {
+                "key": f"model.layers.{lidx}.mlp.experts.w2",
+                "members": [f"model.layers.{lidx}.mlp.experts.0.down_proj"],
+                "qbits_key": "bits",
+                "numel": 500_000,
+                "crn_levels": True,
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 0.016 * k_mult, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 0.001 * k_mult, "draw": 0},
+                ],
+            }
+        )
+    results.extend(
+        [
+            {
+                "key": "model.layers.3.self_attn.qkv",
+                "qbits_key": "bits",
+                "numel": 40_000,
+                "crn_levels": True,
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 1e-6, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 6.25e-8, "draw": 0},
+                ],
+            },
+            {
+                "key": "model.layers.3.mlp.shared_expert.down_proj",
+                "qbits_key": "bits",
+                "numel": 40_000,
+                "crn_levels": True,
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 1e-6, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 6.25e-8, "draw": 0},
+                ],
+            },
+            {
+                "key": "model.layers.0.linear_attn.qkvz",
+                "qbits_key": "bits",
+                "numel": 40_000,
+                "crn_levels": True,
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 1e-6, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 6.25e-8, "draw": 0},
+                ],
+            },
+        ]
+    )
+    sc_35 = tmp_path / "sc_moe_35.json"
+    sc_35.write_text(json.dumps({"results": results}), encoding="utf-8")
+    yaml_35, bits_35 = compile_recipe_from_sc_measure(sc_35, 3.5, topo_moe)
+    assert "med_alpha=2.200" in yaml_35
+    assert "shrink=0.90" in yaml_35
+    assert bits_35["model.layers.3.self_attn.qkv"] >= 7.0
+    assert bits_35["model.layers.3.mlp.shared_expert.down_proj"] >= 7.0
+    assert bits_35["model.layers.0.linear_attn.qkvz"] >= 6.0
+    for lidx in range(6):
+        assert bits_35[f"model.layers.{lidx}.mlp.experts.w1"] >= 2.5
+        assert bits_35[f"model.layers.{lidx}.mlp.experts.w2"] >= 2.5
+    # With Huber +-0.85 clipping, layer 0 outlier does not jump far above interior layers.
+    assert (
+        bits_35["model.layers.0.mlp.experts.w2"] <= bits_35["model.layers.5.mlp.experts.w2"] + 2.0
+    )
+
+    # At 3.9 bpw: experts >= 3.0, linear_attn >= 7.0.
+    _yaml_39, bits_39 = compile_recipe_from_sc_measure(sc_35, 3.9, topo_moe)
+    assert bits_39["model.layers.0.linear_attn.qkvz"] >= 7.0
+    for lidx in range(6):
+        assert bits_39[f"model.layers.{lidx}.mlp.experts.w1"] >= 3.0
+        assert bits_39[f"model.layers.{lidx}.mlp.experts.w2"] >= 3.0
+
+    # 2-draw CRN uses shrink=0.70.
+    results_2d = json.loads(sc_35.read_text(encoding="utf-8"))
+    results_2d["results"][0]["levels"].append({"rfn_actual": 0.15, "kld": 0.015, "draw": 1})
+    sc_2d = tmp_path / "sc_2d.json"
+    sc_2d.write_text(json.dumps(results_2d), encoding="utf-8")
+    yaml_2d, _ = compile_recipe_from_sc_measure(sc_2d, 3.5, topo_moe)
+    assert "shrink=0.70" in yaml_2d
+
+    # 2. Dense fallback renormalization does not overshoot target_bpw by +0.30.
+    topo_dense = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=16,
+        hidden_size=2048,
+        intermediate_size=8192,
+        vocab_size=32000,
+        head_dim=128,
+        num_q_heads=16,
+        num_kv_heads=4,
+    )
+    for tb in (3.0, 4.0):
+        rcp = yaml.safe_load(build_launch_recipe(topo_dense, tb))
+        ov = rcp["tensors"]
+        weighted = 0.28 * float(ov["*.self_attn.*"]) + 0.72 * float(ov["*.mlp.down_proj"])
+        assert float(ov["*.mlp.down_proj"]) >= max(2.0, round((tb - 0.5) * 2) / 2)
+        assert weighted <= tb + 0.10
+
+
+def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    from pack_llama.runner import orchestrator as orch_mod
+    from pack_llama.runner.prep import _resolve_polish_auto_action_compat, plan_preflight
+    from pack_llama.specs import GpuInfo, HostProfile
+
+    qwen4_cfg = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "num_hidden_layers": 4,
+            "hidden_size": 256,
+            "moe_intermediate_size": 128,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "vocab_size": 1024,
+            "layer_types": ["linear_attention", "full_attention"],
+        },
+    }
+    in_dir = tmp_path / "base"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(json.dumps(qwen4_cfg), encoding="utf-8")
+
+    # build_convert_argv emits yaqa when hout_diag exists even if hessians_one_sided=True.
+    hout_dir = tmp_path / "hout"
+    hout_dir.mkdir()
+    (hout_dir / "model.layers.0.mlp.down_proj.safetensors").write_bytes(b"x")
+    topo = inspect_model_topology(qwen4_cfg)
+    argv_yaqa = build_convert_argv(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=3.5,
+            hessians_dir=hout_dir,
+            hessians_one_sided=True,
+            devices="0",
+        ),
+        topo,
+    )
+    assert argv_yaqa[argv_yaqa.index("--out_scales") + 1] == "yaqa"
+
+    # plan_preflight exposes compressed_exl3_fits and compat wrapper does not break.
+    host = HostProfile(
+        gpus=(GpuInfo(index=0, name="RTX 5090", vram_gb=32.0, vram_free_gb=31.0),),
+        ram_gb=64.0,
+        shm_free_gb=8.0,
+        disk_free_gb=200.0,
+        ram_available_gb=56.0,
+    )
+    fp = {
+        "has_weights": True,
+        "bf16_gb": 70.0,
+        "est_exl3_gb": 18.0,
+        "max_layer_bf16_gb": 2.0,
+        "head_bf16_gb": 1.0,
+        "embed_bf16_gb": 1.0,
+        "tensor_numels": {},
+    }
+    pf = plan_preflight(
+        QuantJobConfig(
+            in_dir=in_dir, work_dir=tmp_path / "w", out_dir=tmp_path / "o", target_bpw=3.5
+        ),
+        topo,
+        host,
+        fp,
+    )
+    assert pf["gpu_only_fits"] is False
+    assert pf["compressed_exl3_fits"] is True
+    act, _rsn = _resolve_polish_auto_action_compat(
+        3.0, gpu_only_fits=False, compressed_exl3_fits=True, stage5_mode="full"
+    )
+    assert isinstance(act, str)
+
+    # Verify align_routers=False at bpw >= 3.25 and auto_hout skipped on < 65536 tokens.
+    seen: dict[str, object] = {"align_routers": None, "hout_called": 0}
+    monkeypatch.setattr(
+        "pack_llama.runner._load_auto_cal_rows",
+        lambda *a, **kw: [torch.randint(0, 64, (1, 1024), dtype=torch.long) for _ in range(12)],
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "_measure_hout_diag_with_fallback",
+        lambda *a, **kw: seen.__setitem__("hout_called", int(seen["hout_called"]) + 1),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr("pack_llama.runner.estimate_model_footprint", lambda *a, **kw: dict(fp))
+    monkeypatch.setattr("pack_llama.runner.probe_host", lambda *a, **kw: host)
+
+    fake_polish = SimpleNamespace(
+        run_exl3_block_ridge_polish=lambda *a, **kw: (
+            seen.__setitem__("align_routers", kw.get("align_routers"))
+            or {"applied": True, "accepted": True}
+        )
+    )
+    monkeypatch.setattr(
+        orch_mod, "_optional_import", lambda name: fake_polish if name == "polish" else None
+    )
+
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+        ("-vb", "vision_bits"),
+        ("-mb", "mtp_bits"),
+        ("-mae", "mae"),
+        ("-mar", "mar"),
+    ):
+        mock_parser.add_argument(flag, dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+    mock_parser.add_argument("-hreg", default=None)
+
+    def _mock_main(in_args: argparse.Namespace, _state: object) -> None:
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        (o_p / "config.json").write_text(json.dumps(qwen4_cfg), encoding="utf-8")
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 3.5, "head_bits": 8}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
+                "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            },
+            str(o_p / "model.safetensors"),
+        )
+
+    mock_conv = SimpleNamespace(
+        parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+    )
+    rcp_file = tmp_path / "rcp.yaml"
+    rcp_file.write_text("head_bits: 8\ntensors:\n  '*': 3.5\n", encoding="utf-8")
+    fake_q = SimpleNamespace(
+        regularize_H=lambda *a, **kw: None,
+        refit_scales=lambda *a, **kw: None,
+    )
+    res = run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=tmp_path / "work35",
+            out_dir=tmp_path / "out35",
+            target_bpw=3.5,
+            recipe_path=rcp_file,
+            polish_mode="ridge",
+            enable_adjoint_alloc=True,
+            devices="0",
+        ),
+        convert_mod=mock_conv,
+        exl3_quant_mod=fake_q,
+        exl3_linear_mod=SimpleNamespace(),
+        exl3_moe_aff_mod=SimpleNamespace(),
+    )
+    assert seen["hout_called"] == 0
+    assert any("rank-deficient H_out gate" in w for w in res["warnings"])
+    assert seen["align_routers"] is False

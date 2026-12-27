@@ -6,8 +6,10 @@ import json
 import math
 import os
 import shutil
+import statistics
 import sys
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -22,6 +24,7 @@ from ..contract import (
     CODEBOOK_LOCK,
     min_cal_seqlen,
 )
+from ..geometry import classify_tensor_role
 from ..specs import (
     ModelTopology,
 )
@@ -106,6 +109,82 @@ def _sc_allowed_bits(target_bpw: float) -> tuple[float, ...]:
     return bits if len(bits) >= 2 else default_allowed_bits(tb)
 
 
+def _role_and_layer_for_huber(key: str, members: list[str]) -> tuple[str, int]:
+    """Resolve canonical (role, layer_idx) for role-grouped Huber log-residual clipping."""
+    probe = members[0] if members else key
+    role, lidx = classify_tensor_role(probe)
+    if role == "linear" and members:
+        role, lidx = classify_tensor_role(key)
+    low = key.lower()
+    if role == "linear" and ".experts." in low:
+        if low.endswith(".w1"):
+            role = "expert_gate"
+        elif low.endswith(".w2"):
+            role = "expert_down"
+        elif low.endswith(".w3"):
+            role = "expert_up"
+    return role, lidx
+
+
+def _apply_regime_floor(
+    key: str,
+    members: list[str],
+    bits: tuple[float, ...],
+    target_bpw: float,
+    topo: ModelTopology | None,
+) -> tuple[float, ...]:
+    """Apply regime-aware MoE and dense bitrate floors to candidate EXL3 bitrates."""
+    if not bits or topo is None:
+        return bits
+    tb = float(target_bpw)
+    names = [key, *members]
+    req = 0.0
+    if topo.is_moe:
+        for nm in names:
+            role, _ = classify_tensor_role(nm)
+            low = nm.lower()
+            if (
+                ".linear_attn." in low
+                or low.startswith("linear_attn.")
+                or role in ("gdn_in", "gdn_out")
+            ):
+                req = max(req, 6.0 if tb <= 3.6 else 7.0)
+            elif (
+                ".self_attn." in low
+                or ".shared_expert." in low
+                or "shared_w1" in low
+                or "shared_w2" in low
+                or role in ("shared_gate", "shared_up", "shared_down", "qsa_indexer")
+                or role.startswith("attn_")
+            ):
+                req = max(req, min(8.0, float(_snap_valid_exl3_bit(max(6.0, tb + 3.0)))))
+            elif (
+                ".experts." in low
+                or low.endswith(".experts")
+                or role in ("expert_gate", "expert_up", "expert_down")
+            ):
+                exp_floor = max(2.0, round((tb - 1.0) * 2.0) / 2.0)
+                req = max(req, exp_floor)
+    else:
+        for nm in names:
+            role, _ = classify_tensor_role(nm)
+            low = nm.lower()
+            if (
+                role in ("ffn_gate", "ffn_up", "ffn_down")
+                or ".mlp.gate_proj" in low
+                or ".mlp.up_proj" in low
+                or ".mlp.down_proj" in low
+            ):
+                mlp_floor = max(2.0, round((tb - 0.5) * 2.0) / 2.0)
+                req = max(req, mlp_floor)
+    if req <= 0.0:
+        return bits
+    hi = max(bits)
+    floor_req = min(hi, req)
+    filtered = tuple(b for b in bits if b >= floor_req)
+    return filtered if filtered else (hi,)
+
+
 def compile_recipe_from_sc_measure(
     sc_measure_path: Path | str,
     target_bpw: float,
@@ -122,10 +201,11 @@ def compile_recipe_from_sc_measure(
     """Compile stock exllamav3 YAML recipe from sc_measure/shaped_sens JSON via pack-llama HiGHS MILP.
 
     Enforces QSA/DSA index_qk_proj pinned to K=8, hybrid global NoPE full-attention floors,
-    MultiLinear gate/up lockstep (K_gate == K_up), GDP3 sibling coupling, uniform MoE expert
-    coupling, per-tensor RFN anchors (analytical or --rfn-probe), CRN-aware Empirical-Bayes
-    shrunk R-D slopes with piecewise low-bit steepening, optional joint head_bits optimization,
-    and grouped `members` expansion into per-tensor overrides.
+    regime-aware MoE/dense floors, MultiLinear gate/up lockstep (K_gate == K_up), GDP3 sibling
+    coupling, uniform MoE expert coupling, per-tensor RFN anchors (analytical or --rfn-probe),
+    CRN-aware Empirical-Bayes shrunk R-D slopes with role-grouped Huber clipping (+-0.85 around
+    interior lidx >= 4 role median), optional joint head_bits optimization, and grouped `members`
+    expansion into per-tensor overrides.
     """
     raw = json.loads(Path(sc_measure_path).read_text(encoding="utf-8"))
     results = raw.get("results", [])
@@ -136,11 +216,8 @@ def compile_recipe_from_sc_measure(
 
     per_tensor_raw_alpha: list[float | None] = []
     valid_alphas: list[float] = []
-    any_crn = False
     max_draws = 1
     for r in results:
-        if r.get("crn_levels"):
-            any_crn = True
         lvls = r.get("levels", [])
         draws_here = {int(lv.get("draw", 0)) for lv in lvls}
         max_draws = max(max_draws, len(draws_here))
@@ -161,11 +238,11 @@ def compile_recipe_from_sc_measure(
                     valid_alphas.append(raw_a)
         per_tensor_raw_alpha.append(raw_a)
     median_alpha = sorted(valid_alphas)[len(valid_alphas) // 2] if valid_alphas else 2.0
-    median_alpha = max(1.2, min(2.6, median_alpha))
+    median_alpha = max(1.8, min(2.2, median_alpha))
     eff_shrink = (
         float(alpha_shrinkage)
         if alpha_shrinkage is not None
-        else (0.5 if (any_crn or max_draws >= 2) else 0.90)
+        else (0.70 if max_draws >= 2 else 0.90)
     )
     base_allowed = _sc_allowed_bits(target_bpw)
 
@@ -174,9 +251,11 @@ def compile_recipe_from_sc_measure(
         for r in results
         if str(r["key"]).endswith(".o_gate_proj") and "." in str(r["key"])
     }
-    groups: list[TensorGroupSens] = []
     members_by_key: dict[str, list[str]] = {}
-    for r, raw_a in zip(results, per_tensor_raw_alpha, strict=True):
+    staged: list[dict[str, Any]] = []
+    role_buckets: dict[str, list[tuple[int, int, float]]] = {}
+
+    for idx_r, (r, raw_a) in enumerate(zip(results, per_tensor_raw_alpha, strict=True)):
         key = str(r["key"])
         numel = int(r["numel"])
         lvls = r.get("levels", [])
@@ -195,7 +274,7 @@ def compile_recipe_from_sc_measure(
 
         # Resolve per-tensor RFN anchor: explicit rfn_probe (RMS member pooling) > JSON anchor_rfn > default.
         ref_k = float(r.get("anchor_k", 3.0))
-        ref_rfn = float(r.get("anchor_rfn", 0.145))
+        ref_rfn = float(r.get("anchor_rfn", 0.15))
         if probe_map:
             if key in probe_map:
                 pv, _, pk = probe_map[key]
@@ -247,14 +326,61 @@ def compile_recipe_from_sc_measure(
                     )
                     != base_allowed
                 ]
-                allowed = min(tightened, key=min) if tightened else key_allowed
+                allowed = max(tightened, key=min) if tightened else key_allowed
             else:
                 allowed = key_allowed
+            allowed = _apply_regime_floor(key, members, allowed, float(target_bpw), topo)
+
+        if not is_head and pinned is None:
+            role_h, lidx_h = _role_and_layer_for_huber(key, members)
+            role_buckets.setdefault(role_h, []).append((idx_r, lidx_h, math.log(max(sens, 1e-18))))
+
+        staged.append(
+            {
+                "key": key,
+                "numel": numel,
+                "alpha_t": alpha_t,
+                "alpha_low": alpha_low,
+                "sens": sens,
+                "ref_k": ref_k,
+                "ref_rfn": ref_rfn,
+                "is_head": is_head,
+                "pinned": pinned,
+                "allowed": allowed,
+            }
+        )
+
+    # Role-grouped Huber log-residual clipping (+-0.85 around lidx >= 4 interior role median).
+    for entries_b in role_buckets.values():
+        if len(entries_b) < 2:
+            continue
+        interior = [ls for _, li, ls in entries_b if li >= 4]
+        ref_med = (
+            statistics.median(interior)
+            if interior
+            else statistics.median(ls for _, _, ls in entries_b)
+        )
+        for idx_r, _, ls in entries_b:
+            clipped_ls = max(ref_med - 0.85, min(ref_med + 0.85, ls))
+            staged[idx_r]["sens"] = math.exp(clipped_ls)
+
+    groups: list[TensorGroupSens] = []
+    for item in staged:
+        key = str(item["key"])
+        numel = int(item["numel"])
+        alpha_t = float(item["alpha_t"])
+        alpha_low = float(item["alpha_low"])
+        sens = float(item["sens"])
+        ref_k = float(item["ref_k"])
+        ref_rfn = float(item["ref_rfn"])
+        is_head = bool(item["is_head"])
+        pinned = item["pinned"]
+        allowed = item["allowed"]
 
         kl_map: dict[float, float] = {}
         for b in allowed:
             rfn_b = ref_rfn * (bit_ratio ** (b - ref_k))
-            if b < 2.0 and b < ref_k:
+            if b < ref_k:
                 kl_map[b] = sens * (ref_rfn**alpha_t) * ((rfn_b / max(ref_rfn, 1e-12)) ** alpha_low)
             else:
                 kl_map[b] = sens * (rfn_b**alpha_t)
@@ -400,9 +526,15 @@ def build_launch_recipe(
     elif topo.nope_layers or topo.is_hybrid:
         slide_b = 4 if target_bpw <= 4.1 else 5
         nope_b = 5 if target_bpw <= 4.1 else 6
-        # Never blindly drop MLP projections below base_b without real sc_measure KL curves
-        mlp_gu = base_b
-        mlp_dn = base_b
+        nope_frac = (
+            min(1.0, len(topo.nope_layers) / max(1, topo.num_layers)) if topo.nope_layers else 0.0
+        )
+        attn_b_eff = (1.0 - nope_frac) * float(slide_b) + nope_frac * float(nope_b)
+        mlp_floor = max(2.0, round((float(target_bpw) - 0.5) * 2.0) / 2.0)
+        mlp_target = (float(target_bpw) - 0.28 * attn_b_eff) / 0.72
+        mlp_b = _snap_valid_exl3_bit(max(mlp_floor, min(float(base_b), mlp_target)))
+        mlp_gu = mlp_b
+        mlp_dn = mlp_b
         entries.extend(
             [
                 ("*.self_attn.*", slide_b),
@@ -414,9 +546,12 @@ def build_launch_recipe(
         for l_idx in topo.nope_layers:
             entries.append((f"*.layers.{l_idx}.self_attn.*", nope_b))
     else:
-        mlp_gu = base_b
-        mlp_dn = base_b
         attn_b = _snap_valid_exl3_bit(min(8.0, target_bpw + 1.0))
+        mlp_floor = max(2.0, round((float(target_bpw) - 0.5) * 2.0) / 2.0)
+        mlp_target = (float(target_bpw) - 0.28 * float(attn_b)) / 0.72
+        mlp_b = _snap_valid_exl3_bit(max(mlp_floor, min(float(base_b), mlp_target)))
+        mlp_gu = mlp_b
+        mlp_dn = mlp_b
         entries.extend(
             [
                 ("*.self_attn.*", attn_b),
@@ -436,7 +571,7 @@ def build_launch_recipe(
     )
 
 
-_STANDARD_CAL_MAX_TOKENS = 524288
+_STANDARD_CAL_MAX_TOKENS = 786432
 
 
 def _resolve_effective_cal_rows(
@@ -503,7 +638,14 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if cfg.cal_data is not None:
         argv.extend(["-cd", str(cfg.cal_data)])
     if cfg.hessians_dir is not None:
-        argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", str(cfg.out_scales or "auto")])
+        h_path = Path(cfg.hessians_dir)
+        has_hout_diag = h_path.is_dir() and any(h_path.glob("*.safetensors"))
+        out_scales_req = cfg.out_scales
+        if out_scales_req in (None, "auto") and (not cfg.hessians_one_sided or has_hout_diag):
+            eff_out_scales = "yaqa"
+        else:
+            eff_out_scales = str(out_scales_req or "auto")
+        argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", eff_out_scales])
         if cfg.hessians_one_sided:
             argv.append("-h1")
         elif cfg.hessians_reg is not None:
@@ -604,6 +746,8 @@ def _load_auto_cal_rows(
     max_rows: int = 32,
     max_cols: int = 1024,
     tokenizer_dir: Path | None = None,
+    exclude_random_tail: bool = False,
+    shuffle_seed: int | None = None,
 ) -> list[torch.Tensor]:
     """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus."""
     from ..calibrate import load_auto_cal_rows
@@ -615,6 +759,8 @@ def _load_auto_cal_rows(
         max_cols=max_cols,
         tokenizer_dir=tokenizer_dir,
         max_tokens=_STANDARD_CAL_MAX_TOKENS,
+        exclude_random_tail=exclude_random_tail,
+        shuffle_seed=shuffle_seed,
     )
 
 
