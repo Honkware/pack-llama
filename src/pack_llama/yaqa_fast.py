@@ -46,9 +46,10 @@ def pack_sym_gpu(mat: torch.Tensor) -> torch.Tensor:
     if _HAS_TRITON and mat.is_cuda:
         from pack_llama.fast_2sided import _pack_sym_kernel
 
-        out = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
-        grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
-        _pack_sym_kernel[grid](mat.contiguous(), out, n=n, BLOCK=32)
+        with torch.cuda.device(mat.device):
+            out = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
+            grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
+            _pack_sym_kernel[grid](mat.contiguous(), out, n=n, BLOCK=32)
         return out
     # Pure PyTorch row-chunked fallback
     out = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
@@ -1174,7 +1175,17 @@ def collect_yaqa_1pass(
 
     moe_blocks: list[tuple[str, int, Any]] = []
     if collect_moe_experts:
-        moe_blocks = _discover_hf_moe_blocks(model, key_prefix=model_key_prefix)
+        eff_model_key_prefix = model_key_prefix
+        if eff_model_key_prefix is None:
+            prefix_counts: dict[str, int] = {}
+            for _name, (key, _mod) in targets.items():
+                parsed = _extract_layer_idx_and_prefix(key)
+                if parsed is not None:
+                    pref, _l_idx = parsed
+                    prefix_counts[pref] = prefix_counts.get(pref, 0) + 1
+            if prefix_counts:
+                eff_model_key_prefix = max(prefix_counts.items(), key=lambda kv: kv[1])[0]
+        moe_blocks = _discover_hf_moe_blocks(model, key_prefix=eff_model_key_prefix)
         if moe_blocks:
             before_exp = len(targets)
             targets = {
@@ -1185,7 +1196,7 @@ def collect_yaqa_1pass(
             skipped_exp = before_exp - len(targets)
             print(
                 f" -- [yaqa_fast] MoE H_out: discovered {len(moe_blocks)} MoE mlp blocks "
-                f"(excluded {skipped_exp} per-expert linear targets from dense buffer)",
+                f"(prefix={eff_model_key_prefix!r}, excluded {skipped_exp} per-expert linear targets from dense buffer)",
                 file=sys.stderr,
                 flush=True,
             )

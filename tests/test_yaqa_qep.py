@@ -697,5 +697,131 @@ def test_pack_sym_gpu_and_gdn_guard_no_em_dashes() -> None:
         assert mdash_entity not in text, f"Found {mdash_entity} in {rel}"
 
 
+def test_pack_sym_gpu_sets_cuda_device_and_autodetects_moe_prefix(tmp_path: Path) -> None:
+    import contextlib
+
+    import pack_llama.fast_2sided as f2s
+    import pack_llama.yaqa_fast as yf
+
+    # 1. Confirm Triton launch in pack_sym_gpu enters torch.cuda.device(mat.device).
+    entered: list[object] = []
+
+    @contextlib.contextmanager
+    def _fake_cuda_dev(dev: object):
+        entered.append(dev)
+        yield
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def _launch(*_args, **_kwargs):
+                assert len(entered) == 1, "kernel must launch inside torch.cuda.device(mat.device)"
+
+            return _launch
+
+    class _FakeCudaMat:
+        shape = (4, 4)
+        is_cuda = True
+        device = torch.device("cuda:1")
+
+        def contiguous(self):
+            return self
+
+    fake_triton = types.SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)
+    with (
+        patch.object(yf, "_HAS_TRITON", True),
+        patch.object(yf, "triton", fake_triton),
+        patch.object(f2s, "_pack_sym_kernel", _FakeKernel(), create=True),
+        patch.object(yf.torch.cuda, "device", _fake_cuda_dev),
+        patch.object(yf.torch, "empty", return_value=torch.zeros((10,), dtype=torch.float32)),
+    ):
+        yf.pack_sym_gpu(_FakeCudaMat())  # type: ignore[arg-type]
+    assert entered == [torch.device("cuda:1")]
+
+    # 2. Confirm collect_yaqa_1pass auto-detects `model.language_model` from dense checkpoint keys.
+    class _ToyExpert(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(4, 4, bias=False)
+            self.up_proj = torch.nn.Linear(4, 4, bias=False)
+            self.down_proj = torch.nn.Linear(4, 4, bias=False)
+
+    class _ToyMoE(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.top_k = 1
+            self.gate = torch.nn.Linear(4, 2, bias=False)
+            self.experts = torch.nn.ModuleList([_ToyExpert(), _ToyExpert()])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _ToyLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.out_proj = torch.nn.Linear(4, 4, bias=False)
+            self.mlp = _ToyMoE()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.out_proj(x) + self.mlp(x)
+
+    class _ToyLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(8, 4)
+            self.layers = torch.nn.ModuleList([_ToyLayer()])
+            self.lm_head = torch.nn.Linear(4, 8, bias=False)
+
+        def get_input_embeddings(self) -> torch.nn.Embedding:
+            return self.embed
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+            return types.SimpleNamespace(logits=self.lm_head(self.layers[0](self.embed(input_ids))))
+
+    toy = _ToyLM()
+    fake_yh = types.SimpleNamespace(
+        load_rows=lambda _ns: [torch.tensor([[0, 1]], dtype=torch.long)],
+        load_model=lambda _ns, _devs: toy,
+        find_targets=lambda _ns, _m: (
+            {
+                "model.layers.0.linear_attn.out_proj": (
+                    "model.language_model.layers.0.linear_attn.out_proj",
+                    toy.layers[0].out_proj,
+                ),
+            },
+            toy.layers[0],
+            toy.layers[0],
+            toy.lm_head,
+        ),
+    )
+    out_dir = tmp_path / "prefix_out"
+    seen_prefixes: list[str | None] = []
+    orig_discover = yf._discover_hf_moe_blocks
+
+    def _spy_discover(m, *, key_prefix=None):
+        seen_prefixes.append(key_prefix)
+        return [(key_prefix or "model", 0, toy.layers[0].mlp)]
+
+    with (
+        patch.object(yf, "_import_yaqa_hessians", return_value=fake_yh),
+        patch.object(yf, "_discover_hf_moe_blocks", side_effect=_spy_discover),
+    ):
+        assert orig_discover is not None
+        yf.collect_yaqa_1pass(
+            tmp_path,
+            tmp_path / "cal.safetensors",
+            out_dir,
+            devices=[],
+            collect_moe_experts=True,
+            model_key_prefix=None,
+            grad_ckpt=False,
+        )
+    assert seen_prefixes == ["model.language_model"]
+    assert (out_dir / "model.language_model.layers.0.linear_attn.out_proj.safetensors").is_file()
+    assert (
+        out_dir / "model.language_model.layers.0.mlp.experts.0.down_proj.safetensors"
+    ).is_symlink()
+    assert (out_dir / "model.language_model.layers.0.mlp.experts.0.gate_proj.safetensors").is_file()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
