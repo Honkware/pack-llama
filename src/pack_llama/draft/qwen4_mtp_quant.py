@@ -120,6 +120,28 @@ def classify_qwen4_mtp_role(
     return "bf16", None
 
 
+def _overlay_hf_linear_weight(lin_mod: Any, src_w: torch.Tensor) -> bool:
+    """Copy an HF/PyTorch (out, in) weight into an exllamav3 LinearFP16 (in, out) buffer."""
+    inner = getattr(lin_mod, "inner", None)
+    dst = getattr(inner, "weight", None)
+    if dst is None or not isinstance(dst, torch.Tensor):
+        return False
+    src = src_w.detach()
+    if src.ndim == 2 and dst.ndim == 2:
+        # exllamav3 LinearFP16 stores weights transposed as (in_features, out_features).
+        # Transpose unconditionally so square projections (fc_hidden, fc_embedding, o_proj)
+        # are never silently loaded transposed.
+        src = src.T.contiguous()
+    if tuple(src.shape) != tuple(dst.shape):
+        raise ValueError(
+            f"weight shape mismatch for {getattr(lin_mod, 'key', '?')}: "
+            f"got {tuple(src.shape)} (from HF {tuple(src_w.shape)}), expected {tuple(dst.shape)}"
+        )
+    with torch.no_grad():
+        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+    return True
+
+
 def compute_qwen4_mtp_estimate_bytes(
     cfg: Qwen4ExpMTPConfig,
     *,
@@ -569,17 +591,8 @@ def _collect_target_coupled_hessians(
         for module in mtp_model.modules:
             for sub in module:
                 wkey = f"{getattr(sub, 'key', '')}.weight"
-                if (
-                    wkey in source_mtp_tensors
-                    and hasattr(sub, "inner")
-                    and hasattr(sub.inner, "weight")
-                ):
-                    with torch.no_grad():
-                        sub.inner.weight.copy_(
-                            source_mtp_tensors[wkey].to(
-                                device=sub.inner.weight.device, dtype=sub.inner.weight.dtype
-                            )
-                        )
+                if wkey in source_mtp_tensors:
+                    _overlay_hf_linear_weight(sub, source_mtp_tensors[wkey])
 
     dev = torch.device("cuda", max(0, torch.cuda.device_count() - 1))
     shared_attn_acc: torch.Tensor | None = None
@@ -910,17 +923,8 @@ def quantize_qwen4_mtp(
                 for lin in linears:
                     k = lin.key
                     wkey = f"{k}.weight"
-                    if (
-                        source_mtp_tensors
-                        and wkey in source_mtp_tensors
-                        and hasattr(lin.inner, "weight")
-                    ):
-                        with torch.no_grad():
-                            lin.inner.weight.copy_(
-                                source_mtp_tensors[wkey].to(
-                                    device=lin.inner.weight.device, dtype=lin.inner.weight.dtype
-                                )
-                            )
+                    if source_mtp_tensors and wkey in source_mtp_tensors:
+                        _overlay_hf_linear_weight(lin, source_mtp_tensors[wkey])
                     role, bit_k = classify_qwen4_mtp_role(
                         k,
                         attn_k=cfg.attn_k,
@@ -1022,6 +1026,14 @@ def quantize_qwen4_mtp(
 
                 for m in module:
                     t_dict = m.get_tensors()
+                    if source_mtp_tensors:
+                        for tk, tv in list(t_dict.items()):
+                            if tk in source_mtp_tensors and tk.endswith(".weight"):
+                                src_t = source_mtp_tensors[tk]
+                                if tuple(src_t.shape) == tuple(tv.shape):
+                                    t_dict[tk] = src_t.to(
+                                        device=tv.device, dtype=tv.dtype
+                                    ).contiguous()
                     q_tensors.update(t_dict)
                     for tk, tv in t_dict.items():
                         if cfg.skewed_fkl_steps > 0 and (

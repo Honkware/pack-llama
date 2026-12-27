@@ -377,6 +377,18 @@ def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
     assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.5.up_proj") == ("expert_gate_up", 2.5)
     assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.5.down_proj") == ("expert_down", 3.0)
 
+    from pack_llama.draft.qwen4_mtp_quant import _overlay_hf_linear_weight
+
+    rect_dst = SimpleNamespace(key="mlp.gate", inner=SimpleNamespace(weight=torch.zeros((8, 4))))
+    rect_src = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    assert _overlay_hf_linear_weight(rect_dst, rect_src) is True
+    assert torch.equal(rect_dst.inner.weight, rect_src.T.float())
+
+    sq_dst = SimpleNamespace(key="fc_hidden", inner=SimpleNamespace(weight=torch.zeros((4, 4))))
+    sq_src = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    assert _overlay_hf_linear_weight(sq_dst, sq_src) is True
+    assert torch.equal(sq_dst.inner.weight, sq_src.T.float())
+
     # H_out pullback matches exact W^T W / mean(diag).
     torch.manual_seed(3)
     w_lm = torch.randn(64, 16)
