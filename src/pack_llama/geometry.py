@@ -479,7 +479,6 @@ def inspect_checkpoint(
     geometries: list[LayerGeometry] = []
 
     shards = sorted(path.glob("*.safetensors"))
-    # Phase 1: header-only scan (0 tensor bytes loaded).
     shard_headers: list[tuple[Path, list[tuple[str, str, tuple[int, ...]]]]] = []
     total_tensors = 0
     for shard in shards:

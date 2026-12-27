@@ -31,9 +31,7 @@ from pack_llama.runner import (
     inspect_model,
 )
 
-# ---------------------------------------------------------------------------
 # Gap 1: Auto-clamp standard_cal_data cal_rows x cal_cols
-# ---------------------------------------------------------------------------
 
 
 def test_cal_rows_auto_clamp_for_4096_vs_2048_and_explicit_cal_data(
@@ -132,9 +130,7 @@ def test_cal_rows_auto_clamp_for_4096_vs_2048_and_explicit_cal_data(
     assert argv_dense[argv_dense.index("-cr") + 1] == "250"
 
 
-# ---------------------------------------------------------------------------
 # Gap 2: Fast header-first inspect_checkpoint + stratified MoE sampling
-# ---------------------------------------------------------------------------
 
 
 def test_inspect_checkpoint_fast_stratified_3000_key_moe(tmp_path: Path) -> None:
@@ -213,9 +209,7 @@ def test_inspect_checkpoint_fast_stratified_3000_key_moe(tmp_path: Path) -> None
     assert prof["layers_scanned"] == 42 + 80
 
 
-# ---------------------------------------------------------------------------
 # Lightweight Mock exllamav3 Model for CPU Unit Tests (Gap 3 & Shaped Sens)
-# ---------------------------------------------------------------------------
 
 
 class _MockSTC:
@@ -578,9 +572,7 @@ def _build_mock_exl3_model() -> tuple[Any, Any, dict[str, int]]:
     return cfg, model, tracker
 
 
-# ---------------------------------------------------------------------------
 # Gap 3: Native exllamav3 hout_diag & automatic fallback
-# ---------------------------------------------------------------------------
 
 
 def test_measure_hout_diag_exl3_native_matches_analytical_fisher_and_handles_cold_experts(
@@ -710,9 +702,7 @@ def test_runner_and_allocate_auto_fallback_to_native_hout_diag(
     assert recipe["tensors"]
 
 
-# ---------------------------------------------------------------------------
 # Preserved fix: measure_shaped_noise_sensitivities streamed logit-KL & OOM fix
-# ---------------------------------------------------------------------------
 
 
 def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
@@ -811,9 +801,7 @@ def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
             assert lvl["rfn_actual"] > 0.0
 
 
-# ---------------------------------------------------------------------------
 # Bottleneck Audit Zero-Quality-Loss Equivalence & Regression Tests
-# ---------------------------------------------------------------------------
 
 
 def test_solve_joint_milp_collapsed_coupled_groups_matches_uncollapsed() -> None:

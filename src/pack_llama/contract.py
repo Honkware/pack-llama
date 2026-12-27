@@ -514,15 +514,87 @@ def load_shard_map(model_dir: Path | str) -> dict[str, str]:
     return out
 
 
-def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None) -> Path:
-    """Stamp pack_llama_v2 provenance into quantization_config.json without altering stock EXL3 fields."""
+def _best_effort_git_sha() -> str:
+    import subprocess
+
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _package_version(dist_name: str) -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(dist_name)
+    except PackageNotFoundError:
+        return "missing"
+
+
+def _hardware_summary() -> dict[str, Any]:
+    import os
+    import platform
+
+    gpus: list[dict[str, Any]] = []
+    if torch.cuda.is_available():
+        for idx in range(torch.cuda.device_count()):
+            props = torch.cuda.get_device_properties(idx)
+            gpus.append(
+                {
+                    "index": idx,
+                    "name": props.name,
+                    "cc": f"{props.major}.{props.minor}",
+                    "vram_gib": round(props.total_memory / float(1024**3), 2),
+                }
+            )
+    return {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "cpu_count": os.cpu_count() or 1,
+        "gpu_count": len(gpus),
+        "gpus": gpus,
+    }
+
+
+def stamp_provenance(
+    out_dir: Path | str,
+    *,
+    extra: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Stamp pack_llama_v2 schema v2 provenance into quantization_config.json without altering stock EXL3 fields."""
+    import hashlib
+    from datetime import UTC, datetime
+
     qcfg_path = Path(out_dir) / "quantization_config.json"
     data = (
         json.loads(qcfg_path.read_text(encoding="utf-8"))
         if qcfg_path.exists()
         else {"quant_method": "exl3"}
     )
+    cfg_digest: str | None = None
+    if config is not None:
+        canonical = json.dumps(config, sort_keys=True, separators=(",", ":"), default=str).encode(
+            "utf-8"
+        )
+        cfg_digest = hashlib.sha256(canonical).hexdigest()
+
     data["pack_llama_method"] = METHOD_ID
+    data["schema_version"] = 2
+    data["package_version"] = _package_version("pack-llama")
+    data["git_sha"] = _best_effort_git_sha()
+    data["exllamav3_version"] = _package_version("exllamav3")
+    data["torch_version"] = torch.__version__
+    data["cuda_version"] = torch.version.cuda or "cpu"
+    data["hardware"] = _hardware_summary()
+    data["config_digest"] = cfg_digest
+    data["created_at_utc"] = datetime.now(UTC).isoformat()
     if extra:
         data.update(extra)
     qcfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

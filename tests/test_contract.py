@@ -465,3 +465,33 @@ def test_read_safetensors_header_cap_and_polish_auto_policy(tmp_path: Path) -> N
         "off",
         "auto_off_ge_4bpw",
     )
+
+
+def test_stamp_provenance_schema_v2(tmp_path: Path) -> None:
+    from pack_llama.contract import stamp_provenance
+
+    cfg_a = {"b": 2, "a": 1}
+    cfg_b = {"a": 1, "b": 2}
+    p1 = stamp_provenance(tmp_path, config=cfg_a, extra={"target_bpw": 3.5})
+    data1 = json.loads(p1.read_text(encoding="utf-8"))
+    assert data1["schema_version"] == 2
+    assert data1["pack_llama_method"] == METHOD_ID
+    assert data1["quant_method"] == "exl3"
+    assert data1["target_bpw"] == 3.5
+    for key in (
+        "package_version",
+        "git_sha",
+        "exllamav3_version",
+        "torch_version",
+        "cuda_version",
+        "hardware",
+        "config_digest",
+        "created_at_utc",
+    ):
+        assert key in data1
+    assert isinstance(data1["hardware"], dict)
+    assert isinstance(data1["config_digest"], str) and len(data1["config_digest"]) == 64
+
+    p2 = stamp_provenance(tmp_path, config=cfg_b)
+    data2 = json.loads(p2.read_text(encoding="utf-8"))
+    assert data2["config_digest"] == data1["config_digest"]

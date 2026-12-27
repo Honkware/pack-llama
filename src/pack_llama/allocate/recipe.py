@@ -1086,12 +1086,10 @@ def measure_exact_block_kl_recipe(
             if base is not None:
                 out = base(input_ids=ids, use_cache=False)
                 return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-            try:
+            with suppress(TypeError):
                 out = mdl(input_ids=ids, output_hidden_states=True, use_cache=False)
                 if hasattr(out, "hidden_states") and out.hidden_states is not None:
                     return out.hidden_states[-1]
-            except TypeError:
-                pass
             found_l = _find_decoder_layer_list(mdl)
             if found_l is None:
                 raise RuntimeError("could not extract pre-head hidden state for resident block_kl")

@@ -580,6 +580,46 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
         except Exception:
             triton_gather_ready = False
 
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        exl3_version = version("exllamav3")
+    except PackageNotFoundError:
+        exl3_version = "missing"
+
+    ext_symbols: dict[str, bool] = {}
+    ext_spec = importlib.util.find_spec("exllamav3_ext")
+    if ext_spec is not None:
+        try:
+            ext_mod = importlib.import_module("exllamav3_ext")
+            for sym in ("quantize_tiles", "dequantize_tiles", "bc_gemm", "hgemm"):
+                ext_symbols[sym] = hasattr(ext_mod, sym)
+        except Exception as exc:
+            print(f"[pack-llama] warn: could not import exllamav3_ext: {exc}", file=sys.stderr)
+
+    ram_avail_gb = profile.ram_gb
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                ram_avail_gb = round(int(line.split()[1]) / float(1024**2), 2)
+                break
+    except (OSError, ValueError):
+        ram_avail_gb = profile.ram_gb
+
+    gpu_vram_gb = [g.vram_gb for g in profile.gpus]
+    cuda_ver = torch.version.cuda or "cpu"
+    warnings: list[str] = []
+    if not has_exllamav3:
+        warnings.append("exllamav3 is not installed; quant/draft/mtp subcommands require it")
+    if not torch.cuda.is_available():
+        warnings.append("CUDA is not available; GPU quantization and parity tests are unavailable")
+    if ram_avail_gb < 16.0:
+        warnings.append(
+            f"low available RAM ({ram_avail_gb:.1f} GB); large MoE models may hit swap or OOM"
+        )
+    if profile.disk_free_gb < 20.0:
+        warnings.append(f"low free disk space ({profile.disk_free_gb:.1f} GB) in {work_dir}")
+
     return {
         "gpus": [
             {
@@ -593,15 +633,22 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
             for g in profile.gpus
         ],
         "gpu_count": profile.gpu_count,
+        "gpu_vram_gb": gpu_vram_gb,
         "ram_gb": profile.ram_gb,
+        "ram_avail_gb": ram_avail_gb,
         "shm_free_gb": profile.shm_free_gb,
         "disk_free_gb": profile.disk_free_gb,
         "has_xet": profile.has_xet,
         "heterogeneous": profile.is_heterogeneous,
         "cuda_available": bool(torch.cuda.is_available()),
+        "torch_version": torch.__version__,
+        "cuda_version": cuda_ver,
         "has_exllamav3": has_exllamav3,
+        "exllamav3_version": exl3_version,
+        "exllamav3_ext_symbols": ext_symbols,
         "viterbi_v2_ready": viterbi_v2_ready,
         "triton_gather_ready": triton_gather_ready,
+        "warnings": warnings,
     }
 
 

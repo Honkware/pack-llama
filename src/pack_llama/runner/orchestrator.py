@@ -1106,8 +1106,8 @@ def _discover_exllamav3_root(explicit_dir: Path | str | None = None) -> Path | N
 
         pkg_root = Path(exllamav3.__file__).resolve().parents[1]
         candidates.append(pkg_root)
-    except Exception:
-        pass
+    except (OSError, ValueError, ImportError) as exc:
+        print(f"[pack-llama] warn: exllamav3 root lookup failed: {exc}", file=sys.stderr)
     for cand in candidates:
         if all(
             (cand / name).is_file() for name in ("sc_trace.py", "sc_measure.py", "sc_optimize.py")

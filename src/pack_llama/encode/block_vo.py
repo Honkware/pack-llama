@@ -136,7 +136,7 @@ def apply_block_vo_diagonal_transform(
         inv_d_q = 1.0 / d_q
 
         # W_V <- W_V * diag(d_kv); W_O <- diag(1/d_q) * W_O; H_O <- diag(d_q) * H_O * diag(d_q)
-        # Note: since y_v_new = y_v * d, input to o_proj scales by d, so H_o_new = E[(x*d)(x*d)^T] = D H_o D!
+        # Because y_v_new = y_v * d, o_proj input scales by d, so H_o_new = D H_o D.
         w_v.mul_(d_kv.to(device=w_v.device, dtype=w_v.dtype).unsqueeze(0))
         w_o.mul_(inv_d_q.to(device=w_o.device, dtype=w_o.dtype).unsqueeze(1))
         d_h = d_q.to(device=h_o.device, dtype=h_o.dtype)

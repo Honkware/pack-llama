@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,8 +232,8 @@ def _format_prompt_for_tokenizer(
                 formatted = apply_fn(messages, tokenize=False, add_generation_prompt=False)
                 if isinstance(formatted, str) and formatted:
                     return formatted
-            except Exception:
-                pass
+            except (TypeError, ValueError, KeyError) as exc:
+                print(f"[pack-llama] warn: chat template failed: {exc}", file=sys.stderr)
     return plain_fallback
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -91,8 +92,11 @@ def build_or_load_target_cache(
                     bytes_used=int(meta.get("bytes_used", 0)),
                     reused_cache=True,
                 )
-        except Exception:
-            pass
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(
+                f"[pack-llama] warn: ignoring unreadable draft cache metadata: {exc}",
+                file=sys.stderr,
+            )
 
     if capture_fn is not None:
         captured = capture_fn(
@@ -405,8 +409,8 @@ def _find_svh_shards(out_dir: Path) -> dict[str, Path]:
         try:
             wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
             return {str(k): out_dir / str(v) for k, v in wmap.items() if str(k).endswith(".svh")}
-        except Exception:
-            pass
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"[pack-llama] warn: ignoring unreadable shard index: {exc}", file=sys.stderr)
     out: dict[str, Path] = {}
     for sf in sorted(out_dir.glob("*.safetensors")):
         try:

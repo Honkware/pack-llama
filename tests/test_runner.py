@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -1295,3 +1296,28 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
         fp,
     )
     assert "probe_2.5bpw" in plan_probe["recipe_action"]
+
+
+def test_cli_doctor_text_and_json_modes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from pack_llama.cli import main as cli_main
+
+    assert cli_main(["doctor", "-w", str(tmp_path)]) == 0
+    text_out = capsys.readouterr().out
+    assert "pack-llama" in text_out
+    assert "torch=" in text_out
+    assert "RAM avail:" in text_out
+
+    assert cli_main(["doctor", "-w", str(tmp_path), "--json"]) == 0
+    json_out = capsys.readouterr().out
+    payload = json.loads(json_out)
+    for key in (
+        "torch_version",
+        "cuda_version",
+        "exllamav3_version",
+        "exllamav3_ext_symbols",
+        "ram_avail_gb",
+        "gpu_vram_gb",
+        "warnings",
+    ):
+        assert key in payload
+    assert isinstance(payload["warnings"], list)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -492,8 +493,11 @@ def _is_exl3_dir(model_dir: Path) -> bool:
             data = json.loads(qcfg.read_text(encoding="utf-8"))
             if str(data.get("quant_method", "")).lower() == "exl3":
                 return True
-        except Exception:
-            pass
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(
+                f"[pack-llama] warn: ignoring unreadable quantization_config.json: {exc}",
+                file=sys.stderr,
+            )
     cfg = model_dir / "config.json"
     if cfg.is_file():
         try:
@@ -501,8 +505,8 @@ def _is_exl3_dir(model_dir: Path) -> bool:
             qc = data.get("quantization_config") or {}
             if str(qc.get("quant_method", "")).lower() == "exl3":
                 return True
-        except Exception:
-            pass
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"[pack-llama] warn: ignoring unreadable config.json: {exc}", file=sys.stderr)
     return False
 
 
