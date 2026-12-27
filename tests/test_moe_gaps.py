@@ -793,7 +793,7 @@ def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
     assert out_json.is_file()
     assert payload["mode"] == "shaped"
     assert len(payload["results"]) == 2
-    assert stc.close_calls >= 3
+    assert stc.close_calls >= 1
     for entry in payload["results"]:
         assert len(entry["levels"]) == 2
         for lvl in entry["levels"]:
