@@ -247,20 +247,21 @@ def unpack_sym_fast(
     out = torch.empty((n, n), dtype=torch.float32, device=device)
 
     if _HAS_TRITON and device.type == "cuda":
-        s_dev = (
-            scale.flatten().to(device=device, dtype=torch.float32).contiguous()
-            if scale is not None
-            else p_dev
-        )
-        grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
-        _unpack_sym_scaled_kernel[grid](
-            p_dev,
-            s_dev,
-            out,
-            n=n,
-            has_scale=scale is not None,
-            BLOCK=32,
-        )
+        with torch.cuda.device(p_dev.device):
+            s_dev = (
+                scale.flatten().to(device=p_dev.device, dtype=torch.float32).contiguous()
+                if scale is not None
+                else p_dev
+            )
+            grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
+            _unpack_sym_scaled_kernel[grid](
+                p_dev,
+                s_dev,
+                out,
+                n=n,
+                has_scale=scale is not None,
+                BLOCK=32,
+            )
         return out
 
     # Pure PyTorch fallback (row-chunked to avoid O(n^2) int64 index blowup)
@@ -293,9 +294,10 @@ def pack_tril_fast(mat: torch.Tensor) -> torch.Tensor:
     """Pack lower triangle of `(n, n)` FP32 tensor into 1D vector on same device."""
     n = mat.shape[0]
     if _HAS_TRITON and mat.device.type == "cuda":
-        packed = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
-        grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
-        _pack_tril_kernel[grid](mat.contiguous(), packed, n=n, BLOCK=32)
+        with torch.cuda.device(mat.device):
+            packed = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
+            grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
+            _pack_tril_kernel[grid](mat.contiguous(), packed, n=n, BLOCK=32)
         return packed
     idx = torch.tril_indices(n, n, device=mat.device)
     return mat[idx[0], idx[1]].contiguous()
@@ -306,8 +308,9 @@ def unpack_tril_fast(packed_1d: torch.Tensor, n: int, device: torch.device) -> t
     p_dev = packed_1d.to(device=device, dtype=torch.float32)
     out = torch.zeros((n, n), dtype=torch.float32, device=device)
     if _HAS_TRITON and device.type == "cuda":
-        grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
-        _unpack_tril_kernel[grid](p_dev.contiguous(), out, n=n, BLOCK=32)
+        with torch.cuda.device(p_dev.device):
+            grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
+            _unpack_tril_kernel[grid](p_dev.contiguous(), out, n=n, BLOCK=32)
         return out
     idx = torch.tril_indices(n, n, device=device)
     out[idx[0], idx[1]] = p_dev

@@ -198,3 +198,34 @@ def test_gpu_cuda_patch_verify_synthetic(tmp_path: Path) -> None:
     res = verify_cuda_patch(tmp_path)
     assert isinstance(res, dict)
     assert res == {}
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA GPUs")
+def test_gpu_fast_2sided_triton_multigpu_threads() -> None:
+    import threading
+
+    from pack_llama.fast_2sided import pack_tril_fast, unpack_sym_fast, unpack_tril_fast
+
+    n = 256
+    packed_sym = torch.zeros(n * (n + 1) // 2, dtype=torch.float32)
+    packed_tril = torch.zeros(n * (n + 1) // 2, dtype=torch.float32)
+    errors: list[tuple[int, Exception]] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            dev = torch.device(f"cuda:{idx}")
+            sym = unpack_sym_fast(packed_sym, n, dev)
+            assert sym.device == dev
+            tril = unpack_tril_fast(packed_tril, n, dev)
+            assert tril.device == dev
+            repacked = pack_tril_fast(tril)
+            assert repacked.device == dev
+        except Exception as exc:
+            errors.append((idx, exc))
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"multi-GPU Triton worker failures: {errors}"
