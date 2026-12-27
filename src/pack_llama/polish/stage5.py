@@ -403,7 +403,8 @@ def _collect_streamed_teacher_pre_head(
                     x = mod.prepare_for_device(states[r], p)
                     y = mod.forward(x, p)
                     if torch.is_tensor(y):
-                        y = y.detach().to(torch.float16).cpu()
+                        # Preserve FP32 between layers for hyperconnection (GatedResidual/PLE) kFloat kernels.
+                        y = y.detach().cpu()
                     next_states.append(y)
                     del x
                 states = next_states

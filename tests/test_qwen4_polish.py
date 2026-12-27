@@ -531,6 +531,20 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert resolve_teacher_cache_path(ckpt) == cache_path
     assert _load_teacher_cache(cache_path, 1, 1) is not None
 
+    from pack_llama.polish.qwen4_polish import _load_teacher_cache_any
+
+    pt_cache = tmp_path / "teacher_tensor.pt"
+    torch.save(
+        {
+            "teacher_train": torch.randn((2, 6, 16), dtype=torch.float16),
+            "teacher_val": torch.randn((1, 6, 16), dtype=torch.float16),
+            "lm_head": torch.randn((32, 16), dtype=torch.float16),
+        },
+        str(pt_cache),
+    )
+    loaded_pt = _load_teacher_cache_any(pt_cache, 2, 1)
+    assert loaded_pt is not None and len(loaded_pt[0]) == 2 and len(loaded_pt[1]) == 1
+
     # 1. Step-0 parity failure aborts cleanly without touching shard bytes.
     res_abort = run_qwen4_exl3_polish(
         ckpt,

@@ -1247,8 +1247,12 @@ def _load_teacher_cache_any(
     payload = torch.load(str(cache_path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
         return None
-    tr_raw = payload.get("teacher_train") or payload.get("train")
-    va_raw = payload.get("teacher_val") or payload.get("val")
+    tr_raw = payload.get("teacher_train")
+    if tr_raw is None:
+        tr_raw = payload.get("train")
+    va_raw = payload.get("teacher_val")
+    if va_raw is None:
+        va_raw = payload.get("val")
     if isinstance(tr_raw, torch.Tensor):
         tr_list = [tr_raw[i : i + 1] for i in range(min(n_train, tr_raw.shape[0]))]
     elif isinstance(tr_raw, list):
