@@ -4128,10 +4128,19 @@ def measure_shaped_noise_sensitivities(
     resident_steps: set[int] = set()
     cfg_stc = getattr(cfg, "stc", None)
 
+    def _is_cpu_heavy(mod: Any) -> bool:
+        if bool((getattr(mod, "caps", None) or {}).get("prefer_cpu")):
+            return True
+        mkey = str(getattr(mod, "key", "")).lower()
+        return "ngram" in mkey or mkey.endswith(".ple")
+
     def _ensure_loaded_primary(step_idx: int, mod: Any) -> None:
         if step_idx in resident_steps:
             return
-        _load_mod_deferred(mod, primary_dev, cfg_stc)
+        prefer_cpu = bool((getattr(mod, "caps", None) or {}).get("prefer_cpu"))
+        _load_mod_deferred(mod, "cpu" if prefer_cpu else primary_dev, cfg_stc)
+        if _is_cpu_heavy(mod):
+            return
         if primary_dev.type == "cuda" and torch.cuda.is_available():
             free_b, _ = torch.cuda.mem_get_info(primary_dev)
             if free_b < vram_reserve_bytes:
@@ -4152,6 +4161,8 @@ def measure_shaped_noise_sensitivities(
             mod.unload()
             if cfg_stc is not None:
                 cfg_stc.close()
+            if _is_cpu_heavy(mod):
+                gc.collect()
 
     def _branch_kl_from_hidden(
         h_list: list[Any],
@@ -4288,7 +4299,8 @@ def measure_shaped_noise_sensitivities(
                     if use_primary:
                         _ensure_loaded_primary(si, mod)
                     else:
-                        _load_mod_deferred(mod, dev, m_stc)
+                        prefer_cpu = bool((getattr(mod, "caps", None) or {}).get("prefer_cpu"))
+                        _load_mod_deferred(mod, "cpu" if prefer_cpu else dev, m_stc)
                     try:
                         if si == logit_idx:
                             fw_spec = _head_fast_spec(mod) if use_fast_head_kl else None
@@ -4320,6 +4332,8 @@ def measure_shaped_noise_sensitivities(
                             mod.unload()
                             if m_stc is not None:
                                 m_stc.close()
+                            if _is_cpu_heavy(mod):
+                                gc.collect()
             return kls
 
         # Pass 2: per-step H_in capture, 2-pt LDLQ-shaped perturbation, and wave-split KL replay.
@@ -4555,7 +4569,16 @@ def measure_shaped_noise_sensitivities(
                         li = bi % 2
                         branch_meta[ei]["levels"][li]["kld"] = _branch_kl_from_logits(states, dev=primary_dev)
             else:
-                if len(dev_idxs) >= 2 and len(branch_states) >= 2 and torch.cuda.is_available():
+                has_cpu_heavy_tail = any(
+                    _is_cpu_heavy(_unpack_step(steps[si])[0])
+                    for si in range(step_idx + 1, logit_idx + 1)
+                )
+                if (
+                    len(dev_idxs) >= 2
+                    and len(branch_states) >= 2
+                    and torch.cuda.is_available()
+                    and not has_cpu_heavy_tail
+                ):
                     mid = len(branch_states) // 2
                     d0 = torch.device(f"cuda:{dev_idxs[0]}")
                     d1 = torch.device(f"cuda:{dev_idxs[1]}")

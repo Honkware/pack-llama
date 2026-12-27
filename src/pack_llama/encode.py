@@ -1336,8 +1336,8 @@ def _try_kron_refit_single(
             # Snap stored suh/svh directly to FP16 so quantized scales match the effective multiplier.
             su_16 = (su_f * r_f).to(torch.float16).to(torch.float32)
             sv_16 = (sv_f * c_f).to(torch.float16).to(torch.float32)
-            r_eff = torch.where(su_f.abs() > 1e-12, su_16 / su_f.clamp(min=1e-12).copysign(su_f), r_f)
-            c_eff = torch.where(sv_f.abs() > 1e-12, sv_16 / sv_f.clamp(min=1e-12).copysign(sv_f), c_f)
+            r_eff = torch.where(su_f.abs() > 1e-12, su_16 / su_f.abs().clamp(min=1e-12).copysign(su_f), r_f)
+            c_eff = torch.where(sv_f.abs() > 1e-12, sv_16 / sv_f.abs().clamp(min=1e-12).copysign(sv_f), c_f)
             if not (bool((r_eff > 0).all()) and bool((c_eff > 0).all())):
                 r_eff, c_eff = r_f, c_f
                 su_16, sv_16 = su_f * r_f, sv_f * c_f
@@ -1840,7 +1840,11 @@ def install_exl3_hooks(
                             su_max_abs_batch=su_cap_b,
                         )
                         for bi, idx in enumerate(g_idxs):
-                            if e_aft_l[bi] <= e_bef_l[bi]:
+                            if (
+                                e_aft_l[bi] <= e_bef_l[bi]
+                                and bool((r16_b[bi] > 0).all())
+                                and bool((c16_b[bi] > 0).all())
+                            ):
                                 den_e = max(den_l[bi], 1e-30)
                                 su_t = su_list[idx]
                                 sv_t = sv_list[idx]

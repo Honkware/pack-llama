@@ -824,5 +824,32 @@ def test_block_vo_skips_v_proj_ctx_has_v_norm_and_missing_hin(tmp_path: Path) ->
         remove_block_vo_hooks(convert_mod, handle)
 
 
+def test_try_kron_refit_single_rademacher_signed_su_sv() -> None:
+    from pack_llama.encode import Exl3HookConfig, _try_kron_refit_single
 
+    gen = torch.Generator().manual_seed(2026)
+    k_dim, n_dim = 32, 24
+    w_t = torch.randn((k_dim, n_dim), generator=gen, dtype=torch.float32) * 0.25
+    row_err = 0.7 + 0.6 * torch.rand((k_dim, 1), generator=gen, dtype=torch.float32)
+    col_err = 0.7 + 0.6 * torch.rand((1, n_dim), generator=gen, dtype=torch.float32)
+    q_t = w_t / (row_err * col_err)
+    a_h = torch.randn((k_dim, k_dim + 16), generator=gen, dtype=torch.float32)
+    h_t = a_h @ a_h.T + torch.eye(k_dim, dtype=torch.float32) * 0.5
+    a_o = torch.randn((n_dim, n_dim + 16), generator=gen, dtype=torch.float32)
+    ho_t = a_o @ a_o.T + torch.eye(n_dim, dtype=torch.float32) * 0.5
+    su_sign = torch.where(torch.randint(0, 2, (k_dim,), generator=gen) == 0, -1.0, 1.0)
+    sv_sign = torch.where(torch.randint(0, 2, (n_dim,), generator=gen) == 0, -1.0, 1.0)
+    su_t = su_sign * (0.5 + torch.rand((k_dim,), generator=gen))
+    sv_t = sv_sign * (0.5 + torch.rand((n_dim,), generator=gen))
 
+    res = _try_kron_refit_single(
+        w_t, q_t, h_t, su_t, sv_t, ho_t, None, active_cfg=Exl3HookConfig(), rounds=2
+    )
+    assert res is not None
+    q_new, su_new, sv_new, e_before, e_after = res
+    assert torch.isfinite(q_new).all()
+    assert torch.isfinite(su_new).all() and torch.isfinite(sv_new).all()
+    assert float(q_new.abs().max().item()) < float(w_t.abs().max().item()) * 10.0
+    assert e_after < e_before
+    assert torch.equal(torch.sign(su_new), torch.sign(su_t))
+    assert torch.equal(torch.sign(sv_new), torch.sign(sv_t))

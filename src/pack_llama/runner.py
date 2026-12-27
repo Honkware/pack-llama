@@ -527,7 +527,8 @@ def install_pack_llama_hooks(
             device: Any,
         ) -> Any:
             qa = dict(quant_args)
-            if float(qa.get("sigma_reg_out", 0.0)) < sigma_reg_out_floor:
+            cur_sro = float(qa.get("sigma_reg_out", qa.get("sigma_reg", 0.025)))
+            if cur_sro < sigma_reg_out_floor:
                 qa["sigma_reg_out"] = sigma_reg_out_floor
                 stats["prepare_hout_damped_calls"] += 1
             tls.H_out = H_out
@@ -660,7 +661,8 @@ def install_pack_llama_hooks(
                 h_shared = shared["H"].to(device, torch.float32)
                 if shared.get("packed") and hasattr(exl3_moe_aff_mod, "unpack"):
                     h_shared = exl3_moe_aff_mod.unpack(h_shared, shared["n"])
-                h_shared = h_shared / max(float(shared["count"]), 1.0)
+                if not shared.get("finalized"):
+                    h_shared = h_shared / max(float(shared["count"]), 1.0)
                 k_dim = int(h_shared.shape[0])
                 eff_batch = exp_batch
                 keep_h_on_dev = no_swap
@@ -671,7 +673,7 @@ def install_pack_llama_hooks(
                         budget = min(512 << 20, max(64 << 20, free_vram // 8))
                         fit = budget // h_bytes_each
                         if fit >= exp_batch:
-                            eff_batch = int(min(64, (fit // 16) * 16))
+                            eff_batch = max(exp_batch, int(min(64, (fit // 16) * 16)))
                             keep_h_on_dev = True
 
                 x_cat = torch.cat(st["x"]).to(device)
@@ -2689,60 +2691,14 @@ def run_quant_job(
             print(f"[pack-llama] reusing cached Engram table: {eff_ngram_file}", file=sys.stderr)
 
     cal_mode = "stock" if cfg.stock_cal else "zero_gen_80_20_cold_supplement"
-    eff_cfg = QuantJobConfig(
-        in_dir=cfg.in_dir,
+    eff_cfg = replace(
+        cfg,
         work_dir=convert_work_dir,
-        out_dir=cfg.out_dir,
-        target_bpw=cfg.target_bpw,
-        head_bits=cfg.head_bits,
-        vision_bits=cfg.vision_bits,
-        mtp_bits=cfg.mtp_bits,
-        ngram_bits=cfg.ngram_bits,
         ngram_file=eff_ngram_file,
-        embed_bits=cfg.embed_bits,
-        cal_rows=cfg.cal_rows,
-        cal_cols=cfg.cal_cols,
-        cal_data=cfg.cal_data,
-        stock_cal=cfg.stock_cal,
         hessians_dir=eff_hessians_dir,
-        hessians_one_sided=cfg.hessians_one_sided,
-        out_scales=cfg.out_scales,
-        hessians_reg=cfg.hessians_reg,
         recipe_path=recipe_path,
-        prep_dir=cfg.prep_dir,
-        devices=cfg.devices,
-        shard_size_mb=cfg.shard_size_mb,
-        moe_affinity_eps=cfg.moe_affinity_eps,
-        moe_affinity_rows=cfg.moe_affinity_rows,
-        no_swap=cfg.no_swap,
-        resume=cfg.resume,
         effort=effort,
-        polish_mode=cfg.polish_mode,
-        enable_salience_suh=cfg.enable_salience_suh,
-        enable_slab_out_scales=cfg.enable_slab_out_scales,
-        enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
-        enable_hot_first=cfg.enable_hot_first,
-        enable_two_sided_refit=cfg.enable_two_sided_refit,
-        enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
-        enable_viterbi_v2=cfg.enable_viterbi_v2,
-        enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
-        enable_adjoint_alloc=cfg.enable_adjoint_alloc,
-        enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
-        enable_sign_search=cfg.enable_sign_search,
-        sign_search_trials=cfg.sign_search_trials,
-        kron_refit_rounds=cfg.kron_refit_rounds,
-        enable_cholesky_cache=cfg.enable_cholesky_cache,
-        enable_eptp=cfg.enable_eptp,
-        eptp_max_tensors=cfg.eptp_max_tensors,
-        polish_norms=cfg.polish_norms,
-        polish_huber_delta=cfg.polish_huber_delta,
-        polish_conf_gamma=cfg.polish_conf_gamma,
-        polish_ulp_snap=cfg.polish_ulp_snap,
-        sigma_reg_out_floor=cfg.sigma_reg_out_floor,
-        probe_bpw=cfg.probe_bpw,
         dry_run=False,
-        explicit_bits=cfg.explicit_bits,
-        config_path=cfg.config_path,
     )
     has_existing_ckpt = _detect_existing_convert_ckpt(convert_work_dir)
     auto_resume = has_existing_ckpt and os.environ.get("PACK_LLAMA_NO_AUTO_RESUME") != "1"

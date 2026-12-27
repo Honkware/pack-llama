@@ -162,6 +162,9 @@ def install_moe_batch_hooks(
     try:
         yield stats
     finally:
+        if stats["frac_wave_hooked"]:
+            with suppress(Exception):
+                _pl_get_temp_buffers_frac.cache_clear()
         for obj, attr, orig in reversed(saved):
             setattr(obj, attr, orig)
         if stats["frac_wave_hooked"] and exl3_quant_mod is not None:
