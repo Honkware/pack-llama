@@ -743,6 +743,7 @@ def run_exl3_torch_polish(
             if slice_cols is not None
             else int(recommend_stage5_tuning()["slice_cols"])
         )
+        q4_max_steps = 48 if str(mode).lower() == "deep" else 24
         return run_qwen4_exl3_polish(
             root,
             ref_path,
@@ -750,11 +751,12 @@ def run_exl3_torch_polish(
             train_batches=train_batches,
             val_batches=val_batches,
             mode=mode,
-            steps=steps,
-            warmup_steps=warmup_steps,
-            grad_accum=grad_accum,
+            steps=min(int(steps), q4_max_steps),
+            warmup_steps=min(int(warmup_steps), 4),
+            grad_accum=min(int(grad_accum), 4),
             anchor_wd=anchor_wd,
-            eval_every=eval_every,
+            eval_every=min(int(eval_every), 8),
+            val_eval_limit=8,
             alpha=alpha,
             chunk_size=chunk_size,
             shuffle_seed=shuffle_seed,

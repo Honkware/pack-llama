@@ -1876,14 +1876,15 @@ def run_qwen4_exl3_polish(
     train_batches: list[torch.Tensor],
     val_batches: list[torch.Tensor],
     mode: str = "fast",
-    steps: int = 96,
+    steps: int = 24,
     dense_lr: float = 1.2e-3,
     expert_lr: float = 4.0e-4,
     norm_lr: float = 3.0e-4,
-    warmup_steps: int = 8,
-    grad_accum: int = 8,
+    warmup_steps: int = 4,
+    grad_accum: int = 4,
     anchor_wd: float = 1e-3,
     eval_every: int = 8,
+    val_eval_limit: int = 8,
     alpha: float = 0.1,
     chunk_size: int = 8192,
     shuffle_seed: int = 2026,
@@ -2103,10 +2104,15 @@ def run_qwen4_exl3_polish(
             )
     before_engine_kld = _stats_from_kls(torch.cat(before_eng_kls, dim=0))
 
+    eval_val_count = (
+        min(len(val_batches), int(val_eval_limit)) if int(val_eval_limit) > 0 else len(val_batches)
+    )
+    eval_val_batches = val_batches[:eval_val_count]
+
     def _eval_runner_kld() -> dict[str, float]:
         kls: list[torch.Tensor] = []
         with torch.no_grad():
-            for idx, batch in enumerate(val_batches):
+            for idx, batch in enumerate(eval_val_batches):
                 h_s = _forward_pre_head(batch, use_ckpt=False)
                 h_t = teacher_val[idx].to(head_dev)
                 kls.append(
@@ -2155,7 +2161,7 @@ def run_qwen4_exl3_polish(
     print(
         f"[qwen4-polish] start arch={cfg.arch} params={len(trainable)} "
         f"compressed={used_compressed} steps={total_steps} accum={accum} "
-        f"val={len(val_batches)} step0_rel={parity_rel_err:.4f} step0_cos={parity_cos_sim:.5f} "
+        f"val={eval_val_count}/{len(val_batches)} step0_rel={parity_rel_err:.4f} step0_cos={parity_cos_sim:.5f} "
         f"before_eng={before_engine_kld['mean']:.5f} (p99={before_engine_kld['p99']:.5f}) "
         f"before_run={before_kld['mean']:.5f}",
         flush=True,

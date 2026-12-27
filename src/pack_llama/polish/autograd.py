@@ -340,6 +340,41 @@ def exl3_svh_linear(
     return EXL3SvhAutograd.apply(x, svh, suh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear)
 
 
+_EXT_SCRATCH_FWD: dict[tuple[int, int], torch.Tensor] = {}
+_EXT_SCRATCH_BWD: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_CUDA_BF16_OK: bool | None = None
+
+
+def _cuda_bf16_supported() -> bool:
+    global _CUDA_BF16_OK
+    if _CUDA_BF16_OK is None:
+        _CUDA_BF16_OK = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    return _CUDA_BF16_OK
+
+
+def _get_fwd_w_buf(device: torch.device, numel: int) -> torch.Tensor:
+    key = (device.index if device.index is not None else 0, numel)
+    buf = _EXT_SCRATCH_FWD.get(key)
+    if buf is None or buf.device != device:
+        buf = torch.empty((numel,), dtype=torch.float16, device=device)
+        _EXT_SCRATCH_FWD[key] = buf
+    return buf
+
+
+def _get_bwd_scratch(
+    device: torch.device, k_dim: int, max_slice: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (device.index if device.index is not None else 0, k_dim, max_slice)
+    entry = _EXT_SCRATCH_BWD.get(key)
+    if entry is None or entry[0].device != device:
+        ones_k = torch.ones((k_dim,), dtype=torch.float16, device=device)
+        ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=device)
+        w_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=device)
+        entry = (ones_k, ones_buf, w_buf)
+        _EXT_SCRATCH_BWD[key] = entry
+    return entry
+
+
 class EXL3BilateralAutograd(torch.autograd.Function):
     """Native compressed-EXL3 forward/backward with trainable suh, svh, and optional bias.
 
@@ -396,9 +431,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             # no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
             x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
             y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
-            w_buf = torch.empty(
-                (k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device
-            )
+            w_buf = _get_fwd_w_buf(x.device, k_dim * min(slice_cols, n_dim))
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
@@ -460,25 +493,31 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         n_dim: int = ctx.n_dim
         slice_cols: int = ctx.slice_cols
 
-        orig_x_shape = x.shape
-        x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
-        dy_flat = dy.detach().to(torch.float32).reshape(-1, n_dim)
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_suh = bool(ctx.needs_input_grad[1])
+        need_svh = bool(ctx.needs_input_grad[2])
+        need_gx = need_dx or need_suh
 
-        suh32 = suh_f16.to(torch.float32)
-        svh32 = svh_f16.to(torch.float32)
-        x_s = x_flat * suh32
-        gx_s = torch.zeros_like(x_flat)
-        dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device)
+        orig_x_shape = x.shape
+        dy_flat = dy.detach().to(torch.float32).reshape(-1, n_dim)
+        dbias = dy_flat.sum(dim=0).to(ctx.bias_dtype) if ctx.has_bias else None
+        if not (need_gx or need_svh):
+            return (None, None, None, None, dbias, None, None, None)
+
+        x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
+        suh32 = suh_f16.to(torch.float32) if (need_svh or need_dx) else None
+        svh32 = svh_f16.to(torch.float32) if need_gx else None
+        x_s = (x_flat * suh32) if (need_svh and suh32 is not None) else None
+        gx_s = torch.zeros_like(x_flat) if need_gx else None
+        dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device) if need_svh else None
 
         if ctx.use_ext:
             max_slice = min(slice_cols, n_dim)
-            ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
-            ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=x.device)
-            w_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=x.device)
-            use_bf16 = torch.cuda.is_bf16_supported()
-            x_s_bf = x_s.to(torch.bfloat16) if use_bf16 else None
+            ones_k, ones_buf, w_buf = _get_bwd_scratch(x.device, k_dim, max_slice)
+            use_bf16 = _cuda_bf16_supported()
+            x_s_bf = x_s.to(torch.bfloat16) if (use_bf16 and x_s is not None) else None
             if use_bf16:
-                del x_s
+                x_s = None
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 ones_n = ones_buf[:n_slice]
@@ -494,49 +533,58 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     int(n_offset),
                 )
                 dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
-                dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
-                if use_bf16 and x_s_bf is not None:
+                if use_bf16:
                     w_had_bf = w_had.to(torch.bfloat16)
-                    u_slice = (x_s_bf @ w_had_bf).float()
-                    dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                    del u_slice
-                    dy_s_bf = dy_s.to(torch.bfloat16)
-                    n_rows = dy_s_bf.shape[0]
-                    for r0 in range(0, n_rows, 2048):
-                        r1 = min(r0 + 2048, n_rows)
-                        gx_s[r0:r1].add_((dy_s_bf[r0:r1] @ w_had_bf.T).float())
-                    del dy_s_bf, w_had_bf
+                    if need_svh and dsvh is not None and x_s_bf is not None:
+                        u_slice = (x_s_bf @ w_had_bf).float()
+                        dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
+                        del u_slice
+                    if need_gx and gx_s is not None and svh32 is not None:
+                        dy_s_bf = (dy_slice * svh32[n_offset : n_offset + n_slice]).to(
+                            torch.bfloat16
+                        )
+                        n_rows = dy_s_bf.shape[0]
+                        for r0 in range(0, n_rows, 2048):
+                            r1 = min(r0 + 2048, n_rows)
+                            gx_s[r0:r1].add_((dy_s_bf[r0:r1] @ w_had_bf.T).float())
+                        del dy_s_bf
+                    del w_had_bf
                 else:
                     w_had32 = w_had.to(torch.float32)
-                    u_slice = x_s @ w_had32
-                    dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                    gx_s.add_(dy_s @ w_had32.T)
+                    if need_svh and dsvh is not None and x_s is not None:
+                        dsvh[n_offset : n_offset + n_slice] = (dy_slice * (x_s @ w_had32)).sum(
+                            dim=0
+                        )
+                    if need_gx and gx_s is not None and svh32 is not None:
+                        dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
+                        gx_s.add_(dy_s @ w_had32.T)
         else:
-            u_flat = u_saved.reshape(-1, n_dim)
+            u_flat = u_saved.reshape(-1, n_dim) if need_svh else None
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
-                w_rot_slice = w_or_trellis[:, n_offset : n_offset + n_slice].to(torch.float32)
-                w_had32 = _fwht_128(_fwht_128(w_rot_slice).T).T
                 dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
-                dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
-                dsvh[n_offset : n_offset + n_slice] = (
-                    dy_slice * u_flat[:, n_offset : n_offset + n_slice]
-                ).sum(dim=0)
-                gx_s = gx_s + dy_s @ w_had32.T
+                if need_svh and dsvh is not None and u_flat is not None:
+                    dsvh[n_offset : n_offset + n_slice] = (
+                        dy_slice * u_flat[:, n_offset : n_offset + n_slice]
+                    ).sum(dim=0)
+                if need_gx and gx_s is not None and svh32 is not None:
+                    w_rot_slice = w_or_trellis[:, n_offset : n_offset + n_slice].to(torch.float32)
+                    w_had32 = _fwht_128(_fwht_128(w_rot_slice).T).T
+                    dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
+                    gx_s = gx_s + dy_s @ w_had32.T
 
-        dsuh = (gx_s * x_flat).sum(dim=0)
-        dx = (gx_s * suh32).reshape(orig_x_shape).to(x.dtype)
-        dbias = dy_flat.sum(dim=0).to(ctx.bias_dtype) if ctx.has_bias else None
-        return (
-            dx,
-            dsuh.to(ctx.suh_dtype),
-            dsvh.to(ctx.svh_dtype),
-            None,
-            dbias,
-            None,
-            None,
-            None,
+        dsuh_out = (
+            (gx_s * x_flat).sum(dim=0).to(ctx.suh_dtype)
+            if (need_suh and gx_s is not None)
+            else None
         )
+        dx_out = (
+            (gx_s * suh32).reshape(orig_x_shape).to(x.dtype)
+            if (need_dx and gx_s is not None and suh32 is not None)
+            else None
+        )
+        dsvh_out = dsvh.to(ctx.svh_dtype) if (need_svh and dsvh is not None) else None
+        return (dx_out, dsuh_out, dsvh_out, None, dbias, None, None, None)
 
 
 def exl3_bilateral_linear(
