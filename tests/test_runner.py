@@ -1912,3 +1912,127 @@ def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
         exl3_moe_aff_mod=SimpleNamespace(),
     )
     assert seen_floor == [0.025]
+
+
+def test_compile_recipe_routing_chaos_floor_subtraction_and_invariance(tmp_path: Path) -> None:
+    from pack_llama.specs import ModelTopology
+
+    # 1. Floor-contaminated Qwen4-like MoE using exact #199 shaped_sens readings.
+    topo_moe = ModelTopology(
+        arch="Qwen4MoeForConditionalGeneration",
+        num_layers=40,
+        hidden_size=2048,
+        intermediate_size=512,
+        vocab_size=248320,
+        head_dim=256,
+        num_q_heads=16,
+        num_kv_heads=2,
+        num_experts=256,
+        num_experts_per_tok=8,
+        has_shared_expert=True,
+        has_gdn_or_mamba=True,
+        has_qsa_indexer=True,
+        nope_layers=tuple(range(3, 40, 4)),
+    )
+    pts = [
+        (0, 0.01758, 0.01597),
+        (1, 0.02003, 0.01821),
+        (5, 0.01617, 0.01350),
+        (10, 0.01392, 0.01053),
+        (20, 0.00545, 0.00286),
+        (30, 0.00178, 0.00073),
+        (34, 0.00107, 0.00038),
+        (39, 0.00088, 0.00023),
+    ]
+    results_desc = []
+    results_asc = []
+    for li, kh, kl in pts:
+        results_desc.append(
+            {
+                "key": f"model.language_model.layers.{li}.mlp.experts.w1",
+                "numel": 536_870_912,
+                "qbits_key": "bits",
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": kh, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": kl, "draw": 0},
+                ],
+            }
+        )
+        results_asc.append(
+            {
+                **results_desc[-1],
+                "levels": [
+                    {"rfn_actual": 0.075, "kld": kl, "draw": 0},
+                    {"rfn_actual": 0.15, "kld": kh, "draw": 0},
+                ],
+            }
+        )
+    # Also include a saturated/inverted reading to verify positive safe fallback.
+    results_desc.append(
+        {
+            "key": "model.language_model.layers.2.mlp.experts.w1",
+            "numel": 536_870_912,
+            "qbits_key": "bits",
+            "anchor_k": 3.0,
+            "anchor_rfn": 0.15,
+            "levels": [
+                {"rfn_actual": 0.15, "kld": 0.0150, "draw": 0},
+                {"rfn_actual": 0.075, "kld": 0.0155, "draw": 0},
+            ],
+        }
+    )
+    results_asc.append(
+        {
+            **results_desc[-1],
+            "levels": list(reversed(results_desc[-1]["levels"])),
+        }
+    )
+    p_desc = tmp_path / "moe_desc.json"
+    p_asc = tmp_path / "moe_asc.json"
+    p_desc.write_text(json.dumps({"results": results_desc}), encoding="utf-8")
+    p_asc.write_text(json.dumps({"results": results_asc}), encoding="utf-8")
+
+    y_desc, b_desc = compile_recipe_from_sc_measure(p_desc, 3.5, topo_moe, default_head_bits=8)
+    _y_asc, b_asc = compile_recipe_from_sc_measure(p_asc, 3.5, topo_moe, default_head_bits=8)
+    assert b_desc == b_asc
+    assert "med_alpha=1.800" in y_desc
+    w1_bits = [v for k, v in b_desc.items() if "experts.w1" in k]
+    assert min(w1_bits) >= 3.0, f"late layers starved: {b_desc}"
+    assert max(w1_bits) <= 4.0, f"early layers over-allocated: {b_desc}"
+    assert max(w1_bits) - min(w1_bits) <= 1.0
+
+    # 2. Clean quadratic dense model (b_0 == 0, raw_a >= 1.2) keeps exact raw sens & huber=0.85.
+    topo_dense = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=8,
+        hidden_size=256,
+        intermediate_size=512,
+        vocab_size=1024,
+        head_dim=64,
+        num_q_heads=4,
+        num_kv_heads=2,
+    )
+    dense_res = []
+    for li in range(6):
+        mult = 5.0 if li == 0 else 1.0
+        dense_res.append(
+            {
+                "key": f"model.layers.{li}.mlp.down_proj",
+                "numel": 131072,
+                "qbits_key": "bits",
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.15, "kld": 0.004 * mult, "draw": 0},
+                    {"rfn_actual": 0.075, "kld": 0.001 * mult, "draw": 0},
+                ],
+            }
+        )
+    p_dense = tmp_path / "dense_clean.json"
+    p_dense.write_text(json.dumps({"results": dense_res}), encoding="utf-8")
+    y_d, b_d = compile_recipe_from_sc_measure(p_dense, 3.5, topo_dense, default_head_bits=6)
+    assert "med_alpha=2.000" in y_d
+    # Layer 0 genuinely 5x higher clean quadratic sensitivity gets higher bits than layer 5.
+    assert b_d["model.layers.0.mlp.down_proj"] > b_d["model.layers.5.mlp.down_proj"]

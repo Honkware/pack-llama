@@ -215,29 +215,36 @@ def compile_recipe_from_sc_measure(
     probe_k, probe_map = _load_rfn_probe_map(rfn_probe)
 
     per_tensor_raw_alpha: list[float | None] = []
+    per_tensor_pair: list[tuple[float, float, float, float] | None] = []
     valid_alphas: list[float] = []
+    clean_alphas: list[float] = []
     max_draws = 1
     for r in results:
         lvls = r.get("levels", [])
         draws_here = {int(lv.get("draw", 0)) for lv in lvls}
         max_draws = max(max_draws, len(draws_here))
         raw_a: float | None = None
-        if len(lvls) >= 2:
-            l0, l1 = lvls[0], lvls[-1]
-            if (
-                l0.get("kld", 0.0) > 0
-                and l1.get("kld", 0.0) > 0
-                and l0.get("rfn_actual", 0.0) > 0
-                and l1.get("rfn_actual", 0.0) > 0
-                and l0["rfn_actual"] != l1["rfn_actual"]
-            ):
-                raw_a = math.log(l0["kld"] / l1["kld"]) / math.log(
-                    l0["rfn_actual"] / l1["rfn_actual"]
-                )
+        pair: tuple[float, float, float, float] | None = None
+        pos_lvls = [
+            (float(lv["rfn_actual"]), float(lv["kld"]))
+            for lv in lvls
+            if lv.get("rfn_actual", 0.0) > 0 and lv.get("kld", 0.0) > 0
+        ]
+        if len(pos_lvls) >= 2:
+            pos_lvls.sort(key=lambda item: item[0])
+            r_lo, kl_lo = pos_lvls[0]
+            r_hi, kl_hi = pos_lvls[-1]
+            if r_hi > r_lo > 0.0:
+                pair = (r_lo, kl_lo, r_hi, kl_hi)
+                raw_a = math.log(kl_hi / kl_lo) / math.log(r_hi / r_lo)
                 if math.isfinite(raw_a):
                     valid_alphas.append(raw_a)
+                    if raw_a >= 1.2:
+                        clean_alphas.append(raw_a)
         per_tensor_raw_alpha.append(raw_a)
-    median_alpha = sorted(valid_alphas)[len(valid_alphas) // 2] if valid_alphas else 2.0
+        per_tensor_pair.append(pair)
+    alpha_pool = clean_alphas if clean_alphas else valid_alphas
+    median_alpha = sorted(alpha_pool)[len(alpha_pool) // 2] if alpha_pool else 2.0
     median_alpha = max(1.8, min(2.2, median_alpha))
     eff_shrink = (
         float(alpha_shrinkage)
@@ -253,9 +260,19 @@ def compile_recipe_from_sc_measure(
     }
     members_by_key: dict[str, list[str]] = {}
     staged: list[dict[str, Any]] = []
-    role_buckets: dict[str, list[tuple[int, int, float]]] = {}
+    role_buckets: dict[str, list[tuple[int, int, float, float | None]]] = {}
 
-    for idx_r, (r, raw_a) in enumerate(zip(results, per_tensor_raw_alpha, strict=True)):
+    def _raw_log_mean_sens(lvls_in: list[dict[str, Any]], a_val: float) -> float:
+        log_s = [
+            math.log(lv["kld"] / (lv["rfn_actual"] ** a_val))
+            for lv in lvls_in
+            if lv.get("kld", 0.0) > 0 and lv.get("rfn_actual", 0.0) > 0
+        ]
+        return math.exp(sum(log_s) / len(log_s)) if log_s else 1e-9
+
+    for idx_r, (r, raw_a, pair) in enumerate(
+        zip(results, per_tensor_raw_alpha, per_tensor_pair, strict=True)
+    ):
         key = str(r["key"])
         numel = int(r["numel"])
         lvls = r.get("levels", [])
@@ -263,14 +280,29 @@ def compile_recipe_from_sc_measure(
         if members:
             members_by_key[key] = members
 
-        alpha_t = shrink_per_tensor_alpha(raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6)
+        # Decompose kl(r) = b_0 + c * r^alpha with non-negative routing-chaos floor b_0 >= 0.
+        # Only switch to finite-difference c when floor_frac > 0.15 so dense and clean layers stay exact.
+        use_diff = False
+        if pair is not None:
+            r_lo, kl_lo, r_hi, kl_hi = pair
+            rh_a = r_hi**median_alpha
+            rl_a = r_lo**median_alpha
+            denom_a = rh_a - rl_a
+            if denom_a > 0.0:
+                b_0 = max(0.0, (rh_a * kl_lo - rl_a * kl_hi) / denom_a)
+                s_diff = max(0.0, (kl_hi - kl_lo) / denom_a)
+                floor_est = max(0.0, kl_lo - s_diff * rl_a)
+                floor_frac = floor_est / max(kl_lo, 1e-18)
+                if b_0 > 0.0 and floor_frac > 0.15:
+                    use_diff = True
+                    alpha_t = median_alpha
+                    sens = max(1e-18, s_diff) if kl_hi > kl_lo else max(1e-18, 0.1 * (kl_hi / rh_a))
+        if not use_diff:
+            alpha_t = shrink_per_tensor_alpha(
+                raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6
+            )
+            sens = _raw_log_mean_sens(lvls, alpha_t)
         alpha_low = max(alpha_t, 2.35)
-        log_s = [
-            math.log(lv["kld"] / (lv["rfn_actual"] ** alpha_t))
-            for lv in lvls
-            if lv.get("kld", 0.0) > 0 and lv.get("rfn_actual", 0.0) > 0
-        ]
-        sens = math.exp(sum(log_s) / len(log_s)) if log_s else 1e-9
 
         # Resolve per-tensor RFN anchor: explicit rfn_probe (RMS member pooling) > JSON anchor_rfn > default.
         ref_k = float(r.get("anchor_k", 3.0))
@@ -333,7 +365,9 @@ def compile_recipe_from_sc_measure(
 
         if not is_head and pinned is None:
             role_h, lidx_h = _role_and_layer_for_huber(key, members)
-            role_buckets.setdefault(role_h, []).append((idx_r, lidx_h, math.log(max(sens, 1e-18))))
+            role_buckets.setdefault(role_h, []).append(
+                (idx_r, lidx_h, math.log(max(sens, 1e-18)), raw_a)
+            )
 
         staged.append(
             {
@@ -350,18 +384,21 @@ def compile_recipe_from_sc_measure(
             }
         )
 
-    # Role-grouped Huber log-residual clipping (+-0.85 around lidx >= 4 interior role median).
+    # Role-grouped Huber log-residual clipping around lidx >= 4 interior role median.
+    # Tighten from +-0.85 to +-0.35 when role median raw_alpha < 1.2 (routing-chaos contaminated MoE).
     for entries_b in role_buckets.values():
         if len(entries_b) < 2:
             continue
-        interior = [ls for _, li, ls in entries_b if li >= 4]
+        interior = [ls for _, li, ls, _ in entries_b if li >= 4]
         ref_med = (
             statistics.median(interior)
             if interior
-            else statistics.median(ls for _, _, ls in entries_b)
+            else statistics.median(ls for _, _, ls, _ in entries_b)
         )
-        for idx_r, _, ls in entries_b:
-            clipped_ls = max(ref_med - 0.85, min(ref_med + 0.85, ls))
+        role_raw_as = [ra for _, _, _, ra in entries_b if ra is not None and math.isfinite(ra)]
+        huber_delta = 0.35 if (role_raw_as and statistics.median(role_raw_as) < 1.2) else 0.85
+        for idx_r, _, ls, _ in entries_b:
+            clipped_ls = max(ref_med - huber_delta, min(ref_med + huber_delta, ls))
             staged[idx_r]["sens"] = math.exp(clipped_ls)
 
     groups: list[TensorGroupSens] = []
