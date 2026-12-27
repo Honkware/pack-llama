@@ -152,6 +152,7 @@ def test_gpu_ribbon_ldlq_2hess_non_mutation_and_parity() -> None:
         tensor_core_perm=lambda d: perm_cpu.to(d),
         tensor_core_perm_i=lambda d: perm_i_cpu.to(d),
         quantize_tiles_multigpu=_quant_multi,
+        get_quant_stream=lambda d: torch.cuda.current_stream(d),
     )
 
     q_ref, enc_ref = _reference_stock_ldlq_2hess_cuda(w, l_in, l_out, mock_quant_mod)
@@ -195,9 +196,19 @@ def test_gpu_hook_stack_tf32_restore() -> None:
 
 
 def test_gpu_cuda_patch_verify_synthetic(tmp_path: Path) -> None:
-    res = verify_cuda_patch(tmp_path)
-    assert isinstance(res, dict)
-    assert res == {}
+    from pack_llama.cuda_patch import CURVATURE_MARKER, PATCH_MARKER
+
+    with pytest.raises(FileNotFoundError):
+        verify_cuda_patch(tmp_path)
+
+    hdr = tmp_path / "quantize_tiles_grouped.cuh"
+    hdr.write_text(
+        f"// {PATCH_MARKER}\n// {CURVATURE_MARKER}\n"
+        "__hsub(pl_old, pl_shift);\nfloat pl_warp_min[2][32];\npl_curv_weight(0);\n",
+        encoding="utf-8",
+    )
+    res = verify_cuda_patch(tmp_path, require_2sided_weights=True)
+    assert res == {"quantize_tiles_grouped.cuh": True}
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA GPUs")

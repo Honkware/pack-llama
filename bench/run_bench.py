@@ -237,6 +237,7 @@ def run_benchmarks(device: torch.device, *, quick: bool) -> dict[str, Any]:
             torch.round(tiles * 4.0).clamp(-8, 7) / 4.0,
             torch.round(tiles * 4.0).clamp(-8, 7).to(torch.short),
         ),
+        get_quant_stream=lambda d: torch.cuda.current_stream(d),
     )
 
     results.append(
