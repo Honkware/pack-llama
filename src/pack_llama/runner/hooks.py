@@ -515,6 +515,40 @@ def install_pack_llama_hooks(
 
         _patch(exl3_quant_mod, "prepare_H_out", _pl_prepare_H_out)
 
+    if exl3_quant_mod is not None and hasattr(exl3_quant_mod, "prepare_H_out_batch"):
+        orig_prep_hout_batch = exl3_quant_mod.prepare_H_out_batch
+
+        def _pl_prepare_H_out_batch(
+            H_out_list: list[torch.Tensor],
+            sv_list: list[torch.Tensor],
+            quant_args_list: list[dict[str, Any]],
+            device: Any,
+            *,
+            shared_H_out: bool = False,
+        ) -> Any:
+            patched_qas: list[dict[str, Any]] = []
+            for qa_in in quant_args_list:
+                qa = dict(qa_in)
+                cur_sro = float(qa.get("sigma_reg_out", qa.get("sigma_reg", 0.025)))
+                if cur_sro < sigma_reg_out_floor:
+                    qa["sigma_reg_out"] = sigma_reg_out_floor
+                    stats["prepare_hout_damped_calls"] += 1
+                patched_qas.append(qa)
+            if H_out_list:
+                tls.H_out = H_out_list[0]
+                enc_mod = _optional_import("encode")
+                if enc_mod is not None and hasattr(enc_mod, "_TLS"):
+                    enc_mod._TLS.H_out = H_out_list[0]
+            return orig_prep_hout_batch(
+                H_out_list,
+                sv_list,
+                patched_qas,
+                device,
+                shared_H_out=shared_H_out,
+            )
+
+        _patch(exl3_quant_mod, "prepare_H_out_batch", _pl_prepare_H_out_batch)
+
     if (
         (enable_two_sided_refit or enable_fp16_gauge_balance)
         and exl3_quant_mod is not None

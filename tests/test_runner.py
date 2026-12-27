@@ -1767,3 +1767,148 @@ def test_moe_head_bits_defaults_to_8_never_drops_to_4(tmp_path: Path) -> None:
     parsed = yaml.safe_load(yaml_text)
     assert parsed["head_bits"] == 8
     assert bits_map["lm_head"] == 8.0
+
+
+def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    from pack_llama.runner import orchestrator as orch_mod
+    from pack_llama.runner.hooks import install_pack_llama_hooks
+
+    seen_seq: list[float] = []
+    seen_batch: list[tuple[float, bool]] = []
+
+    def _orig_prep(H_out, sv, qa, verbose, device):
+        seen_seq.append(float(qa.get("sigma_reg_out", qa.get("sigma_reg", -1.0))))
+        return H_out
+
+    def _orig_prep_batch(H_out_list, sv_list, qa_list, device, *, shared_H_out=False):
+        for qa in qa_list:
+            seen_batch.append(
+                (float(qa.get("sigma_reg_out", qa.get("sigma_reg", -1.0))), bool(shared_H_out))
+            )
+        return H_out_list
+
+    fake_q = SimpleNamespace(
+        prepare_H_out=_orig_prep,
+        prepare_H_out_batch=_orig_prep_batch,
+    )
+    fake_encode = SimpleNamespace(_TLS=SimpleNamespace(H_out=None))
+    monkeypatch.setattr(
+        "pack_llama.runner.hooks._optional_import",
+        lambda name: fake_encode if name == "encode" else None,
+    )
+
+    h0 = torch.eye(4)
+    sv0 = torch.ones((1, 4))
+    # Default floor 0.05 clamps both sequential and batched calls identically.
+    with install_pack_llama_hooks(
+        exl3_quant_mod=fake_q,
+        exl3_linear_mod=SimpleNamespace(),
+        exl3_moe_aff_mod=SimpleNamespace(),
+        sigma_reg_out_floor=0.05,
+    ) as stats:
+        fake_q.prepare_H_out(h0, sv0, {"sigma_reg_out": 0.025}, False, "cpu")
+        assert fake_encode._TLS.H_out is h0
+        fake_encode._TLS.H_out = None
+        fake_q.prepare_H_out_batch(
+            [h0, h0],
+            [sv0, sv0],
+            [{"sigma_reg_out": 0.025}, {"sigma_reg_out": 0.10}],
+            "cpu",
+            shared_H_out=True,
+        )
+        assert fake_encode._TLS.H_out is h0
+        assert stats["prepare_hout_damped_calls"] == 2
+    assert seen_seq == [0.05]
+    assert seen_batch == [(0.05, True), (0.10, True)]
+    # Restored cleanly on context exit.
+    assert fake_q.prepare_H_out is _orig_prep
+    assert fake_q.prepare_H_out_batch is _orig_prep_batch
+
+    # Explicit hessians_reg=0.025 in run_quant_job must NOT be silently clamped up to 0.05.
+    seen_floor: list[float] = []
+    orig_install = orch_mod.install_pack_llama_hooks
+
+    def _spy_install(*args, **kwargs):
+        seen_floor.append(float(kwargs.get("sigma_reg_out_floor", -1.0)))
+        return orig_install(*args, **kwargs)
+
+    monkeypatch.setattr(orch_mod, "install_pack_llama_hooks", _spy_install)
+    qwen4_cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "vocab_size": 1024,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+    }
+    in_dir = tmp_path / "base_hreg"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(json.dumps(qwen4_cfg), encoding="utf-8")
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+        ("-hreg", "hessians_reg"),
+    ):
+        mock_parser.add_argument(flag, dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+
+    def _mock_main(in_args: argparse.Namespace, _state: object) -> None:
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        (o_p / "config.json").write_text(json.dumps(qwen4_cfg), encoding="utf-8")
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 3.5, "head_bits": 6}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
+                "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            },
+            str(o_p / "model.safetensors"),
+        )
+
+    mock_conv = SimpleNamespace(
+        parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+    )
+    run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=tmp_path / "w_hreg",
+            out_dir=tmp_path / "o_hreg",
+            target_bpw=3.5,
+            hessians_reg=0.025,
+            enable_adjoint_alloc=False,
+            polish_mode="off",
+            devices="0",
+        ),
+        convert_mod=mock_conv,
+        exl3_quant_mod=fake_q,
+        exl3_linear_mod=SimpleNamespace(),
+        exl3_moe_aff_mod=SimpleNamespace(),
+    )
+    assert seen_floor == [0.025]

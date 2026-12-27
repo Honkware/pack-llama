@@ -805,6 +805,11 @@ def run_quant_job(
             else nullcontext()
         )
         hook_stack.enter_context("moe_batch", moe_batch_ctx)
+        eff_sigma_reg_out_floor = (
+            min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
+            if cfg.hessians_reg is not None
+            else float(cfg.sigma_reg_out_floor)
+        )
         hook_stats = hook_stack.enter_context(
             "pack_llama_runner",
             install_pack_llama_hooks(
@@ -819,7 +824,7 @@ def run_quant_job(
                 enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
                 enable_viterbi_v2=cfg.enable_viterbi_v2,
                 enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
-                sigma_reg_out_floor=cfg.sigma_reg_out_floor,
+                sigma_reg_out_floor=eff_sigma_reg_out_floor,
             ),
         )
 
