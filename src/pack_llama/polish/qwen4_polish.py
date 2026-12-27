@@ -15,6 +15,7 @@ import gc
 import json
 import math
 import os
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1061,22 +1062,40 @@ class Qwen4MoEMLP(nn.Module):
         x_flat = x.reshape(-1, hidden)
         num_tok = x_flat.shape[0]
 
+        k_eff = min(self.top_k, len(self.experts))
         logits = F.linear(x_flat.float(), self.router_w.float())
         probs = torch.softmax(logits, dim=-1)
-        topk_w, topk_idx = torch.topk(probs, k=min(self.top_k, len(self.experts)), dim=-1)
+        topk_w, topk_idx = torch.topk(probs, k=k_eff, dim=-1)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-12)
 
-        out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device)
-        active = torch.unique(topk_idx).tolist()
-        self.last_active_experts = len(active)
-        for e_id in active:
-            tok_idx, slot_idx = torch.where(topk_idx == int(e_id))
-            if tok_idx.numel() == 0:
+        # Single GPU sort + single bincount sync replaces 256x torch.where syncs per layer.
+        flat_e = topk_idx.reshape(-1)
+        order = torch.argsort(flat_e, stable=True)
+        sorted_e = flat_e.index_select(0, order)
+        counts = torch.bincount(sorted_e, minlength=len(self.experts)).tolist()
+        tok_order = order // k_eff
+        x_sorted = x_flat.index_select(0, tok_order)
+
+        y_chunks: list[torch.Tensor] = []
+        active_count = 0
+        offset = 0
+        for e_id, cnt in enumerate(counts):
+            if cnt == 0:
                 continue
-            x_e = x_flat.index_select(0, tok_idx)
-            y_e = self.experts[int(e_id)](x_e).float()
-            w_e = topk_w[tok_idx, slot_idx].unsqueeze(-1)
-            out.index_add_(0, tok_idx, y_e * w_e)
+            active_count += 1
+            x_e = x_sorted.narrow(0, offset, cnt)
+            y_chunks.append(self.experts[e_id](x_e).float())
+            offset += cnt
+        self.last_active_experts = active_count
+
+        if y_chunks:
+            y_all = torch.cat(y_chunks, dim=0)
+            w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+            out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device).index_add(
+                0, tok_order, y_all * w_sorted
+            )
+        else:
+            out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device)
 
         if self.shared_expert is not None:
             sh = self.shared_expert(x_flat).float()
@@ -2120,6 +2139,7 @@ def run_qwen4_exl3_polish(
     if norm_params:
         param_groups.append({"params": norm_params, "lr": float(norm_lr)})
     if not param_groups:
+        ple_cleanup()
         return {
             "applied": False,
             "accepted": False,
@@ -2127,8 +2147,21 @@ def run_qwen4_exl3_polish(
             "step0_rel_err": parity_rel_err,
         }
 
-    opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0)
+    t_start = time.monotonic()
     total_steps = max(1, int(steps))
+    accum = max(1, int(grad_accum))
+    ev_every = max(1, int(eval_every))
+    log_every = max(1, min(8, total_steps))
+    print(
+        f"[qwen4-polish] start arch={cfg.arch} params={len(trainable)} "
+        f"compressed={used_compressed} steps={total_steps} accum={accum} "
+        f"val={len(val_batches)} step0_rel={parity_rel_err:.4f} step0_cos={parity_cos_sim:.5f} "
+        f"before_eng={before_engine_kld['mean']:.5f} (p99={before_engine_kld['p99']:.5f}) "
+        f"before_run={before_kld['mean']:.5f}",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0, foreach=None)
     wu = max(0, min(int(warmup_steps), total_steps - 1))
 
     def _lr_lambda(s: int) -> float:
@@ -2139,12 +2172,12 @@ def run_qwen4_exl3_polish(
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
-    accum = max(1, int(grad_accum))
     n_train = len(train_batches)
     g_shuf = torch.Generator(device="cpu").manual_seed(int(shuffle_seed))
     train_order = torch.randperm(n_train, generator=g_shuf).tolist()
     cursor = 0
     losses: list[float] = []
+    # Keep EMA grads on each parameter's own device to avoid 30k+ blocking D2H copies per step.
     ema_grads: dict[str, torch.Tensor] = {}
     ema_start = max(0, total_steps - 8)
     ema_decay = 0.8
@@ -2171,34 +2204,65 @@ def run_qwen4_exl3_polish(
 
         if anchor_wd > 0.0:
             with torch.no_grad():
+                by_dev: dict[
+                    torch.device, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]
+                ] = {}
                 for key, p, *_ in trainable:
-                    if p.grad is not None:
-                        p.grad.add_(p.detach() - originals[key], alpha=float(anchor_wd))
+                    if p.grad is None:
+                        continue
+                    g_l, p_l, o_l = by_dev.setdefault(p.device, ([], [], []))
+                    g_l.append(p.grad)
+                    p_l.append(p.detach())
+                    o_l.append(originals[key])
+                for g_l, p_l, o_l in by_dev.values():
+                    diff_l = torch._foreach_sub(p_l, o_l)
+                    torch._foreach_add_(g_l, diff_l, alpha=float(anchor_wd))
 
         if ulp_snap and step >= ema_start:
             with torch.no_grad():
+                upd_by_dev: dict[torch.device, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
                 for key, p, _, dt, is_rel, _ in trainable:
                     if is_rel and dt == torch.float16 and p.grad is not None:
-                        g_cur = p.grad.detach().float().cpu()
+                        g_cur = p.grad.detach()
                         if key in ema_grads:
-                            ema_grads[key].mul_(ema_decay).add_(g_cur, alpha=1.0 - ema_decay)
+                            e_l, g_l_upd = upd_by_dev.setdefault(p.device, ([], []))
+                            e_l.append(ema_grads[key])
+                            g_l_upd.append(g_cur.to(ema_grads[key].dtype))
                         else:
-                            ema_grads[key] = g_cur.clone()
+                            ema_grads[key] = g_cur.float().clone()
+                for e_l, g_l_upd in upd_by_dev.values():
+                    torch._foreach_mul_(e_l, ema_decay)
+                    torch._foreach_add_(e_l, g_l_upd, alpha=1.0 - ema_decay)
 
         torch.nn.utils.clip_grad_norm_([p for _, p, *_ in trainable], max_norm=1.0)
         opt.step()
         sched.step()
         losses.append(step_loss)
 
-        if ((step + 1) % max(1, int(eval_every)) == 0) or (step + 1 == total_steps):
-            cand_kld = _eval_runner_kld()
-            if (
-                math.isfinite(cand_kld["mean"])
-                and cand_kld["mean"] < best_kld["mean"]
-                and cand_kld["p99"] <= before_kld["p99"] * engine_max_p99_ratio
-            ):
-                best_kld = dict(cand_kld)
-                best_state = {k: p.detach().clone() for k, p, *_ in trainable}
+        is_eval = ((step + 1) % ev_every == 0) or (step + 1 == total_steps)
+        if is_eval or (step == 0) or ((step + 1) % log_every == 0):
+            elapsed = time.monotonic() - t_start
+            eta = (elapsed / float(step + 1)) * float(total_steps - step - 1)
+            msg = (
+                f"[qwen4-polish] step={step + 1}/{total_steps} loss={step_loss:.5f} "
+                f"lr={sched.get_last_lr()[0]:.2e} elapsed={elapsed:.1f}s eta={eta:.1f}s"
+            )
+            if is_eval:
+                cand_kld = _eval_runner_kld()
+                improved = (
+                    math.isfinite(cand_kld["mean"])
+                    and cand_kld["mean"] < best_kld["mean"]
+                    and cand_kld["p99"] <= before_kld["p99"] * engine_max_p99_ratio
+                )
+                if improved:
+                    best_kld = dict(cand_kld)
+                    best_state = {k: p.detach().clone() for k, p, *_ in trainable}
+                msg += (
+                    f" | val_mean={cand_kld['mean']:.5f} val_med={cand_kld['med']:.5f} "
+                    f"val_p99={cand_kld['p99']:.5f} best={best_kld['mean']:.5f}"
+                    f"{' *' if improved else ''}"
+                )
+            print(msg, flush=True)
 
     with torch.no_grad():
         for key, p, *_ in trainable:
@@ -2263,6 +2327,14 @@ def run_qwen4_exl3_polish(
     if not accepted:
         _restore_shard_tensors(root, backup)
 
+    print(
+        f"[qwen4-polish] gate accepted={accepted} reason={reason} "
+        f"before_eng={before_engine_kld['mean']:.5f} (p99={before_engine_kld['p99']:.5f}) "
+        f"after_eng={after_engine_kld['mean']:.5f} (p99={after_engine_kld['p99']:.5f}) "
+        f"patched={len(export_updates) if accepted else 0} "
+        f"elapsed={time.monotonic() - t_start:.1f}s",
+        flush=True,
+    )
     ple_cleanup()
     gc.collect()
     if torch.cuda.is_available():

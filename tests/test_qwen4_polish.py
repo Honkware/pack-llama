@@ -483,11 +483,27 @@ def test_qwen4_moe_sparse_active_expert_dispatch() -> None:
         shared_expert=shared,
         shared_expert_gate_w=torch.randn((1, d)),
     )
-    x = torch.ones((2, 3, d), requires_grad=True)
+    x = (torch.rand((2, 3, d)) + 0.2).requires_grad_(True)
     y = moe(x)
     assert moe.last_active_experts == 2
     assert calls[0] == 1 and calls[2] == 1
     assert calls[1] == 0 and calls[3] == 0
+
+    # Verify exact numerical parity vs sequential per-expert loop.
+    x_flat = x.detach().reshape(-1, d)
+    logits = F.linear(x_flat, router_w)
+    probs = torch.softmax(logits, dim=-1)
+    tw, ti = torch.topk(probs, k=2, dim=-1)
+    tw = tw / tw.sum(dim=-1, keepdim=True)
+    ref = torch.zeros_like(x_flat)
+    for t in range(x_flat.shape[0]):
+        for s in range(2):
+            eid = int(ti[t, s].item())
+            ref[t] = ref[t] + tw[t, s] * experts[eid](x_flat[t : t + 1]).squeeze(0)
+    sh_ref = shared(x_flat) * torch.sigmoid(F.linear(x_flat, moe.shared_expert_gate_w))
+    ref = (ref + sh_ref).reshape_as(y)
+    assert torch.allclose(y, ref, atol=1e-5, rtol=1e-5)
+
     y.pow(2).sum().backward()
     assert experts[0].gate_proj.weight.grad is not None
     assert experts[1].gate_proj.weight.grad is None
