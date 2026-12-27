@@ -137,7 +137,7 @@ def _overlay_hf_linear_weight(lin_mod: Any, src_w: torch.Tensor) -> bool:
             f"weight shape mismatch for {getattr(lin_mod, 'key', '?')}: "
             f"got {tuple(src.shape)} (from HF {tuple(src_w.shape)}), expected {tuple(dst.shape)}"
         )
-    with torch.no_grad():
+    with torch.inference_mode():
         dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
     return True
 
