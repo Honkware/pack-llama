@@ -1379,7 +1379,10 @@ def _collect_exl3_pre_head_hiddens(
 
     cfg = Config.from_directory(str(model_dir))
     model = Model.from_config(cfg)
-    model.load(autosplit=True) if torch.cuda.device_count() >= 2 else model.load(device=device)
+    if torch.cuda.device_count() >= 2:
+        model.load()
+    else:
+        model.load(device=device)
     hiddens: list[torch.Tensor] = []
     lm_head_w: torch.Tensor | None = None
     try:

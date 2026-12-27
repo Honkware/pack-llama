@@ -676,6 +676,13 @@ def test_stage5_gdn_dense_long_context_guard(tmp_path: Path) -> None:
 def test_qwen4_polish_gpu_parity() -> None:
     import os
 
+    from pack_llama.contract import load_shard_map
+    from pack_llama.polish.qwen4_polish import (
+        _build_qwen4_runner_from_shards,
+        _collect_exl3_pre_head_hiddens,
+        _load_cpu_ple_embeddings,
+    )
+
     ckpt_dir = os.environ.get("PACK_LLAMA_QWEN4_TEST_DIR", "").strip()
     if not torch.cuda.is_available() or not ckpt_dir:
         pytest.skip(
@@ -683,15 +690,56 @@ def test_qwen4_polish_gpu_parity() -> None:
         )
     ckpt = Path(ckpt_dir)
     assert is_qwen4_architecture(ckpt)
-    val_ids = torch.randint(0, 1000, (1, 128), dtype=torch.long)
-    res = run_qwen4_exl3_polish(
-        ckpt,
-        ckpt,
-        bits=3.5,
-        train_batches=[val_ids],
-        val_batches=[val_ids],
-        steps=1,
-        grad_accum=1,
-        parity_max_rel_err=1e-2,
-    )
-    assert res.get("step0_rel_err", float("inf")) < 1e-2
+    cfg = parse_qwen4_config(json.loads((ckpt / "config.json").read_text(encoding="utf-8")))
+    shard_map = load_shard_map(ckpt)
+    dev = torch.device("cuda:0")
+    val_ids = torch.randint(0, min(1000, cfg.vocab_size), (1, 128), dtype=torch.long)
+
+    # First collect actual exllamav3 pre-head hidden states, then unload before loading runner.
+    exl3_h, _ = _collect_exl3_pre_head_hiddens(ckpt, [val_ids], dev)
+
+    ple_map, ple_cleanup = _load_cpu_ple_embeddings(ckpt, cfg)
+    try:
+        (
+            embed,
+            blocks,
+            final_mixer,
+            _lm_head_w,
+            _trainable,
+            layer_devs,
+            head_dev,
+            used_compressed,
+        ) = _build_qwen4_runner_from_shards(
+            ckpt,
+            cfg,
+            shard_map,
+            dev,
+            compressed_linear_cls=_CompressedEXL3Linear,
+            multi_gpu=torch.cuda.device_count() >= 2,
+            ple_embeddings=ple_map,
+        )
+        assert used_compressed > 0
+        with torch.no_grad():
+            ids = val_ids.to(device=layer_devs[0], dtype=torch.long)
+            streams = embed(ids).float().unsqueeze(2).expand(-1, -1, cfg.hc_mult, -1).contiguous()
+            ple_hist: torch.Tensor | None = None
+            if cfg.ple_layer_ids:
+                ctx = max(0, cfg.ngram_size - 1)
+                pad = torch.full(
+                    (ids.shape[0], ctx), cfg.eos_token_id, dtype=torch.long, device="cpu"
+                )
+                ple_hist = torch.cat((pad, val_ids.cpu()), dim=1)
+            for li, blk in enumerate(blocks):
+                l_dev = layer_devs[li]
+                if streams.device != l_dev:
+                    streams = streams.to(l_dev)
+                cos, sin = _build_rope_tables(128, cfg.rotary_dim, cfg.rope_theta, l_dev)
+                streams = blk(streams, cos=cos, sin=sin, token_history=ple_hist)
+            if streams.device != head_dev:
+                streams = streams.to(head_dev)
+            h_student_0 = final_mixer(streams)
+    finally:
+        ple_cleanup()
+
+    parity_ok, rel_err = evaluate_step0_parity(h_student_0, exl3_h[0], max_rel_err=1e-2)
+    assert parity_ok, f"Qwen4 Step-0 parity failed: rel_err={rel_err:.6g}"

@@ -456,22 +456,33 @@ def test_qwen4_mtp_model_exllamav3_gpu_parity() -> None:
     target = Model.from_config(cfg)
     mtp_ref = Model.from_config(cfg, component="mtp")
     mtp_ref.attach_to(target)
-    target.load(progressbar=False, draft_model=mtp_ref)
-    if not mtp_ref.caps.get("load_with_target"):
+    try:
+        # Load only target embedding + MTP module so BF16 checkpoints fit on a single 32 GiB GPU.
+        target.modules[0].load(torch.device("cpu"))
         mtp_ref.load(progressbar=False)
-    cache = Cache(mtp_ref, max_num_tokens=128)
-    _ = cache
+        cache = Cache(mtp_ref, max_num_tokens=256)
+        _ = cache
 
-    qcfg = Qwen4ExpMTPConfig.from_model_config(model_dir)
-    from pack_llama.draft.qwen4_mtp_train import load_mtp_source_tensors
+        qcfg = Qwen4ExpMTPConfig.from_model_config(model_dir)
+        from pack_llama.draft.qwen4_mtp_train import load_mtp_source_tensors
 
-    student = Qwen4ExpMTPModel(qcfg).to(device="cuda:0", dtype=torch.float32)
-    student.load_from_mtp_state_dict(load_mtp_source_tensors(model_dir, prefix="mtp."))
-    ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device="cuda:0", dtype=torch.long)
-    hc = torch.randn((1, 6, qcfg.hc_mult * qcfg.hidden_size), device="cuda:0", dtype=torch.float16)
-    with torch.inference_mode():
-        emb = target.modules[0].forward(ids, {}, out_dtype=torch.half).float()
-        ref_out = mtp_ref.forward(ids, {"target_hidden": hc})
-        stu_stack, _ = student.forward_stack(hc.float(), emb)
-    max_diff = (stu_stack.float() - ref_out.float()).abs().max().item()
-    assert max_diff < 1e-3, f"Qwen4ExpMTPModel parity mismatch: max_diff={max_diff:.6e}"
+        student = Qwen4ExpMTPModel(qcfg).to(device="cuda:0", dtype=torch.float32)
+        missing, _unexpected = student.load_from_mtp_state_dict(
+            load_mtp_source_tensors(model_dir, prefix="mtp.")
+        )
+        assert not missing, f"missing BF16 mtp.* tensors in {model_dir}: {missing[:8]}"
+
+        ids_cpu = torch.tensor([[1, 2, 3, 4, 5, 6]], device="cpu", dtype=torch.long)
+        hc = torch.randn(
+            (1, 6, qcfg.hc_mult * qcfg.hidden_size), device="cuda:0", dtype=torch.float16
+        )
+        with torch.inference_mode():
+            emb_h = target.modules[0].forward(ids_cpu, {}, out_dtype=torch.half).to("cuda:0")
+            ref_out = mtp_ref.forward(ids_cpu, {"target_hidden": hc, "draft_embedding": emb_h})
+            stu_stack, _ = student.forward_stack(hc.float(), emb_h.float())
+        max_diff = (stu_stack.float() - ref_out.float()).abs().max().item()
+        assert max_diff < 1e-3, f"Qwen4ExpMTPModel parity mismatch: max_diff={max_diff:.6e}"
+    finally:
+        mtp_ref.unload()
+        target.modules[0].unload()
+        cfg.stc.close()
