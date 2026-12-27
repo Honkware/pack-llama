@@ -4238,12 +4238,8 @@ def measure_shaped_noise_sensitivities(
         return tot_kl / max(tot_tok, 1)
 
     has_sep_cal = cal_batches is not None
-    cap_params = [{} for _ in cap_seqs] if has_sep_cal else []
     eval_params = [{} for _ in eval_seqs]
-    cap_cur: list[Any] = [s for s in cap_seqs] if has_sep_cal else []
     eval_cur: list[Any] = [s for s in eval_seqs]
-    eval_inputs_by_step: dict[int, list[Any]] = {}
-    cap_inputs_by_step: dict[int, list[Any]] = {}
     targets_by_step: dict[int, list[tuple[str, list[Any], str]]] = {}
     teacher_h: list[Any] = []
     teacher_logits: list[Any] = []
@@ -4251,15 +4247,12 @@ def measure_shaped_noise_sensitivities(
 
     results: list[dict[str, Any]] = []
     try:
-        # Pass 1: clean reference forward (eval states + pre-head teacher_h + optional cap states for H_in).
+        # Pass 1: clean reference forward on eval_seqs only to collect targets and teacher states.
         with torch.no_grad():
             for step_idx in range(logit_idx + 1):
                 mod, inst = _unpack_step(steps[step_idx])
                 tlist = _collect_shaped_targets(mod)
                 if tlist:
-                    eval_inputs_by_step[step_idx] = [_to_cpu_state(x) for x in eval_cur]
-                    if has_sep_cal:
-                        cap_inputs_by_step[step_idx] = [_to_cpu_state(x) for x in cap_cur]
                     targets_by_step[step_idx] = tlist
                 _ensure_loaded_primary(step_idx, mod)
                 try:
@@ -4274,13 +4267,11 @@ def measure_shaped_noise_sensitivities(
                         eval_cur = _run_rows(
                             mod, inst, eval_cur, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
                         )
-                        if has_sep_cal:
-                            cap_cur = _run_rows(
-                                mod, inst, cap_cur, cap_params, cap_seqs, step_idx=step_idx, keep_on_dev=False
-                            )
                 finally:
                     _release_if_transient_primary(step_idx, mod)
-        del eval_cur, cap_cur
+        del eval_cur, eval_params
+        max_target_step = max(targets_by_step.keys(), default=-1)
+        total_target_steps = len(targets_by_step)
 
         # Helper to propagate a wave of perturbed branch states from start_step..logit_idx -> mean KL.
         # Keeps branch states on GPU when VRAM allows and streams chunked KL directly at logit_idx.
@@ -4336,21 +4327,42 @@ def measure_shaped_noise_sensitivities(
                                 gc.collect()
             return kls
 
-        # Pass 2: per-step H_in capture, 2-pt LDLQ-shaped perturbation, and wave-split KL replay.
+        # Pass 2: O(1)-layer streamed H_in capture, 2-pt LDLQ-shaped perturbation, and wave-split KL replay.
         idx_counter = 0
-        step_keys = sorted(targets_by_step.keys())
-        for step_pos, step_idx in enumerate(step_keys, start=1):
+        step_pos = 0
+        eval_cur = [s for s in eval_seqs]
+        eval_params = [{} for _ in eval_seqs]
+        cap_cur: list[Any] = [s for s in cap_seqs] if has_sep_cal else []
+        cap_params: list[dict[str, Any]] = [{} for _ in cap_seqs] if has_sep_cal else []
+        for step_idx in range(logit_idx + 1):
+            if step_idx > max_target_step:
+                break
             mod, inst = _unpack_step(steps[step_idx])
-            tlist = targets_by_step.pop(step_idx)
-            in_eval = eval_inputs_by_step.pop(step_idx)
-            in_cap = cap_inputs_by_step.pop(step_idx) if has_sep_cal else in_eval
+            tlist = targets_by_step.pop(step_idx, None)
+            if not tlist:
+                _ensure_loaded_primary(step_idx, mod)
+                try:
+                    with torch.no_grad():
+                        eval_cur = _run_rows(
+                            mod, inst, eval_cur, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                        )
+                        if has_sep_cal and step_idx < max_target_step:
+                            cap_cur = _run_rows(
+                                mod, inst, cap_cur, cap_params, cap_seqs, step_idx=step_idx, keep_on_dev=False
+                            )
+                finally:
+                    _release_if_transient_primary(step_idx, mod)
+                continue
+            step_pos += 1
+            in_eval = eval_cur
+            in_cap = cap_cur if has_sep_cal else eval_cur
             p_cap_base = cap_params if has_sep_cal else eval_params
+            next_eval: list[Any] = []
             _ensure_loaded_primary(step_idx, mod)
             branch_meta: list[dict[str, Any]] = []
             branch_states: list[list[Any]] = []
             direct_head_kls: list[float] | None = [] if (step_idx == logit_idx and use_fast_head_kl) else None
             try:
-                # Capture H_in on cap_seqs
                 uniq_linears = []
                 seen_ids: set[int] = set()
                 for _, lins, _ in tlist:
@@ -4366,8 +4378,13 @@ def measure_shaped_noise_sensitivities(
                         p_r["layer_instance"] = inst
                         p_r["capture"] = cap_h_store
                         x_c = mod.prepare_for_device(_to_cpu_state(in_cap[r]), p_r)
-                        _ = mod.forward(x_c, p_r)
-                        del x_c
+                        y_c = mod.forward(x_c, p_r)
+                        p_r.pop("capture", None)
+                        if has_sep_cal:
+                            cap_cur[r] = _to_cpu_state(y_c) if (step_idx < max_target_step) else None
+                        elif step_idx < max_target_step:
+                            next_eval.append(_to_cpu_state(y_c))
+                        del x_c, y_c
 
                 # Factor H_in -> (L, su) per qmap via exllamav3 finalize_capture_H (matching sc_measure.py)
                 quant_args = {"sigma_reg": 0.025}
@@ -4552,9 +4569,20 @@ def measure_shaped_noise_sensitivities(
                         results.append(entry)
                         branch_meta.append(entry)
                 del factors
+                if step_idx < max_target_step:
+                    if has_sep_cal:
+                        with torch.no_grad():
+                            eval_cur = _run_rows(
+                                mod, inst, in_eval, eval_params, eval_seqs, step_idx=step_idx, keep_on_dev=False
+                            )
+                    else:
+                        eval_cur = next_eval
+                else:
+                    eval_cur = []
+                    cap_cur = []
             finally:
                 _release_if_transient_primary(step_idx, mod)
-            del in_eval, in_cap
+            del in_eval, in_cap, next_eval
 
             # Replay perturbed states (split across up to 2 GPUs when available)
             if step_idx == logit_idx:
@@ -4593,11 +4621,11 @@ def measure_shaped_noise_sensitivities(
                     li = bi % 2
                     branch_meta[ei]["levels"][li]["kld"] = float(kl_val)
             del branch_states
-            if step_pos == 1 or step_pos % 5 == 0 or step_pos == len(step_keys):
+            if step_pos == 1 or step_pos % 5 == 0 or step_pos == total_target_steps:
                 import sys as _sys
 
                 print(
-                    f"[pack-llama] shaped_sens progress: {step_pos}/{len(step_keys)} steps ({idx_counter} groups)",
+                    f"[pack-llama] shaped_sens progress: {step_pos}/{total_target_steps} steps ({idx_counter} groups)",
                     file=_sys.stderr,
                     flush=True,
                 )
