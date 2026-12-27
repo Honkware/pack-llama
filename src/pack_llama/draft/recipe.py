@@ -661,12 +661,18 @@ def build_draft_recipe(
             allowed = base_rates
         # 2nd-order EXL3 error scaling ~ 2^(-2*b) per weight.
         kl_map = {b: sens * float(n) * (4.0 ** (-(b - 3.0))) for b in allowed}
+        coupled: str | None = None
+        if "gate_proj" in name and ".self_attn." not in name:
+            coupled = name.replace("gate_proj", "mlp_swiglu")
+        elif "up_proj" in name:
+            coupled = name.replace("up_proj", "mlp_swiglu")
         groups.append(
             TensorGroupSens(
                 name=name,
                 numel=n,
                 kl_by_bits=kl_map,
                 allowed_bits=allowed,
+                coupled_group=coupled,
                 is_head=False,
             )
         )

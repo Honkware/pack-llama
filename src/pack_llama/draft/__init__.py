@@ -34,6 +34,7 @@ from .polish import (
     _polish_target_keys,
     build_or_load_target_cache,
     compute_target_acceptance_weights,
+    run_draft_dpal_e2e_polish,
     run_draft_weighted_ridge_polish,
     solve_weighted_draft_logit_ridge,
 )
@@ -104,6 +105,7 @@ __all__ = [
     "compute_target_acceptance_weights",
     "resolve_drafter_profile",
     "run_draft_batch",
+    "run_draft_dpal_e2e_polish",
     "run_draft_job",
     "run_draft_weighted_ridge_polish",
     "should_hot_patch",

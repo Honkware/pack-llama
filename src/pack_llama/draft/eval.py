@@ -18,10 +18,19 @@ from ..contract import (
     inspect_model_topology,
 )
 from ..draft_opt import (
+    compute_survival_weighted_token_weights,
     recommend_hreg,
 )
-from .dfly import _hess_dir_has_hout_diag, _load_hess_meta
-from .polish import build_or_load_target_cache, run_draft_weighted_ridge_polish
+from .dfly import (
+    _hess_dir_has_hout_diag,
+    _load_hess_meta,
+    capture_draft_hessians_prefill,
+)
+from .polish import (
+    build_or_load_target_cache,
+    run_draft_dpal_e2e_polish,
+    run_draft_weighted_ridge_polish,
+)
 from .recipe import (
     DRAFT_EVAL_SUITE_50,
     DRAFT_PROMPT_SUITE,
@@ -31,6 +40,8 @@ from .recipe import (
     build_draft_recipe,
     resolve_drafter_profile,
 )
+
+_DEFAULT_CAPTURE_HESS_FN = capture_draft_hessians_prefill
 
 
 def summarize_tau_stats(
@@ -383,10 +394,11 @@ def run_draft_job(
     *,
     convert_mod: Any | None = None,
     capture_fn: Callable[..., dict[str, torch.Tensor]] | None = None,
+    hess_capture_fn: Callable[..., dict[str, Any]] | None = None,
     polish_fn: Callable[..., dict[str, Any]] | None = None,
     bench_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the DFlash-2 drafter quantization pipeline (cache -> recipe -> encode -> polish -> tau bench)."""
+    """Run the DFlash-2 drafter quantization pipeline (cache -> hess -> recipe -> encode -> polish -> tau bench)."""
     if cfg.target_dir is None and not cfg.no_target:
         raise ValueError(
             "pack-llama draft requires --target <bf16_or_exl3_dir> for target-coupled calibration "
@@ -402,6 +414,7 @@ def run_draft_job(
     topo = inspect_model_topology(cfg.draft_dir)
     profile = resolve_drafter_profile(cfg.draft_dir, topo=topo)
     cache_dir = cfg.work_dir / "draft_cache"
+    effective_cfg = cfg
     hess_meta = _load_hess_meta(cfg.hess_dir) if cfg.hess_dir is not None else None
     recipe_yaml, bits_map = build_draft_recipe(
         cfg.draft_dir,
@@ -426,6 +439,11 @@ def run_draft_job(
             else ("exl3" if _is_exl3_dir(cfg.target_dir) else "bf16")
         ),
         "hess_dir": str(cfg.hess_dir) if cfg.hess_dir else None,
+        "auto_hess_dir": (
+            str(cfg.work_dir / "draft_hess")
+            if (cfg.target_dir is not None and cfg.hess_dir is None)
+            else None
+        ),
         "eval_suite": str(cfg.eval_suite),
         "skip_fc_hin": bool(cfg.skip_fc_hin),
         "out_scales": str(cfg.out_scales),
@@ -452,6 +470,7 @@ def run_draft_job(
     recipe_path = cfg.work_dir / f"draft_recipe_{cfg.target_bpw:g}bpw.yaml"
     recipe_path.write_text(recipe_yaml, encoding="utf-8")
 
+    dev_str = f"cuda:{cfg.devices.split(',')[0].strip()}" if torch.cuda.is_available() else "cpu"
     target_cache: DraftTargetCache | None = None
     if cfg.target_dir is not None:
         target_cache = build_or_load_target_cache(
@@ -462,15 +481,73 @@ def run_draft_job(
             max_rows=cfg.cal_rows,
             max_cols=cfg.cal_cols,
             max_bytes=cfg.cache_max_bytes,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
-            if torch.cuda.is_available()
-            else "cpu",
+            device=dev_str,
+            draft_dir=cfg.draft_dir,
             capture_fn=capture_fn,
         )
 
+    # Auto-capture target-coupled Hessians when target_dir is provided without --hess,
+    # so DFlash2Model never silently quantizes uncalibrated.
+    if cfg.target_dir is not None and effective_cfg.hess_dir is None:
+        auto_hess_fn = hess_capture_fn
+        if auto_hess_fn is None and (
+            capture_fn is None or capture_draft_hessians_prefill is not _DEFAULT_CAPTURE_HESS_FN
+        ):
+            auto_hess_fn = capture_draft_hessians_prefill
+
+        if auto_hess_fn is not None:
+            from safetensors import safe_open
+
+            auto_hess_dir = cfg.work_dir / "draft_hess"
+            meta_file = auto_hess_dir / "_draft_hess_meta.json"
+            if not meta_file.is_file():
+                assert target_cache is not None
+                with safe_open(str(target_cache.input_ids_path), framework="pt", device="cpu") as f:
+                    inp_ids = f.get_tensor("input_ids")
+                token_rows = [inp_ids[i] for i in range(int(inp_ids.shape[0]))]
+                row_weights: list[torch.Tensor] | None = None
+                if target_cache.target_probs_path.is_file():
+                    with safe_open(
+                        str(target_cache.target_probs_path), framework="pt", device="cpu"
+                    ) as f:
+                        t_probs = f.get_tensor("target_probs")
+                    if int(inp_ids.shape[0]) > 0 and t_probs.ndim >= 2:
+                        w_flat = compute_survival_weighted_token_weights(
+                            t_probs, block_size=profile.block_size
+                        )
+                        assert isinstance(w_flat, torch.Tensor)
+                        n_rows_i = int(inp_ids.shape[0])
+                        seq_len_i = int(inp_ids.shape[1]) if inp_ids.ndim >= 2 else 0
+                        if seq_len_i > 0 and int(w_flat.numel()) == n_rows_i * seq_len_i:
+                            w_2d = w_flat.reshape(n_rows_i, seq_len_i)
+                            row_weights = [w_2d[i] for i in range(n_rows_i)]
+                auto_hess_fn(
+                    cfg.target_dir,
+                    cfg.draft_dir,
+                    auto_hess_dir,
+                    token_rows,
+                    target_layer_ids=profile.target_layer_ids,
+                    block_size=profile.block_size,
+                    skip_fc_hin=cfg.skip_fc_hin,
+                    token_weights=row_weights,
+                    device=dev_str,
+                )
+            effective_cfg = replace(cfg, hess_dir=auto_hess_dir)
+            hess_meta = _load_hess_meta(auto_hess_dir)
+            recipe_yaml, bits_map = build_draft_recipe(
+                cfg.draft_dir,
+                cfg.target_bpw,
+                profile,
+                hess_meta=hess_meta,
+            )
+            recipe_path.write_text(recipe_yaml, encoding="utf-8")
+            pinned_16 = sorted(k for k, v in bits_map.items() if v >= 16.0)
+            plan["hess_dir"] = str(auto_hess_dir)
+            plan["pinned_16bit"] = pinned_16
+
     conv_dir = cfg.work_dir / f"draft_convert_{cfg.target_bpw:g}bpw"
     conv_dir.mkdir(parents=True, exist_ok=True)
-    argv = _build_draft_convert_argv(cfg, recipe_path, conv_dir)
+    argv = _build_draft_convert_argv(effective_cfg, recipe_path, conv_dir)
 
     if convert_mod is None:
         from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
@@ -484,15 +561,49 @@ def run_draft_job(
 
     polish_res: dict[str, Any]
     if target_cache is not None and cfg.polish_mode != "off":
-        polish_res = run_draft_weighted_ridge_polish(
-            cfg.out_dir,
-            cfg.draft_dir,
-            target_cache,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
-            if torch.cuda.is_available()
-            else "cpu",
-            polish_fn=polish_fn,
-        )
+        p_mode = str(cfg.polish_mode).lower()
+        if p_mode in ("dpal", "e2e"):
+            polish_res = run_draft_dpal_e2e_polish(
+                cfg.out_dir,
+                cfg.draft_dir,
+                target_cache,
+                device=dev_str,
+                block_size=profile.block_size,
+                polish_fn=polish_fn,
+            )
+        elif p_mode in ("dpal_e2e", "ridge+dpal"):
+            ridge_res = run_draft_weighted_ridge_polish(
+                cfg.out_dir,
+                cfg.draft_dir,
+                target_cache,
+                device=dev_str,
+                block_size=profile.block_size,
+                polish_fn=polish_fn,
+            )
+            e2e_res = run_draft_dpal_e2e_polish(
+                cfg.out_dir,
+                cfg.draft_dir,
+                target_cache,
+                device=dev_str,
+                block_size=profile.block_size,
+                polish_fn=polish_fn,
+            )
+            polish_res = {
+                "applied": bool(ridge_res.get("applied") or e2e_res.get("applied")),
+                "accepted": bool(ridge_res.get("accepted") or e2e_res.get("accepted")),
+                "mode": p_mode,
+                "ridge": ridge_res,
+                "dpal_e2e": e2e_res,
+            }
+        else:
+            polish_res = run_draft_weighted_ridge_polish(
+                cfg.out_dir,
+                cfg.draft_dir,
+                target_cache,
+                device=dev_str,
+                block_size=profile.block_size,
+                polish_fn=polish_fn,
+            )
     else:
         polish_res = {
             "applied": False,
@@ -511,9 +622,7 @@ def run_draft_job(
             bf16_draft_dir=cfg.draft_dir,
             compare_draft_dir=cfg.compare_draft,
             eval_suite=cfg.eval_suite,
-            device=f"cuda:{cfg.devices.split(',')[0].strip()}"
-            if torch.cuda.is_available()
-            else "cpu",
+            device=dev_str,
             out_json=bench_path,
             eval_fn=bench_fn,
         )
@@ -556,7 +665,9 @@ def run_draft_job(
             "pack_llama_target_mode": plan["target_mode"],
             "pack_llama_draft_target": str(cfg.target_dir) if cfg.target_dir else None,
             "pack_llama_draft_pinned16": pinned_16,
-            "pack_llama_draft_hess_dir": str(cfg.hess_dir) if cfg.hess_dir else None,
+            "pack_llama_draft_hess_dir": (
+                str(effective_cfg.hess_dir) if effective_cfg.hess_dir else None
+            ),
             "pack_llama_draft_eval_suite": str(cfg.eval_suite),
             "pack_llama_draft_polish": polish_res,
             "pack_llama_draft_bench": str(bench_path) if bench_path else None,
@@ -573,6 +684,7 @@ def run_draft_job(
         "arch": profile.arch,
         "target_bpw": float(cfg.target_bpw),
         "target_mode": plan["target_mode"],
+        "hess_dir": str(effective_cfg.hess_dir) if effective_cfg.hess_dir else None,
         "recipe_path": str(recipe_path),
         "run_config_path": str(run_yaml_path),
         "cache_reused": bool(target_cache.reused_cache) if target_cache else False,

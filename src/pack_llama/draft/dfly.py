@@ -17,6 +17,7 @@ from ..contract import (
 )
 from ..draft_opt import (
     compute_draft_hout_diag_from_grads,
+    compute_survival_weighted_token_weights,
     optimal_shrink_hessian,
     paired_bootstrap_gate,
     recommend_hreg,
@@ -128,21 +129,97 @@ def should_hot_patch(
     )
 
 
-def _apply_rms_weight(x: torch.Tensor, norm_mod: Any, eps: float = 1e-6) -> torch.Tensor:
+def _apply_rms_weight(
+    x: torch.Tensor,
+    norm_mod: Any,
+    eps: float = 1e-6,
+    *,
+    weight_override: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Apply an exllamav3 RMSNorm module weight in FP32 with safe fallback."""
-    if norm_mod is None:
+    if norm_mod is None and weight_override is None:
         return x
-    w = getattr(norm_mod, "weight", None)
-    if w is None and hasattr(norm_mod, "get_tensors"):
-        ts = norm_mod.get_tensors()
-        if ts:
-            w = next(iter(ts.values()))
-    r_eps = float(getattr(norm_mod, "rms_norm_eps", getattr(norm_mod, "eps", eps)))
+    w = weight_override
+    if w is None and norm_mod is not None:
+        w = getattr(norm_mod, "weight", None)
+        if w is None and hasattr(norm_mod, "get_tensors"):
+            ts = norm_mod.get_tensors()
+            if ts:
+                w = next(iter(ts.values()))
+    r_eps = float(
+        getattr(norm_mod, "rms_norm_eps", getattr(norm_mod, "eps", eps))
+        if norm_mod is not None
+        else eps
+    )
     y = x.float()
     y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + r_eps)
     if w is not None:
         y = y * w.to(device=y.device, dtype=y.dtype)
     return y
+
+
+def _resolve_verifier_export_params(
+    d_model: Any | None,
+    t_model: Any,
+    target_layer_ids: Sequence[int],
+    *,
+    tap_shift: int = 0,
+) -> tuple[dict[str, Any], list[int | tuple[int, int]]]:
+    """Resolve exllamav3 verifier export params via verifier_params_for when supported.
+
+    When ``tap_shift == 0`` and the draft model implements ``verifier_params_for(target)``,
+    returns its exact ``export_state_layers`` (and any ``export_state_norm_keys``).
+    Otherwise falls back to ``{tid + tap_shift for tid in target_layer_ids}`` matched
+    strictly against ``getattr(module, "layer_idx", None)`` (never raw list indices).
+    """
+    if (
+        int(tap_shift) == 0
+        and d_model is not None
+        and callable(getattr(d_model, "verifier_params_for", None))
+    ):
+        v_params = dict(d_model.verifier_params_for(t_model))
+        raw_exports = v_params.get("export_state_layers")
+        if raw_exports:
+            export_set = set(raw_exports)
+            ordered: list[int | tuple[int, int]] = []
+            for tid in target_layer_ids:
+                itid = int(tid)
+                if itid in export_set:
+                    ordered.append(itid)
+                else:
+                    matches = [
+                        (int(e[0]), int(e[1]))
+                        for e in export_set
+                        if isinstance(e, tuple) and len(e) == 2 and int(e[0]) == itid
+                    ]
+                    if matches:
+                        ordered.append(matches[0])
+            if len(ordered) != len(target_layer_ids):
+                ordered = sorted(
+                    (int(e) if isinstance(e, int) else (int(e[0]), int(e[1]))) for e in export_set
+                )
+            v_params["export_state_layers"] = export_set
+            return v_params, ordered
+    shifted = [int(tid) + int(tap_shift) for tid in target_layer_ids]
+    return {"export_state_layers": set(shifted)}, list(shifted)
+
+
+def _match_export_layer_key(
+    mod: Any,
+    instance: Any,
+    export_set: set[Any],
+) -> int | tuple[int, int] | None:
+    """Match a target module against ``export_state_layers`` strictly via ``layer_idx``."""
+    raw_lid = getattr(mod, "layer_idx", None)
+    if raw_lid is None:
+        return None
+    lid = int(raw_lid)
+    inst = int(instance) if isinstance(instance, int) else 0
+    if (lid, inst) in export_set:
+        return (lid, inst)
+    if inst == 0 and lid in export_set:
+        return lid
+    return None
 
 
 def _build_masked_draft_block(
@@ -397,11 +474,16 @@ def _dflash2_block_autograd_forward(
     *,
     position_offset: int = 0,
     is_causal: bool = True,
+    norm_weights: dict[str, torch.Tensor] | None = None,
+    conv_base_kernels: dict[str, torch.Tensor] | None = None,
+    svh_mults: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Pure-PyTorch differentiable DFlash2Block forward for exact ``hout_diag`` autograd.
 
     Avoids non-autograd exllamav3 CUDA extensions (LinearFP16, ext.rope, ext.dflash2_dynconv,
     ext.rms_norm) so every draft Linear output carries live ``requires_grad=True``.
+    Optional ``norm_weights``, ``conv_base_kernels``, and ``svh_mults`` overrides enable
+    E2E D-PAL polish without duplicating block math.
     """
 
     def _lin(mod: Any, inp: torch.Tensor) -> torch.Tensor:
@@ -412,9 +494,25 @@ def _dflash2_block_autograd_forward(
         if w is None:
             raise RuntimeError(f"missing linear weight for autograd key {key!r}")
         out = F.linear(inp.to(w.dtype), w).float()
+        if svh_mults is not None and key in svh_mults:
+            out = out * svh_mults[key].to(device=out.device, dtype=out.dtype)
         if key and out.requires_grad:
             captured_out_refs[key] = out
         return out
+
+    def _rms(x_in: torch.Tensor, norm_mod: Any, eps: float) -> torch.Tensor:
+        n_key = str(getattr(norm_mod, "key", "")) if norm_mod is not None else ""
+        w_ovr = norm_weights.get(n_key) if (norm_weights is not None and n_key) else None
+        return _apply_rms_weight(x_in, norm_mod, eps, weight_override=w_ovr)
+
+    def _base_k(conv: Any, tap: int) -> torch.Tensor:
+        c_key = str(getattr(conv, "key_base_kernel", ""))
+        if not c_key:
+            raw_k = str(getattr(conv, "key", ""))
+            c_key = f"{raw_k}.base_kernel" if raw_k else ""
+        if conv_base_kernels is not None and c_key in conv_base_kernels:
+            return conv_base_kernels[c_key][tap]
+        return conv.base_kernel[tap]
 
     def _conv_prepare(conv: Any, inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         proj_mod = getattr(conv, "proj", conv)
@@ -423,7 +521,7 @@ def _dflash2_block_autograd_forward(
         groups = int(getattr(conv, "groups", 1))
         g_sz = int(getattr(conv, "group_size", inp.shape[-1] // max(1, groups)))
         dyn = dyn.view(*inp.shape[:-1], 2, k_sz, groups)
-        y = _grouped_dynamic_convolve_torch(inp, dyn[..., 0, :, :], conv.base_kernel[0], g_sz)
+        y = _grouped_dynamic_convolve_torch(inp, dyn[..., 0, :, :], _base_k(conv, 0), g_sz)
         return y, dyn[..., 1, :, :]
 
     def _conv_finish(
@@ -431,16 +529,14 @@ def _dflash2_block_autograd_forward(
     ) -> torch.Tensor:
         groups = int(getattr(conv, "groups", 1))
         g_sz = int(getattr(conv, "group_size", inp.shape[-1] // max(1, groups)))
-        return _grouped_dynamic_convolve_torch(
-            inp, dyn, conv.base_kernel[1], g_sz, residual=residual
-        )
+        return _grouped_dynamic_convolve_torch(inp, dyn, _base_k(conv, 1), g_sz, residual=residual)
 
     attn = blk.attn
     x = q_in.float()
     bsz, q_len, hidden = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     norm_eps = float(getattr(attn, "norm_eps", 1e-6))
 
-    y_norm = _apply_rms_weight(x, blk.attn_norm, norm_eps)
+    y_norm = _rms(x, blk.attn_norm, norm_eps)
     y_conv, k_dyn = _conv_prepare(blk.attn_conv, y_norm)
 
     num_q = int(getattr(attn, "num_q_heads", 1))
@@ -456,7 +552,7 @@ def _dflash2_block_autograd_forward(
     q_norm_t = getattr(attn, "q_norm_tensor", None)
     k_norm_t = getattr(attn, "k_norm_tensor", None)
     if q_norm is not None:
-        q = _apply_rms_weight(q, q_norm, norm_eps)
+        q = _rms(q, q_norm, norm_eps)
     elif q_norm_t is not None:
         q = (
             q
@@ -464,7 +560,7 @@ def _dflash2_block_autograd_forward(
             * q_norm_t.to(device=q.device, dtype=torch.float32)
         )
     if k_norm is not None:
-        qk = _apply_rms_weight(qk, k_norm, norm_eps)
+        qk = _rms(qk, k_norm, norm_eps)
     elif k_norm_t is not None:
         qk = (
             qk
@@ -508,7 +604,7 @@ def _dflash2_block_autograd_forward(
     o_out = _lin(attn.o_proj, attn_out)
     x = _conv_finish(blk.attn_conv, o_out, k_dyn, x)
 
-    y_mlp_in = _apply_rms_weight(x, blk.mlp_norm, norm_eps)
+    y_mlp_in = _rms(x, blk.mlp_norm, norm_eps)
     y_mlp_conv, m_dyn = _conv_prepare(blk.mlp_conv, y_mlp_in)
     gates = getattr(blk.mlp, "gates", None) or [blk.mlp.gate_proj]
     ups = getattr(blk.mlp, "ups", None) or [blk.mlp.up_proj]
@@ -523,6 +619,141 @@ def _dflash2_block_autograd_forward(
     assert m_out is not None
     x = _conv_finish(blk.mlp_conv, m_out, m_dyn, x)
     return x
+
+
+def _compute_dflash2_hout_loss(
+    h_post_pred: torch.Tensor,
+    head_d: torch.Tensor,
+    *,
+    out_mult: float = 1.0,
+    softcap: float = 0.0,
+    top_k: int = 16,
+    target_logits: torch.Tensor | None = None,
+    row_token_weights: torch.Tensor | None = None,
+    block_size: int = 16,
+    selector_eta: float = 0.25,
+    sel_proj_w: torch.Tensor | None = None,
+    pred_codebook: torch.Tensor | None = None,
+    succ_codebook: torch.Tensor | None = None,
+    anchor_ids: torch.Tensor | None = None,
+    next_token_ids: torch.Tensor | None = None,
+    selector_softcap_mode: str = "before_correction",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute survival-weighted DFlash-2 top-K KL plus real CandidateSelector transition CE.
+
+    Scores predicted block positions ``1..B-1`` (``h_post_pred`` shape ``[B, L, H]``):
+    - When ``target_logits`` is provided, uses top-K target support and exact Leviathan
+      overlap ``1 - TV(p_t, p_d)`` combined with D-PAL prefix survival x continuation weights.
+    - When ``sel_proj_w``, ``pred_codebook``, and ``succ_codebook`` are all present,
+      computes exact ``CandidateSelector`` pairwise transition scores
+      ``S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)>`` and survival-weighted transition CE.
+    """
+    raw_logits_g = F.linear(h_post_pred.to(head_d.dtype), head_d).float() * float(out_mult)
+    logits_g = (
+        torch.tanh(raw_logits_g / float(softcap)) * float(softcap)
+        if float(softcap) > 0.0
+        else raw_logits_g
+    )
+    bsz, pred_len, vocab = (
+        int(logits_g.shape[0]),
+        int(logits_g.shape[1]),
+        int(logits_g.shape[2]),
+    )
+    k_eff = max(1, min(int(top_k), vocab))
+    use_target = target_logits is not None and tuple(target_logits.shape) == (bsz, pred_len, vocab)
+
+    with torch.no_grad():
+        if use_target and target_logits is not None:
+            t_logits = target_logits.detach().to(device=logits_g.device, dtype=torch.float32)
+            t_top_vals, top_idx = torch.topk(t_logits, k=k_eff, dim=-1)
+            p_ref = torch.softmax(t_top_vals, dim=-1)
+            sw = compute_survival_weighted_token_weights(
+                t_logits,
+                draft_ref_logits=logits_g.detach(),
+                block_size=max(2, int(block_size)),
+            )
+            assert isinstance(sw, torch.Tensor)
+            w_pos = sw.to(device=logits_g.device, dtype=torch.float32).reshape(bsz, pred_len)
+        else:
+            top_vals, top_idx = torch.topk(logits_g.detach(), k=k_eff, dim=-1)
+            p_ref = torch.softmax(top_vals, dim=-1)
+            if row_token_weights is not None and int(row_token_weights.numel()) == bsz * pred_len:
+                rw = row_token_weights.detach().to(device=logits_g.device, dtype=torch.float32)
+                w_pos = (rw / rw.mean().clamp(min=1e-8)).reshape(bsz, pred_len)
+            else:
+                sw = compute_survival_weighted_token_weights(
+                    logits_g.detach(),
+                    block_size=max(2, int(block_size)),
+                )
+                assert isinstance(sw, torch.Tensor)
+                w_pos = sw.to(device=logits_g.device, dtype=torch.float32).reshape(bsz, pred_len)
+
+    d_top_logits = logits_g.gather(-1, top_idx)
+    log_p_k = torch.log_softmax(d_top_logits, dim=-1)
+    kl_per_pos = -(p_ref * log_p_k).sum(dim=-1)
+    w_pos = w_pos.clamp(min=0.0)
+    w_denom = w_pos.sum().clamp(min=1e-8)
+    loss_kl = (kl_per_pos * w_pos).sum() / w_denom
+
+    used_sel_ce = 0.0
+    loss_sel = torch.zeros((), dtype=torch.float32, device=logits_g.device)
+    if sel_proj_w is not None and float(selector_eta) > 0.0:
+        gate = F.linear(h_post_pred.float(), sel_proj_w.float())
+        if pred_codebook is not None and succ_codebook is not None:
+            if (
+                anchor_ids is not None
+                and next_token_ids is not None
+                and tuple(next_token_ids.shape) == (bsz, pred_len)
+            ):
+                anc = (
+                    anchor_ids.detach().to(device=logits_g.device, dtype=torch.long).reshape(bsz, 1)
+                )
+                nxt = next_token_ids.detach().to(device=logits_g.device, dtype=torch.long)
+                prev_ids = torch.cat([anc, nxt[:, :-1]], dim=1) if pred_len > 1 else anc
+            elif anchor_ids is not None:
+                anc = (
+                    anchor_ids.detach().to(device=logits_g.device, dtype=torch.long).reshape(bsz, 1)
+                )
+                greedy_ids = top_idx[:, :, 0].detach()
+                prev_ids = torch.cat([anc, greedy_ids[:, :-1]], dim=1) if pred_len > 1 else anc
+            else:
+                prev_ids = top_idx[:, :, 0].detach()
+
+            cb_vocab = int(pred_codebook.shape[0])
+            prev_ids = prev_ids.clamp(min=0, max=max(0, cb_vocab - 1))
+            cand_ids = top_idx.clamp(min=0, max=max(0, int(succ_codebook.shape[0]) - 1))
+            # Index only active candidate rows so huge vocab codebooks never allocate full FP32 copies.
+            a_emb = F.embedding(prev_ids.to(pred_codebook.device), pred_codebook).to(
+                device=logits_g.device, dtype=torch.float32
+            )
+            b_emb = F.embedding(cand_ids.to(succ_codebook.device), succ_codebook).to(
+                device=logits_g.device, dtype=torch.float32
+            )
+            pair_score = torch.einsum("blr,blkr->blk", a_emb * gate, b_emb)
+            unary_base = (
+                raw_logits_g.gather(-1, top_idx)
+                if selector_softcap_mode == "after_correction"
+                else d_top_logits
+            )
+            sel_scores = unary_base + pair_score
+            sel_log_p = torch.log_softmax(sel_scores, dim=-1)
+            sel_ce_per_pos = -(p_ref * sel_log_p).sum(dim=-1)
+            loss_sel = (sel_ce_per_pos * w_pos).sum() / w_denom
+            used_sel_ce = 1.0
+        else:
+            loss_sel = 0.5 * gate.square().mean()
+        loss_total = loss_kl + float(selector_eta) * loss_sel
+    else:
+        loss_total = loss_kl
+
+    stats = {
+        "loss_kl": float(loss_kl.detach().item()),
+        "loss_sel": float(loss_sel.detach().item()),
+        "loss_total": float(loss_total.detach().item()),
+        "used_target_logits": 1.0 if use_target else 0.0,
+        "used_selector_ce": used_sel_ce,
+    }
+    return loss_total, stats
 
 
 def _load_hess_meta(hess_dir: Path | None) -> dict[str, Any]:
@@ -573,6 +804,7 @@ def capture_draft_hessians_prefill(
     skip_fc_hin: bool = True,
     shrink_method: str = "oas",
     token_weights: Sequence[torch.Tensor] | None = None,
+    target_logits_by_row: Sequence[torch.Tensor] | None = None,
     compute_hout: bool = False,
     selector_eta: float = 0.25,
     top_k: int = 16,
@@ -582,15 +814,17 @@ def capture_draft_hessians_prefill(
 
     Fixes vs naive draft capture:
     - Resolves ``tap_shift`` directly from the drafter config (0 for DFlash-2, 1 for DFlash-1).
-    - Matches target layers safely via ``getattr(mod, "layer_idx", step_i - 1)``.
+    - Extracts target hidden taps via ``d_model.verifier_params_for(t_model)``
+      (``export_state_layers``) when supported, falling back strictly to
+      ``getattr(mod, "layer_idx", None)`` (never raw ``fwd_modules`` list indices).
     - Handles ``input_layer.aux_norms`` and ``input_embedding_scale`` when present.
     - Runs exact full block attention (q_norm, k_norm, RoPE, SDPA over ``[ctx_k, q_k]``) so
       ``o_proj`` and all downstream post-attention MLP residuals are exact across every layer.
     - Applies analytical OAS shrinkage (variance-preserving diagonal target + effective-rank
       adaptive ridge) to prevent rank-deficient Marchenko-Pastur overfitting.
     - Optionally weights H_in accumulation by survival/acceptance ``token_weights`` and exports
-      exact per-tensor ``hout_diag`` via autograd through top-K unary KL + selector subspace
-      loss for stock ``exllamav3 -hess <dir> -h1 --out_scales yaqa``.
+      exact per-tensor ``hout_diag`` via survival-weighted top-K KL against target logits plus
+      real ``CandidateSelector`` transition CE for stock ``exllamav3 -hess <dir> -h1 --out_scales yaqa``.
     """
     import gc
 
@@ -611,8 +845,25 @@ def capture_draft_hessians_prefill(
     )
     if not tids:
         raise ValueError(f"no target_layer_ids resolved for {draft_dir}")
-    tap_set = {tid + resolved_shift for tid in tids}
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
+    stride = max(1, int(block_size))
+
+    # Build config-only draft model (0 VRAM) so Pass 1 can query verifier_params_for(t_model).
+    d_model = Model.from_config(d_cfg)
+
+    # Pre-select evenly spaced subset (up to 64 rows) for differentiable hout_diag capture.
+    n_input_rows = len(token_rows)
+    max_hout_rows = 64
+    if compute_hout and n_input_rows > 0:
+        if n_input_rows <= max_hout_rows:
+            pre_hout_set = set(range(n_input_rows))
+        else:
+            pre_hout_set = {
+                int(round(i * (n_input_rows - 1) / float(max_hout_rows - 1)))
+                for i in range(max_hout_rows)
+            }
+    else:
+        pre_hout_set = set()
 
     # Pass 1: batched prefill through target model to collect exact aux_hidden_states + mask embed on CPU.
     t_cfg = Config.from_directory(str(target_dir))
@@ -620,8 +871,15 @@ def capture_draft_hessians_prefill(
     max_seq = max(int(r.shape[-1]) for r in token_rows)
     t_cache = Cache(t_model, max_num_tokens=max(2048, max_seq), max_batch_size=1)
     t_model.load()
+    verifier_params, ordered_export_keys = _resolve_verifier_export_params(
+        d_model, t_model, tids, tap_shift=resolved_shift
+    )
+    export_set = set(verifier_params.get("export_state_layers", ()))
+    int_taps = [e for e in export_set if isinstance(e, int)]
+    max_int_tap = max(int_taps) if int_taps else None
     taps_by_row: list[torch.Tensor] = []
     embeds_by_row: list[torch.Tensor] = []
+    captured_target_logits: dict[int, torch.Tensor] = {}
     lm_head_weight: torch.Tensor | None = None
     mask_embed_cpu: torch.Tensor | None = None
     mask_token_id = int(getattr(d_cfg, "mask_token_id", 0))
@@ -648,36 +906,85 @@ def capture_draft_hessians_prefill(
             if torch.is_tensor(m_x):
                 mask_embed_cpu = m_x.detach().to(torch.float16).cpu()
 
-            for row in token_rows:
+            for row_idx, row in enumerate(token_rows):
                 ids = row.reshape(1, -1).to(dtype=torch.long, device="cpu")
-                params: dict[str, Any] = {"input_ids": ids}
+                want_t_logits = (
+                    compute_hout
+                    and target_logits_by_row is None
+                    and lm_head_weight is not None
+                    and row_idx in pre_hout_set
+                    and int(ids.shape[1]) > 1
+                )
+                params: dict[str, Any] = {"input_ids": ids, **verifier_params}
+                params["export_state_layers"] = set(export_set)
                 x = ids
-                row_taps: dict[int, torch.Tensor] = {}
-                max_tap = max(tap_set)
+                row_taps: dict[int | tuple[int, int], torch.Tensor] = {}
+                deferred_keys: list[int | tuple[int, int]] = []
                 for step_i, step in enumerate(t_model.fwd_modules):
                     mod, inst = (
                         (step[0], step[1]) if isinstance(step, tuple) else (step.module, step)
                     )
                     params["layer_instance"] = inst
+                    exp_list_before = params.get("export_states")
+                    prev_exp_len = len(exp_list_before) if exp_list_before is not None else 0
                     x = mod.prepare_for_device(x, params)
                     x = mod.forward(x, params)
                     if step_i == (embed_modules - 1) and torch.is_tensor(x):
                         embeds_by_row.append(x.detach().to(torch.float16).cpu())
+                    match_key = _match_export_layer_key(mod, inst, export_set)
+                    exp_list_after = params.get("export_states")
+                    cur_exp_len = len(exp_list_after) if exp_list_after is not None else 0
+                    if cur_exp_len > prev_exp_len and exp_list_after is not None:
+                        for new_state in exp_list_after[prev_exp_len:]:
+                            if match_key is not None and match_key not in row_taps:
+                                row_taps[match_key] = new_state.detach().to(torch.float16).cpu()
+                            elif deferred_keys:
+                                d_key = deferred_keys.pop(0)
+                                row_taps[d_key] = new_state.detach().to(torch.float16).cpu()
+                    elif match_key is not None:
+                        if params.get("_gr_export_next") is not None:
+                            deferred_keys.append(match_key)
+                        elif torch.is_tensor(x):
+                            row_taps[match_key] = x.detach().to(torch.float16).cpu()
+
                     raw_lid = getattr(mod, "layer_idx", None)
-                    layer_id = int(raw_lid) if raw_lid is not None else (step_i - 1)
-                    if step_i > 0 and layer_id in tap_set and torch.is_tensor(x):
-                        row_taps[layer_id] = x.detach().to(torch.float16).cpu()
-                    if len(row_taps) == len(tap_set) or (
-                        step_i > 0 and layer_id >= max_tap and len(row_taps) > 0
+                    if (
+                        not want_t_logits
+                        and not deferred_keys
+                        and (
+                            len(row_taps) == len(export_set)
+                            or (
+                                raw_lid is not None
+                                and max_int_tap is not None
+                                and len(export_set) == len(int_taps)
+                                and int(raw_lid) >= max_int_tap
+                                and len(row_taps) > 0
+                            )
+                        )
                     ):
                         break
-                ordered = [
-                    row_taps[tid + resolved_shift]
-                    for tid in tids
-                    if (tid + resolved_shift) in row_taps
-                ]
+
+                if (
+                    want_t_logits
+                    and lm_head_weight is not None
+                    and torch.is_tensor(x)
+                    and x.ndim == 3
+                ):
+                    b_len_r = int(ids.shape[1])
+                    p0_g = min(b_len_r // 2, max(0, b_len_r - stride))
+                    blk_len_g = min(stride, b_len_r - p0_g)
+                    if blk_len_g > 1 and int(x.shape[-1]) == int(lm_head_weight.shape[0]):
+                        captured_target_logits[row_idx] = (
+                            x[:, p0_g + 1 : p0_g + blk_len_g, :].detach().to(torch.float16).cpu()
+                        )
+
+                ordered = [row_taps[k] for k in ordered_export_keys if k in row_taps]
+                if not ordered and params.get("export_states"):
+                    ordered = [s.detach().to(torch.float16).cpu() for s in params["export_states"]]
                 if not ordered:
-                    raise RuntimeError(f"no target layer taps matched tap_set={sorted(tap_set)}")
+                    raise RuntimeError(
+                        f"no target layer taps matched export_state_layers={sorted(map(str, export_set))}"
+                    )
                 taps_by_row.append(torch.cat(ordered, dim=-1).contiguous())
     finally:
         t_model.unload()
@@ -687,7 +994,6 @@ def capture_draft_hessians_prefill(
             torch.cuda.empty_cache()
 
     # Pass 2: batched forward through BF16 drafter using exact masked blocks and context RoPE.
-    d_model = Model.from_config(d_cfg)
     d_model.load()
     all_linears: dict[str, Any] = {}
     linears: dict[str, Any] = {}
@@ -792,10 +1098,27 @@ def capture_draft_hessians_prefill(
     )
     sel_mod = getattr(d_model, "selector", None)
     sel_proj_w: torch.Tensor | None = None
-    if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
-        sel_proj_w = _extract_linear_weight_oi(
-            sel_mod.hidden_proj, dtype=torch.float32, device_out=dev
-        )
+    sel_pred_cb: torch.Tensor | None = None
+    sel_succ_cb: torch.Tensor | None = None
+    if sel_mod is not None:
+        if hasattr(sel_mod, "hidden_proj"):
+            sel_proj_w = _extract_linear_weight_oi(
+                sel_mod.hidden_proj, dtype=torch.float32, device_out=dev
+            )
+        elif hasattr(sel_mod, "hidden_projection"):
+            sel_proj_w = _extract_linear_weight_oi(
+                sel_mod.hidden_projection, dtype=torch.float32, device_out=dev
+            )
+        raw_pred = getattr(sel_mod, "pred_codebook", None)
+        if raw_pred is None:
+            raw_pred = getattr(sel_mod, "predecessor_codebook", None)
+        raw_succ = getattr(sel_mod, "succ_codebook", None)
+        if raw_succ is None:
+            raw_succ = getattr(sel_mod, "successor_codebook", None)
+        if isinstance(raw_pred, torch.Tensor) and isinstance(raw_succ, torch.Tensor):
+            sel_pred_cb = raw_pred.detach()
+            sel_succ_cb = raw_succ.detach()
+    sel_softcap_mode = str(getattr(d_cfg, "selector_softcap_mode", "before_correction"))
 
     input_layer = getattr(d_model, "input_layer", None)
     emb_scale = (
@@ -1032,21 +1355,48 @@ def capture_draft_hessians_prefill(
 
                     # Match dflash2.py:340: score ONLY predicted positions 1..block_size-1 (never row 0 anchor).
                     h_post_pred = _apply_rms_weight(xg_cur[:, 1:, :], final_norm)
-                    logits_g = F.linear(h_post_pred.to(head_d.dtype), head_d).float() * out_mult
-                    if softcap > 0.0:
-                        logits_g = torch.tanh(logits_g / softcap) * softcap
-                    with torch.no_grad():
-                        top_vals, top_idx = torch.topk(
-                            logits_g.detach(), k=min(int(top_k), head_d.shape[0]), dim=-1
-                        )
-                        p_ref = torch.softmax(top_vals, dim=-1)
-                    log_p_k = torch.log_softmax(logits_g.gather(-1, top_idx), dim=-1)
-                    loss_kl = -(p_ref * log_p_k).sum(dim=-1).mean()
-                    if sel_proj_w is not None and float(selector_eta) > 0.0:
-                        sel_g = F.linear(h_post_pred, sel_proj_w)
-                        loss_total = loss_kl + float(selector_eta) * 0.5 * sel_g.square().mean()
-                    else:
-                        loss_total = loss_kl
+                    t_logits_g: torch.Tensor | None = None
+                    if target_logits_by_row is not None and row_idx < len(target_logits_by_row):
+                        raw_tl = target_logits_by_row[row_idx]
+                        if raw_tl.ndim == 2:
+                            raw_tl = raw_tl.unsqueeze(0)
+                        if int(raw_tl.shape[1]) == b_len:
+                            t_logits_g = raw_tl[:, p0_g + 1 : p0_g + blk_len_g, :]
+                        elif int(raw_tl.shape[1]) == (blk_len_g - 1):
+                            t_logits_g = raw_tl
+                    elif row_idx in captured_target_logits:
+                        t_logits_g = captured_target_logits[row_idx]
+
+                    row_ids_g = token_rows[row_idx].reshape(-1)
+                    anc_id_g = row_ids_g[p0_g : p0_g + 1] if int(row_ids_g.numel()) > p0_g else None
+                    nxt_ids_g = (
+                        row_ids_g[p0_g + 1 : p0_g + blk_len_g].unsqueeze(0)
+                        if int(row_ids_g.numel()) >= (p0_g + blk_len_g)
+                        else None
+                    )
+                    rw_pred_g: torch.Tensor | None = None
+                    if token_weights is not None and row_idx < len(token_weights):
+                        rw_full = token_weights[row_idx].detach().reshape(-1)
+                        if int(rw_full.numel()) >= (p0_g + blk_len_g):
+                            rw_pred_g = rw_full[p0_g + 1 : p0_g + blk_len_g]
+
+                    loss_total, _ = _compute_dflash2_hout_loss(
+                        h_post_pred,
+                        head_d,
+                        out_mult=out_mult,
+                        softcap=softcap,
+                        top_k=top_k,
+                        target_logits=t_logits_g,
+                        row_token_weights=rw_pred_g,
+                        block_size=stride,
+                        selector_eta=selector_eta,
+                        sel_proj_w=sel_proj_w,
+                        pred_codebook=sel_pred_cb,
+                        succ_codebook=sel_succ_cb,
+                        anchor_ids=anc_id_g,
+                        next_token_ids=nxt_ids_g,
+                        selector_softcap_mode=sel_softcap_mode,
+                    )
 
                     merged_refs = dict(captured_q_refs)
                     merged_refs.update(captured_ctx_refs)
