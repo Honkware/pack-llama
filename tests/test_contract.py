@@ -327,18 +327,30 @@ def test_nemochonk_and_qwen4_topology_and_qsa_k8_moe_contract_guards(tmp_path: P
     )
     assert validate_export_contract(tmp_path) == []
 
-    # Mismatched index_qk_proj vs q/k/v bitrate must fail multi_qkv_bc fusion guard.
+    # Non-8 index_qk_proj must fail sparse-indexer collapse guard.
     raw = load_file(str(tmp_path / "model.safetensors"))
     raw["model.layers.0.self_attn.indexer.index_qk_proj.trellis"] = torch.zeros(
         (8, 8, 96), dtype=torch.int16
     )
     save_file(raw, str(tmp_path / "model.safetensors"))
-    assert any("multi_qkv_bc" in e for e in validate_export_contract(tmp_path))
+    assert any("must be K=8 EXL3" in e for e in validate_export_contract(tmp_path))
 
-    # Mismatched MoE gate_proj vs up_proj must fail.
+    # K=8 index_qk_proj paired with lower q/k/v bitrates is valid (exllamav3 falls back cleanly).
     raw["model.layers.0.self_attn.indexer.index_qk_proj.trellis"] = torch.zeros(
         (8, 8, 128), dtype=torch.int16
     )
+    for qkv_leaf in ("q_proj", "k_proj", "v_proj"):
+        raw[f"model.layers.0.self_attn.{qkv_leaf}.trellis"] = torch.zeros(
+            (8, 8, 96), dtype=torch.int16
+        )
+    save_file(raw, str(tmp_path / "model.safetensors"))
+    assert validate_export_contract(tmp_path) == []
+
+    # Restore q/k/v to K=8 for subsequent checks.
+    for qkv_leaf in ("q_proj", "k_proj", "v_proj"):
+        raw[f"model.layers.0.self_attn.{qkv_leaf}.trellis"] = torch.zeros(
+            (8, 8, 128), dtype=torch.int16
+        )
     raw["model.layers.0.mlp.experts.0.up_proj.trellis"] = torch.zeros((8, 8, 48), dtype=torch.int16)
     save_file(raw, str(tmp_path / "model.safetensors"))
     errs_moe = validate_export_contract(tmp_path)

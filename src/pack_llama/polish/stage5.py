@@ -628,7 +628,7 @@ def run_exl3_torch_polish(
     from safetensors import safe_open
     from transformers import AutoModelForCausalLM
 
-    from .contract import patch_tensors_in_place_batched
+    from ..contract import patch_tensors_in_place_batched
 
     dev = (
         torch.device(device)

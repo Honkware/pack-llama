@@ -317,7 +317,7 @@ class _MockEmbedding:
         return x
 
     def forward(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
-        return F.embedding(x, self.weight)
+        return F.embedding(x.to(self.weight.device), self.weight)
 
 
 class _MockAttention:

@@ -401,12 +401,6 @@ def validate_export_contract(
                 errors.append(
                     f"{parent}.index_qk_proj: quantized at {idx_bits} bpw (must be K=8 EXL3 to prevent sparse-indexer collapse)"
                 )
-            if all(k in leaves for k in ("q_proj", "k_proj", "v_proj")):
-                qkv_bits = {leaves[k].get("bits") for k in ("q_proj", "k_proj", "v_proj")}
-                if len(qkv_bits) == 1 and idx_bits not in qkv_bits:
-                    errors.append(
-                        f"{parent}: index_qk_proj ({idx_bits} bpw) != q/k/v ({next(iter(qkv_bits))} bpw) breaks multi_qkv_bc fusion"
-                    )
 
         # Stock graph.cu:219-248 silent CUDA-graph OOB bug when BOTH an intermediate projection and an output
         # projection on the same block carry newly synthesized .bias tensors.

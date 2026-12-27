@@ -632,6 +632,7 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
         eq_batches,
         hout_dir=hout_str,
         export_full_hout=True,
+        device="cpu",
         model_factory=lambda _d: _LM(),
         _resident_tracker=tracker,
     )
@@ -656,6 +657,7 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
         single_batch,
         hout_dir=hout_str_1,
         export_full_hout=True,
+        device="cpu",
         model_factory=lambda _d: _LM(),
     )
     res_map = {g.name: g for g in g_res_1}
@@ -686,6 +688,7 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
         var_batches,
         hout_dir=hout_str_v,
         export_full_hout=False,
+        device="cpu",
         model_factory=lambda _d: _LM(),
     )
     for p in hout_res_v.glob("*.safetensors"):
@@ -704,6 +707,7 @@ def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_p
     g_tied = measure_adjoint_sensitivities_streamed(
         tied_dir,
         single_batch,
+        device="cpu",
         model_factory=lambda _d: _LM(),
         _resident_tracker=tied_tracker,
     )
