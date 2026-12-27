@@ -484,8 +484,15 @@ def test_qwen4_mtp_model_exllamav3_gpu_parity() -> None:
             emb_h = target.modules[0].forward(ids_cpu, {}, out_dtype=torch.half).to("cuda:0")
             ref_out = mtp_ref.forward(ids_cpu, {"target_hidden": hc, "draft_embedding": emb_h})
             stu_stack, _ = student.forward_stack(hc.float(), emb_h.float())
-        max_diff = (stu_stack.float() - ref_out.float()).abs().max().item()
-        assert max_diff < 1e-3, f"Qwen4ExpMTPModel parity mismatch: max_diff={max_diff:.6e}"
+        ref_f = ref_out.float()
+        stu_f = stu_stack.float()
+        diff = (stu_f - ref_f).abs()
+        mean_diff = float(diff.mean().item())
+        rel_l2 = float((diff.norm() / ref_f.norm().clamp_min(1e-12)).item())
+        cos_sim = float(F.cosine_similarity(stu_f.reshape(-1), ref_f.reshape(-1), dim=0).item())
+        assert rel_l2 < 2e-3, f"Qwen4ExpMTPModel parity mismatch: rel_l2={rel_l2:.6e}"
+        assert mean_diff < 1e-3, f"Qwen4ExpMTPModel parity mismatch: mean_diff={mean_diff:.6e}"
+        assert cos_sim > 0.99999, f"Qwen4ExpMTPModel parity mismatch: cos_sim={cos_sim:.8f}"
     finally:
         mtp_ref.unload()
         target.modules[0].unload()

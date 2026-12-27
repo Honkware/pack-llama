@@ -742,4 +742,11 @@ def test_qwen4_polish_gpu_parity() -> None:
         ple_cleanup()
 
     parity_ok, rel_err = evaluate_step0_parity(h_student_0, exl3_h[0], max_rel_err=1e-2)
-    assert parity_ok, f"Qwen4 Step-0 parity failed: rel_err={rel_err:.6g}"
+    cos_sim = float(
+        F.cosine_similarity(
+            h_student_0.detach().float().cpu().reshape(-1),
+            exl3_h[0].detach().float().cpu().reshape(-1),
+            dim=0,
+        ).item()
+    )
+    assert parity_ok, f"Qwen4 Step-0 parity failed: rel_err={rel_err:.6g}, cos_sim={cos_sim:.8f}"
