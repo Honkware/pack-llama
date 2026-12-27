@@ -142,6 +142,12 @@ def _overlay_hf_linear_weight(lin_mod: Any, src_w: torch.Tensor) -> bool:
     return True
 
 
+def _normalize_exl3_k(bit_k: float | int) -> int | float:
+    """Return int for whole-number EXL3 bitrates (8.0 -> 8) and float for half-integers (2.5)."""
+    f = float(bit_k)
+    return int(round(f)) if abs(f - round(f)) < 1e-6 else f
+
+
 def compute_qwen4_mtp_estimate_bytes(
     cfg: Qwen4ExpMTPConfig,
     *,
@@ -660,36 +666,45 @@ def _collect_target_coupled_hessians(
         orig_forwards[lin.key] = lin.forward
         lin.forward = _make_hook(lin, orig_forwards[lin.key])
 
-    # Hook router gate to collect affinity routing weights for per-expert down H_in.
-    router_orig = None
-    router_lin = None
+    # Hook BlockSparseMLP.forward directly because BC_BlockSparseMLP / fused mgemm
+    # bypass inner Linear.forward calls during Generator prefill and decode.
+    mlp_hook_mod = None
+    mlp_hook_orig = None
     for module in mtp_model.modules:
         for m in module:
-            if isinstance(m, Linear) and m.key.endswith(".mlp.gate"):
-                router_lin = m
-                router_orig = m.forward
+            rg = getattr(m, "routing_gate", None) or getattr(m, "gate", None)
+            if rg is not None and hasattr(m, "forward") and hasattr(m, "num_experts"):
+                mlp_hook_mod = m
+                mlp_hook_orig = m.forward
 
-                def _router_hook(
+                def _mlp_hook(
                     x: torch.Tensor,
                     params: dict[str, Any],
                     out_dtype: torch.dtype | None = None,
-                    _orig: Any = router_orig,
+                    _orig: Any = mlp_hook_orig,
+                    _rg: Any = rg,
+                    _top_k: int = int(getattr(m, "num_experts_per_tok", 8)),
                 ):
-                    logits = _orig(x, params, out_dtype=out_dtype)
-                    xf = x.detach().reshape(-1, x.shape[-1])
-                    lf = logits.detach().reshape(-1, logits.shape[-1]).float()
-                    probs = torch.softmax(lf, dim=-1)
-                    tw, ti = torch.topk(probs, k=min(8, lf.shape[-1]), dim=-1)
-                    tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                    if len(mlp_act_rows) < 64:
-                        mlp_act_rows.append(xf.to(torch.float16).cpu())
-                        mlp_sel_rows.append(ti.to(torch.int16).cpu())
-                        mlp_w_rows.append(tw.to(torch.float16).cpu())
-                    return logits
+                    out = _orig(x, params, out_dtype=out_dtype)
+                    xf = x.detach().reshape(-1, x.shape[-1]).float()
+                    if xf.shape[0] > 0:
+                        _accum_cov(mlp_accs, mlp_ns, xf)
+                        rg_inner = getattr(_rg, "inner", None)
+                        rg_w = getattr(rg_inner, "weight", None)
+                        if rg_w is not None and len(mlp_act_rows) < 64:
+                            w_f = rg_w.detach().to(device=xf.device, dtype=torch.float32)
+                            lf = xf @ w_f if w_f.shape[0] == xf.shape[1] else F.linear(xf, w_f)
+                            probs = torch.softmax(lf, dim=-1)
+                            tw, ti = torch.topk(probs, k=min(_top_k, lf.shape[-1]), dim=-1)
+                            tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                            mlp_act_rows.append(xf.to(torch.float16).cpu())
+                            mlp_sel_rows.append(ti.to(torch.int16).cpu())
+                            mlp_w_rows.append(tw.to(torch.float16).cpu())
+                    return out
 
-                m.forward = _router_hook
+                m.forward = _mlp_hook
                 break
-        if router_lin is not None:
+        if mlp_hook_mod is not None:
             break
 
     gen = Generator(
@@ -735,8 +750,8 @@ def _collect_target_coupled_hessians(
     finally:
         for lin in linears:
             lin.forward = orig_forwards[lin.key]
-        if router_lin is not None and router_orig is not None:
-            router_lin.forward = router_orig
+        if mlp_hook_mod is not None and mlp_hook_orig is not None:
+            mlp_hook_mod.forward = mlp_hook_orig
         for obj in (mtp_model, t_model):
             with contextlib.suppress(Exception):
                 obj.unload()
@@ -997,7 +1012,7 @@ def quantize_qwen4_mtp(
                     quant_args: dict[str, Any] = {
                         "seed": 0,
                         "mul1": True,
-                        "K": bit_k,
+                        "K": _normalize_exl3_k(bit_k),
                         "devices": [dev],
                         "device_ratios": None,
                         "apply_out_scales": True,

@@ -389,6 +389,15 @@ def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
     assert _overlay_hf_linear_weight(sq_dst, sq_src) is True
     assert torch.equal(sq_dst.inner.weight, sq_src.T.float())
 
+    from pack_llama.draft.qwen4_mtp_quant import _normalize_exl3_k
+
+    k8 = _normalize_exl3_k(8.0)
+    k3 = _normalize_exl3_k(3.0)
+    k25 = _normalize_exl3_k(2.5)
+    assert type(k8) is int and k8 == 8
+    assert type(k3) is int and k3 == 3
+    assert type(k25) is float and k25 == 2.5
+
     # H_out pullback matches exact W^T W / mean(diag).
     torch.manual_seed(3)
     w_lm = torch.randn(64, 16)
