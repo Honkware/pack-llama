@@ -568,6 +568,108 @@ def _reconstruct_exl3_unit_weight(
     return w_kn.T.contiguous()
 
 
+def _is_gdn_dense_architecture(model_dir: Path) -> bool:
+    """Return True if model_dir/config.json describes a dense (non-MoE) GDN/linear_attention model."""
+    import json
+
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    sub = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
+    num_experts = int(sub.get("num_experts", raw.get("num_experts", 1)) or 1)
+    if num_experts > 1:
+        return False
+    layer_types = sub.get("layer_types", raw.get("layer_types"))
+    if isinstance(layer_types, list) and any(str(t) == "linear_attention" for t in layer_types):
+        return True
+    return bool(sub.get("linear_num_key_heads") or raw.get("linear_num_key_heads"))
+
+
+def _check_gdn_long_context_batches(
+    val_batches: Sequence[torch.Tensor],
+    *,
+    min_seqlen: int = 2048,
+) -> tuple[bool, int]:
+    """Check whether validation batches cover long context for GDN dense models."""
+    max_seq = max((int(b.shape[-1]) for b in val_batches), default=0)
+    return max_seq >= int(min_seqlen), max_seq
+
+
+def _build_skeleton_from_quant_dir(
+    ref_dir: Path,
+    quant_dir: Path,
+    shard_map: dict[str, str],
+    load_dt: torch.dtype,
+) -> torch.nn.Module | None:
+    """Build a CPU model skeleton without loading a full 100 GB BF16 copy of ref_dir.
+
+    Instantiates config structure on meta device and materializes only non-trellis weights
+    already present in quant_dir (leaving quantized linear weights as tiny placeholders
+    until Pass 2 swaps them for _CompressedEXL3Linear). Returns None if unsupported.
+    """
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    try:
+        cfg = AutoConfig.from_pretrained(str(ref_dir), trust_remote_code=True)
+        with torch.device("meta"):
+            mdl = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+    except (ValueError, RuntimeError, OSError, ImportError, TypeError, AttributeError):
+        return None
+
+    # Identify non-trellis keys supplied by quant_dir (exclude .trellis/.suh/.svh/.mcg/.mul1).
+    quant_bases = {k[: -len(".trellis")] for k in shard_map if k.endswith(".trellis")}
+    shard_cache: dict[str, dict[str, torch.Tensor]] = {}
+
+    def _load_q(key: str) -> torch.Tensor | None:
+        rel = shard_map.get(key)
+        if rel is None:
+            return None
+        if rel not in shard_cache:
+            with safe_open(str(quant_dir / rel), framework="pt", device="cpu") as sf:
+                shard_cache[rel] = {k: sf.get_tensor(k) for k in sf.keys()}  # noqa: SIM118
+        return shard_cache[rel].get(key)
+
+    # Materialize meta params: real weights from quant_dir where available, empty CPU tensor otherwise.
+    for name, mod in list(mdl.named_modules()):
+        for pname, param in list(mod._parameters.items()):
+            if param is None or param.device.type != "meta":
+                continue
+            full_key = f"{name}.{pname}" if name else pname
+            if isinstance(mod, torch.nn.Linear) and name in quant_bases and pname == "weight":
+                # Replaced immediately in Pass 2 with _CompressedEXL3Linear; allocate 1-byte stub.
+                mod._parameters[pname] = torch.nn.Parameter(
+                    torch.empty((1, 1), dtype=load_dt, device="cpu"), requires_grad=False
+                )
+                continue
+            q_val = _load_q(full_key)
+            if q_val is not None and tuple(q_val.shape) == tuple(param.shape):
+                mod._parameters[pname] = torch.nn.Parameter(
+                    q_val.detach().to(device="cpu", dtype=load_dt), requires_grad=False
+                )
+            else:
+                # Required non-trellis weight missing from quant_dir -> abort skeleton safely.
+                shard_cache.clear()
+                return None
+        for bname, buf in list(mod._buffers.items()):
+            if buf is None or buf.device.type != "meta":
+                continue
+            full_key = f"{name}.{bname}" if name else bname
+            q_buf = _load_q(full_key)
+            if q_buf is not None and tuple(q_buf.shape) == tuple(buf.shape):
+                mod._buffers[bname] = q_buf.detach().to(device="cpu")
+            else:
+                mod._buffers[bname] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
+
+    shard_cache.clear()
+    mdl.eval()
+    return mdl
+
+
 def run_exl3_torch_polish(
     out_dir: Any,
     ref_dir: Any,
@@ -600,6 +702,7 @@ def run_exl3_torch_polish(
     use_compressed_exl3: bool = True,
     stream_layers: bool = False,
     slice_cols: int | None = None,
+    teacher_cache_path: Path | str | None = None,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
     device: str | torch.device | None = None,
@@ -611,7 +714,8 @@ def run_exl3_torch_polish(
     a time via StreamedBlockOffloader when stream_layers=True, jointly optimizes relative FP16
     suh + svh (+ optional RMSNorm weights & biases) against exact softcap-aware log-Huber
     confidence-weighted ChunkedSkewedFKL, and patches safetensors in-place only if held-out
-    per-token Mean/Med/p99 KLD improves.
+    per-token Mean/Med/p99 KLD improves. Dispatches Qwen4* / Qwen4Exp* checkpoints to the
+    native compressed-EXL3 differentiable Qwen4 runner with mandatory dual safety gates.
     """
     if mode == "off" or not should_run_polish(bits, force=force):
         return {
@@ -626,9 +730,43 @@ def run_exl3_torch_polish(
     from pathlib import Path
 
     from safetensors import safe_open
-    from transformers import AutoModelForCausalLM
 
     from ..contract import patch_tensors_in_place_batched
+    from .qwen4_polish import is_qwen4_architecture, run_qwen4_exl3_polish
+
+    root = Path(out_dir)
+    ref_path = Path(ref_dir)
+    if is_qwen4_architecture(root) or is_qwen4_architecture(ref_path):
+        eff_q4_slice = (
+            int(slice_cols)
+            if slice_cols is not None
+            else int(recommend_stage5_tuning()["slice_cols"])
+        )
+        return run_qwen4_exl3_polish(
+            root,
+            ref_path,
+            bits=bits,
+            train_batches=train_batches,
+            val_batches=val_batches,
+            mode=mode,
+            steps=steps,
+            warmup_steps=warmup_steps,
+            grad_accum=grad_accum,
+            anchor_wd=anchor_wd,
+            eval_every=eval_every,
+            alpha=alpha,
+            chunk_size=chunk_size,
+            shuffle_seed=shuffle_seed,
+            force=force,
+            ulp_snap=ulp_snap,
+            slice_cols=eff_q4_slice,
+            teacher_cache_path=teacher_cache_path,
+            device=device,
+            output_multiplier=output_multiplier,
+            final_logit_softcapping=final_logit_softcapping,
+            compressed_linear_cls=_CompressedEXL3Linear,
+            collect_teacher_fn=_collect_streamed_teacher_pre_head,
+        )
 
     dev = (
         torch.device(device)
@@ -641,12 +779,25 @@ def run_exl3_torch_polish(
     eff_slice_cols = (
         int(slice_cols) if slice_cols is not None else int(recommend_stage5_tuning()["slice_cols"])
     )
-    root = Path(out_dir)
-    ref_path = Path(ref_dir)
     shard_map = load_shard_map(root)
     use_stream = bool(stream_layers)
+    is_gdn_dense = _is_gdn_dense_architecture(root) or _is_gdn_dense_architecture(ref_path)
+    gdn_long_ctx_ok, gdn_max_val_seqlen = _check_gdn_long_context_batches(val_batches)
+    if is_gdn_dense and not gdn_long_ctx_ok:
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": (
+                f"gdn_dense_long_ctx_guard: max val seqlen {gdn_max_val_seqlen} < 2048; "
+                "refusing short-context polish without long-context GDN validation"
+            ),
+            "gdn_dense": True,
+            "gdn_max_val_seqlen": gdn_max_val_seqlen,
+        }
 
     def _load_hf_model(on_cpu: bool) -> Any:
+        from transformers import AutoModelForCausalLM
+
         dmap = None if on_cpu else {"": dev}
         kw: dict[str, Any] = {
             "torch_dtype": load_dt,
@@ -690,22 +841,35 @@ def run_exl3_torch_polish(
     eff_softcap = 0.0 if final_logit_softcapping is None else float(final_logit_softcapping)
     teacher: Any = None
 
+    reused_quant_skeleton = False
     if use_stream:
-        with suppress(Exception):
-            (
-                teacher_train,
-                teacher_val,
-                lm_head_cpu,
-                s_mult,
-                s_cap,
-            ) = _collect_streamed_teacher_pre_head(ref_path, train_batches, val_batches, dev)
-            lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
-            if output_multiplier is None:
-                eff_out_mult = s_mult
-            if final_logit_softcapping is None:
-                eff_softcap = s_cap
+        if teacher_cache_path is not None:
+            cached = _load_teacher_cache(
+                Path(teacher_cache_path), len(train_batches), len(val_batches)
+            )
+            if cached is not None:
+                lm_head_cpu, teacher_train, teacher_val = cached
+                lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
         if teacher_train is None or teacher_val is None or lm_head_w is None:
-            # Fallback to CPU-resident HF teacher so VRAM never blows up when exllamav3 streaming is unavailable.
+            try:
+                (
+                    teacher_train,
+                    teacher_val,
+                    lm_head_cpu,
+                    s_mult,
+                    s_cap,
+                ) = _collect_streamed_teacher_pre_head(ref_path, train_batches, val_batches, dev)
+                lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
+                if output_multiplier is None:
+                    eff_out_mult = s_mult
+                if final_logit_softcapping is None:
+                    eff_softcap = s_cap
+            except (ImportError, RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                teacher_train = None
+                teacher_val = None
+                lm_head_w = None
+        if teacher_train is None or teacher_val is None or lm_head_w is None:
+            # Fallback to CPU-resident HF teacher and reuse it directly for Pass 2 (no double 100 GB load).
             t_hf = _load_hf_model(on_cpu=True)
             t_hf.eval()
             cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(t_hf, "config", None))
@@ -767,10 +931,16 @@ def run_exl3_torch_polish(
                         "accepted": False,
                         "reason": f"stream_layers_unsupported: {exc}",
                     }
-            del t_hf
-            gc.collect()
-        teacher = _load_hf_model(on_cpu=True)
-        teacher.eval()
+            teacher = t_hf
+        else:
+            # Avoid loading a 100 GB CPU BF16 model when quant_dir already supplies non-trellis weights.
+            skel = _build_skeleton_from_quant_dir(ref_path, root, shard_map, load_dt)
+            if skel is not None:
+                teacher = skel
+                reused_quant_skeleton = True
+            else:
+                teacher = _load_hf_model(on_cpu=True)
+                teacher.eval()
     else:
         teacher = _load_hf_model(on_cpu=False)
         teacher.eval()
@@ -1372,6 +1542,8 @@ def run_exl3_torch_polish(
         "num_params": len(trainable),
         "used_compressed": used_compressed,
         "stream_layers": use_stream,
+        "reused_quant_skeleton": reused_quant_skeleton,
+        "gdn_dense": is_gdn_dense,
         "steps": len(losses),
         "loss_start": losses[0] if losses else None,
         "loss_end": losses[-1] if losses else None,

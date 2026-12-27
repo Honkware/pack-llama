@@ -167,7 +167,26 @@ class MtpQuantConfig:
     polish_svh: bool = True
     svh_ridge_alpha: float = 0.05
     svh_clamp: tuple[float, float] = (0.90, 1.10)
+    target_quant_dir: Path | None = None
+    distill_hsm: bool = False
+    distilled_mtp: Path | None = None
+    hot_patch: bool = False
     dry_run: bool = False
+
+
+def detect_mtp_mode(topo: Any) -> str:
+    """Classify MTP architecture into dfly_mtp, qwen4_exp_mtp, standard_mtp, or none."""
+    if getattr(topo, "has_dfly_mtp", False):
+        return "dfly_mtp"
+    if not getattr(topo, "has_mtp", False):
+        return "none"
+    arch_low = str(getattr(topo, "arch", "")).lower()
+    is_moe = bool(getattr(topo, "is_moe", False))
+    has_qsa = bool(getattr(topo, "has_qsa_indexer", False))
+    has_mhc = bool(getattr(topo, "has_mhc", False))
+    if (is_moe and has_qsa and has_mhc) or ("qwen4" in arch_low and is_moe):
+        return "qwen4_exp_mtp"
+    return "standard_mtp"
 
 
 def solve_mtp_mixed_recipe(
@@ -462,14 +481,17 @@ def calibrate_dfly_mtp(
                 lc_head = mtp_model.head
                 te = mtp_model.input_layer.target_embedding()
                 target_vlim = getattr(model.config, "unpadded_vocab_size", model.config.vocab_size)
-                slot_off = 0 if mtp_model.sample_from_anchor else 1
-                win = min(num_draft_tokens, st_ref.shape[1] - slot_off)
+                slot_off = 0 if getattr(mtp_model, "sample_from_anchor", True) else 1
+                win = min(num_draft_tokens, max(1, st_ref.shape[1] - slot_off))
 
                 def state_to_logits(st: torch.Tensor) -> torch.Tensor:
                     step_st = st[:, slot_off : slot_off + win]
                     bl = lm.forward(lm.prepare_for_device(step_st, prms), prms).float()
                     bl = bl[..., :target_vlim].to(lc_head.device)
-                    if mtp_model.use_logit_correction and "dfly_seed_emb" in prms:
+                    if (
+                        getattr(mtp_model, "use_logit_correction", False)
+                        and "dfly_seed_emb" in prms
+                    ):
                         prev_emb = prms["dfly_seed_emb"].to(lc_head.device)
                         corrected = []
                         for s in range(win):
@@ -814,22 +836,33 @@ def quantize_dfly_mtp(
     return {"file": str(out_file), "size_mb": size_mb, "polish": polish_stats}
 
 
-def run_mtp_job(cfg: MtpQuantConfig, *, log_fn=print) -> dict[str, Any]:
-    """Run end-to-end DFly2-LC MTP calibration, recipe solve, and quantization."""
+def run_mtp_job(
+    cfg: MtpQuantConfig,
+    *,
+    log_fn=print,
+    qwen4_handler: Any = None,
+) -> dict[str, Any]:
+    """Run end-to-end MTP optimization dispatching across Qwen4Exp, DFly2/DFly2-LC, and standard MTP."""
     model_dir = Path(cfg.model_dir)
     work_dir = Path(cfg.work_dir)
     out_file = Path(cfg.out_file)
     topo = inspect_topology(model_dir)
+    mtp_mode = detect_mtp_mode(topo)
 
     if cfg.dry_run:
         return {
             "dry_run": True,
+            "mtp_mode": mtp_mode,
             "model_dir": str(model_dir),
             "work_dir": str(work_dir),
             "out_file": str(out_file),
             "arch": topo.arch,
             "has_mtp": topo.has_mtp,
             "has_dfly_mtp": topo.has_dfly_mtp,
+            "target_quant_dir": str(cfg.target_quant_dir) if cfg.target_quant_dir else None,
+            "distill_hsm": bool(cfg.distill_hsm),
+            "distilled_mtp": str(cfg.distilled_mtp) if cfg.distilled_mtp else None,
+            "hot_patch": bool(cfg.hot_patch),
             "target_bpw": float(cfg.target_bpw),
             "min_k": int(cfg.min_k),
             "max_k": int(cfg.max_k),
@@ -838,8 +871,16 @@ def run_mtp_job(cfg: MtpQuantConfig, *, log_fn=print) -> dict[str, Any]:
             "min_exl3_version": "1.7.6",
         }
 
-    if not topo.has_dfly_mtp:
-        raise ValueError(f"{model_dir} does not have an active DFly MTP head (has_dfly_mtp=False)")
+    if mtp_mode == "none":
+        raise ValueError(f"{model_dir} does not have an active MTP head (has_mtp=False)")
+
+    if mtp_mode == "qwen4_exp_mtp":
+        if qwen4_handler is None:
+            raise ValueError(
+                f"{model_dir} uses Qwen4Exp MoE+QSA MTP; invoke via 'pack-llama mtp' or "
+                "pack_llama.draft.qwen4_mtp_quant.quantize_qwen4_mtp"
+            )
+        return qwen4_handler(cfg, log_fn=log_fn)
 
     probe_summary = calibrate_dfly_mtp(
         model_dir,
@@ -868,6 +909,7 @@ def run_mtp_job(cfg: MtpQuantConfig, *, log_fn=print) -> dict[str, Any]:
     )
     return {
         "dry_run": False,
+        "mtp_mode": mtp_mode,
         "recipe_path": str(recipe_path),
         "achieved_linear_bpw": recipe["achieved_linear_bpw"],
         "quant": quant_res,
@@ -880,6 +922,7 @@ __all__ = [
     "apply_svh_scale_inplace",
     "build_mtp_h_data",
     "calibrate_dfly_mtp",
+    "detect_mtp_mode",
     "quantize_dfly_mtp",
     "run_mtp_job",
     "solve_gated_svh_ridge",

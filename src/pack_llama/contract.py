@@ -593,3 +593,273 @@ def stamp_provenance(
         data.update(extra)
     qcfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return qcfg_path
+
+
+_MTP_HOT_PATCH_PREFIXES: tuple[str, ...] = ("mtp.", "model.mtp.", "model.dfly_layers.")
+
+
+def _is_mtp_hot_patch_key(key: str) -> bool:
+    return key.startswith(_MTP_HOT_PATCH_PREFIXES)
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def _atomic_write_json(dest: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_bytes(dest, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+
+def _atomic_save_safetensors(
+    dest: Path,
+    tensors: dict[str, torch.Tensor],
+    metadata: dict[str, str] | None = None,
+) -> None:
+    from safetensors.torch import save_file
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    cpu_tensors = {k: v.detach().to(device="cpu").contiguous() for k, v in tensors.items()}
+    try:
+        save_file(cpu_tensors, str(tmp), metadata=metadata)
+        _fsync_file(tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def _copy_file_atomic(src: Path, dest: Path) -> None:
+    _atomic_write_bytes(dest, src.read_bytes())
+
+
+def _rebuild_safetensors_index(root: Path) -> tuple[dict[str, str], int]:
+    shards = sorted(root.glob("*.safetensors"))
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for shard in shards:
+        header, _ = read_safetensors_header(shard)
+        for key, meta in header.items():
+            if key == "__metadata__":
+                continue
+            if key in weight_map:
+                raise RuntimeError(
+                    f"duplicate tensor key {key!r} across shards "
+                    f"{weight_map[key]!r} and {shard.name!r}"
+                )
+            weight_map[key] = shard.name
+            start, end = meta["data_offsets"]
+            total_size += int(end) - int(start)
+    idx_payload = {
+        "metadata": {"total_size": total_size},
+        "weight_map": weight_map,
+    }
+    _atomic_write_json(root / "model.safetensors.index.json", idx_payload)
+    return weight_map, total_size
+
+
+def hot_patch_mtp_tensors(
+    quant_dir: Path | str,
+    new_mtp_tensors: dict[str, torch.Tensor],
+    *,
+    mtp_bits: float | int | str,
+    topo: ModelTopology | None = None,
+    backup_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically replace old MTP tensors across all shards with a standalone mtp.safetensors.
+
+    Because exllamav3 SafetensorsCollection uses unsorted glob.glob("*.safetensors"),
+    every shard holding old MTP keys (mtp.*, model.mtp.*, model.dfly_layers.*) must
+    have those keys stripped so no duplicate keys exist after writing mtp.safetensors.
+    """
+    from safetensors import safe_open
+
+    if not new_mtp_tensors:
+        raise ValueError("new_mtp_tensors must be non-empty")
+
+    root = Path(quant_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"quant_dir not found: {root}")
+
+    shards = sorted(root.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"no .safetensors files found in {root}")
+
+    affected_shards: dict[Path, list[str]] = {}
+    non_mtp_keys: dict[str, str] = {}
+    for shard in shards:
+        header, _ = read_safetensors_header(shard)
+        mtp_keys: list[str] = []
+        for key in header:
+            if key == "__metadata__":
+                continue
+            if _is_mtp_hot_patch_key(key):
+                mtp_keys.append(key)
+            else:
+                non_mtp_keys[key] = shard.name
+        if mtp_keys:
+            affected_shards[shard] = mtp_keys
+
+    # Reject collisions between new MTP keys and existing non-MTP keys before mutating disk.
+    collisions = sorted(k for k in new_mtp_tensors if k in non_mtp_keys)
+    if collisions:
+        raise ValueError(f"new_mtp_tensors collide with non-MTP shard keys: {collisions[:8]}")
+
+    mtp_dest = root / "mtp.safetensors"
+    idx_path = root / "model.safetensors.index.json"
+    cfg_path = root / "config.json"
+    qcfg_path = root / "quantization_config.json"
+
+    bdir: Path | None = Path(backup_dir) if backup_dir is not None else None
+    backed_up_files: list[str] = []
+    created_files: list[str] = []
+    if bdir is not None:
+        bdir.mkdir(parents=True, exist_ok=True)
+        to_backup = list(affected_shards.keys())
+        for extra in (mtp_dest, idx_path, cfg_path, qcfg_path):
+            if extra.is_file() and extra not in to_backup:
+                to_backup.append(extra)
+        for src in to_backup:
+            _copy_file_atomic(src, bdir / src.name)
+            backed_up_files.append(src.name)
+        if not mtp_dest.is_file():
+            created_files.append(mtp_dest.name)
+        if not idx_path.is_file():
+            created_files.append(idx_path.name)
+        if not qcfg_path.is_file():
+            created_files.append(qcfg_path.name)
+        _atomic_write_json(
+            bdir / "mtp_backup_manifest.json",
+            {
+                "quant_dir": str(root),
+                "backed_up_files": sorted(backed_up_files),
+                "created_files": sorted(created_files),
+            },
+        )
+
+    stripped_keys_count = 0
+    rewritten_shards: list[str] = []
+    removed_shards: list[str] = []
+    for shard, old_keys in sorted(affected_shards.items(), key=lambda item: item[0].name):
+        old_set = set(old_keys)
+        stripped_keys_count += len(old_set)
+        if shard == mtp_dest:
+            # Replaced atomically below by the new mtp.safetensors.
+            continue
+        kept: dict[str, torch.Tensor] = {}
+        meta: dict[str, str] | None = None
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            raw_meta = f.metadata()
+            if raw_meta:
+                meta = {str(k): str(v) for k, v in raw_meta.items()}
+            for k in list(f.keys()):
+                if k not in old_set:
+                    kept[k] = f.get_tensor(k)
+        if kept:
+            _atomic_save_safetensors(shard, kept, metadata=meta)
+            rewritten_shards.append(shard.name)
+        else:
+            shard.unlink()
+            removed_shards.append(shard.name)
+
+    _atomic_save_safetensors(mtp_dest, new_mtp_tensors, metadata={"format": "pt"})
+
+    if cfg_path.is_file():
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        qblock = cfg_data.get("quantization_config")
+        if not isinstance(qblock, dict):
+            qblock = {}
+            cfg_data["quantization_config"] = qblock
+        qblock["mtp_bits"] = mtp_bits
+        _atomic_write_json(cfg_path, cfg_data)
+
+    qcfg_data = (
+        json.loads(qcfg_path.read_text(encoding="utf-8"))
+        if qcfg_path.is_file()
+        else {"quant_method": "exl3", "pack_llama_method": METHOD_ID}
+    )
+    qcfg_data["mtp_bits"] = mtp_bits
+    _atomic_write_json(qcfg_path, qcfg_data)
+
+    weight_map, total_size = _rebuild_safetensors_index(root)
+    assert_export_contract(root, topo=topo)
+
+    return {
+        "quant_dir": str(root),
+        "mtp_file": str(mtp_dest),
+        "mtp_bits": mtp_bits,
+        "new_tensor_count": len(new_mtp_tensors),
+        "stripped_old_keys": stripped_keys_count,
+        "rewritten_shards": rewritten_shards,
+        "removed_shards": removed_shards,
+        "total_keys": len(weight_map),
+        "total_size": total_size,
+        "backup_dir": str(bdir) if bdir is not None else None,
+    }
+
+
+def rollback_mtp_hot_patch(
+    quant_dir: Path | str,
+    backup_dir: Path | str,
+) -> dict[str, Any]:
+    """Restore shards, index, and configs backed up before hot_patch_mtp_tensors."""
+    root = Path(quant_dir)
+    bdir = Path(backup_dir)
+    if not bdir.is_dir():
+        raise FileNotFoundError(f"backup_dir not found: {bdir}")
+
+    manifest_path = bdir / "mtp_backup_manifest.json"
+    restored: list[str] = []
+    removed: list[str] = []
+
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        backed_up = [str(n) for n in manifest.get("backed_up_files", ())]
+        created = [str(n) for n in manifest.get("created_files", ())]
+    else:
+        backed_up = sorted(
+            p.name for p in bdir.iterdir() if p.is_file() and p.name != manifest_path.name
+        )
+        created = []
+
+    for name in backed_up:
+        src = bdir / name
+        if not src.is_file():
+            raise FileNotFoundError(f"missing backup file: {src}")
+        _copy_file_atomic(src, root / name)
+        restored.append(name)
+
+    for name in created:
+        if name in backed_up:
+            continue
+        target = root / name
+        if target.is_file():
+            target.unlink()
+            removed.append(name)
+
+    return {
+        "quant_dir": str(root),
+        "backup_dir": str(bdir),
+        "restored_files": restored,
+        "removed_files": removed,
+    }

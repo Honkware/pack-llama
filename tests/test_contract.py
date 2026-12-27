@@ -463,19 +463,25 @@ def test_read_safetensors_header_cap_and_polish_auto_policy(tmp_path: Path) -> N
 
     assert resolve_polish_auto_action(3.0, gpu_only_fits=True, stage5_mode="full") == (
         "full",
-        "auto_stage5_le_3bpw",
+        "auto_stage5_le_4.2bpw",
+    )
+    assert resolve_polish_auto_action(
+        3.0, gpu_only_fits=False, compressed_exl3_fits=True, stage5_mode="full"
+    ) == (
+        "full",
+        "auto_stage5_le_4.2bpw",
     )
     assert resolve_polish_auto_action(3.0, gpu_only_fits=False, stage5_mode="full") == (
         "ridge",
         "auto_ridge_vram_fallback",
     )
-    assert resolve_polish_auto_action(3.5, gpu_only_fits=True, stage5_mode="full") == (
+    assert resolve_polish_auto_action(4.4, gpu_only_fits=True, stage5_mode="full") == (
         "ridge",
-        "auto_ridge_lt_4bpw",
+        "auto_ridge_lt_4.6bpw",
     )
-    assert resolve_polish_auto_action(4.0, gpu_only_fits=True, stage5_mode="full") == (
+    assert resolve_polish_auto_action(4.6, gpu_only_fits=True, stage5_mode="full") == (
         "off",
-        "auto_off_ge_4bpw",
+        "auto_off_ge_4.6bpw",
     )
 
 
@@ -507,3 +513,124 @@ def test_stamp_provenance_schema_v2(tmp_path: Path) -> None:
     p2 = stamp_provenance(tmp_path, config=cfg_b)
     data2 = json.loads(p2.read_text(encoding="utf-8"))
     assert data2["config_digest"] == data1["config_digest"]
+
+
+def test_hot_patch_mtp_tensors_strips_multiple_shards_rebuilds_index_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    from pack_llama.contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
+    from pack_llama.traits import read_safetensors_header
+
+    qdir = tmp_path / "quant"
+    qdir.mkdir()
+    bdir = tmp_path / "backup"
+
+    shard1_tensors = {
+        "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "mtp.fc_hidden.weight": torch.full((16, 16), 1.0, dtype=torch.bfloat16),
+    }
+    shard2_tensors = {
+        "model.layers.0.self_attn.k_proj.trellis": torch.zeros((8, 4, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.k_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.k_proj.svh": torch.ones((64,), dtype=torch.float16),
+        "model.layers.0.self_attn.k_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.self_attn.v_proj.trellis": torch.zeros((8, 4, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.v_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.v_proj.svh": torch.ones((64,), dtype=torch.float16),
+        "model.layers.0.self_attn.v_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.mtp.legacy.weight": torch.zeros((8, 8), dtype=torch.bfloat16),
+        "model.dfly_layers.eh_proj.weight": torch.zeros((8, 8), dtype=torch.bfloat16),
+    }
+    shard3_mtp_only = {
+        "mtp.old_only.weight": torch.zeros((8, 8), dtype=torch.bfloat16),
+    }
+    save_file(shard1_tensors, str(qdir / "model-00001-of-00003.safetensors"))
+    save_file(shard2_tensors, str(qdir / "model-00002-of-00003.safetensors"))
+    save_file(shard3_mtp_only, str(qdir / "model-00003-of-00003.safetensors"))
+
+    cfg_orig = {
+        "model_type": "qwen4_exp",
+        "quantization_config": {"quant_method": "exl3", "mtp_bits": 3.0},
+    }
+    qcfg_orig = {
+        "quant_method": "exl3",
+        "pack_llama_method": METHOD_ID,
+        "mtp_bits": 3.0,
+    }
+    (qdir / "config.json").write_text(json.dumps(cfg_orig), encoding="utf-8")
+    (qdir / "quantization_config.json").write_text(json.dumps(qcfg_orig), encoding="utf-8")
+    orig_cfg_bytes = (qdir / "config.json").read_bytes()
+    orig_qcfg_bytes = (qdir / "quantization_config.json").read_bytes()
+
+    new_mtp = {
+        "mtp.fc_hidden.weight": torch.full((16, 16), 2.0, dtype=torch.bfloat16),
+        "mtp.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 128), dtype=torch.int16),
+        "mtp.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "mtp.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+        "mtp.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+    }
+    res = hot_patch_mtp_tensors(
+        qdir,
+        new_mtp,
+        mtp_bits="role_a8_s8_e2.5_3.0",
+        backup_dir=bdir,
+    )
+    assert res["stripped_old_keys"] == 4
+    assert res["removed_shards"] == ["model-00003-of-00003.safetensors"]
+    assert not (qdir / "model-00003-of-00003.safetensors").exists()
+    assert (qdir / "mtp.safetensors").is_file()
+
+    # Verify zero duplicate keys across all shards and exact index regeneration.
+    seen_keys: dict[str, str] = {}
+    expected_total_bytes = 0
+    for shard in sorted(qdir.glob("*.safetensors")):
+        hdr, _ = read_safetensors_header(shard)
+        for k, meta in hdr.items():
+            if k == "__metadata__":
+                continue
+            assert k not in seen_keys, f"duplicate key {k} in {shard.name} and {seen_keys[k]}"
+            seen_keys[k] = shard.name
+            start, end = meta["data_offsets"]
+            expected_total_bytes += int(end) - int(start)
+
+    assert "mtp.old_only.weight" not in seen_keys
+    assert "model.mtp.legacy.weight" not in seen_keys
+    assert "model.dfly_layers.eh_proj.weight" not in seen_keys
+    assert seen_keys["mtp.fc_hidden.weight"] == "mtp.safetensors"
+
+    idx = json.loads((qdir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert idx["weight_map"] == seen_keys
+    assert idx["metadata"]["total_size"] == expected_total_bytes
+
+    cfg_after = json.loads((qdir / "config.json").read_text(encoding="utf-8"))
+    qcfg_after = json.loads((qdir / "quantization_config.json").read_text(encoding="utf-8"))
+    assert cfg_after["quantization_config"]["mtp_bits"] == "role_a8_s8_e2.5_3.0"
+    assert qcfg_after["mtp_bits"] == "role_a8_s8_e2.5_3.0"
+    assert qcfg_after["pack_llama_method"] == METHOD_ID
+    assert_export_contract(qdir)
+
+    # Verify full rollback restores original shards and configs and deletes new mtp.safetensors.
+    rb = rollback_mtp_hot_patch(qdir, bdir)
+    assert "mtp.safetensors" in rb["removed_files"]
+    assert not (qdir / "mtp.safetensors").exists()
+    assert (qdir / "model-00003-of-00003.safetensors").is_file()
+    assert (qdir / "config.json").read_bytes() == orig_cfg_bytes
+    assert (qdir / "quantization_config.json").read_bytes() == orig_qcfg_bytes
+    s1_restored = load_file(str(qdir / "model-00001-of-00003.safetensors"))
+    assert torch.equal(s1_restored["mtp.fc_hidden.weight"], shard1_tensors["mtp.fc_hidden.weight"])
+
+
+def test_hot_patch_mtp_tensors_rejects_non_mtp_collision(tmp_path: Path) -> None:
+    from pack_llama.contract import hot_patch_mtp_tensors
+
+    qdir = _write_minimal_exl3_dir(tmp_path)
+    with pytest.raises(ValueError, match="collide with non-MTP"):
+        hot_patch_mtp_tensors(
+            qdir,
+            {"model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16)},
+            mtp_bits=8,
+        )
+    assert not (qdir / "mtp.safetensors").exists()

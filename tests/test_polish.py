@@ -35,21 +35,22 @@ def test_should_run_polish_auto_gate_and_hard_disable() -> None:
     assert should_run_polish(1.5) is True
     assert should_run_polish(2.5) is True
     assert should_run_polish(3.0) is True
-    assert should_run_polish(3.25) is False
-    assert should_run_polish(3.5) is False
-    assert should_run_polish(4.0) is False
+    assert should_run_polish(3.5) is True
+    assert should_run_polish(4.2) is True
+    assert should_run_polish(4.3) is False
+    assert should_run_polish(4.6) is False
     assert should_run_polish(6.0) is False
 
-    # 3.0 < bpw < 4.0 with force=True emits a warning and allows opt-in.
+    # 4.2 < bpw < 4.6 with force=True emits a warning and allows opt-in.
     with warnings.catch_warnings(record=True) as w_mid:
         warnings.simplefilter("always")
-        assert should_run_polish(3.5, force=True) is True
+        assert should_run_polish(4.4, force=True) is True
         assert len(w_mid) == 1
 
-    # bpw >= 4.0 is hard-disabled even with force=True.
+    # bpw >= 4.6 is hard-disabled even with force=True.
     with warnings.catch_warnings(record=True) as w_hi:
         warnings.simplefilter("always")
-        assert should_run_polish(4.0, force=True) is False
+        assert should_run_polish(4.6, force=True) is False
         assert should_run_polish(5.0, force=True) is False
         assert len(w_hi) == 2
 

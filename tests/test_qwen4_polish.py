@@ -1,0 +1,697 @@
+"""Unit tests for Qwen4/Qwen4Exp compressed-EXL3 polish, specs thresholds, and dual safety gates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import save_file
+
+from pack_llama.polish import (
+    Qwen4DenseMLP,
+    Qwen4GatedResidual,
+    Qwen4GDNLayer,
+    Qwen4MoEMLP,
+    Qwen4PLELayer,
+    Qwen4QSAAttentionLayer,
+    Qwen4QSAIndexerLite,
+    _check_gdn_long_context_batches,
+    _CompressedEXL3Linear,
+    _is_gdn_dense_architecture,
+    _load_teacher_cache,
+    _save_teacher_cache,
+    chunk_gated_delta_rule_differentiable,
+    evaluate_engine_gate,
+    evaluate_step0_parity,
+    is_qwen4_architecture,
+    parse_qwen4_config,
+    resolve_teacher_cache_path,
+    run_exl3_torch_polish,
+    run_qwen4_exl3_polish,
+)
+from pack_llama.polish.qwen4_polish import _build_rope_tables
+from pack_llama.specs import (
+    POLISH_AUTO_MAX_BPW,
+    POLISH_HARD_DISABLE_BPW,
+    resolve_polish_auto_action,
+)
+
+
+def _sequential_gdn_oracle(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact token-by-token gated delta rule oracle matching exllamav3 gated_delta_rule.py."""
+    qf = q.float()
+    kf = k.float()
+    vf = v.float()
+    gf = g.float()
+    bf = beta.float()
+    qf = qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6)
+    kf = kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)
+    bsz, seq_len, hk, kd = qf.shape
+    hv = vf.shape[2]
+    vd = vf.shape[3]
+    if hv != hk:
+        rep = hv // hk
+        qf = qf.repeat_interleave(rep, dim=2)
+        kf = kf.repeat_interleave(rep, dim=2)
+    scale = kd**-0.5
+    state = torch.zeros((bsz, hv, kd, vd), dtype=torch.float32, device=q.device)
+    outs: list[torch.Tensor] = []
+    for t in range(seq_len):
+        gt = gf[:, t].exp().unsqueeze(-1)
+        bt = bf[:, t].unsqueeze(-1)
+        kt = kf[:, t]
+        qt = qf[:, t]
+        vt = vf[:, t]
+        kv_mem = (state * kt.unsqueeze(-1)).sum(dim=-2)
+        v_adj = vt - kv_mem * gt
+        upd = kt.unsqueeze(-1) * (v_adj * bt).unsqueeze(-2)
+        state = state * gt.unsqueeze(-1) + upd
+        outs.append((state * qt.unsqueeze(-1)).sum(dim=-2) * scale)
+    return torch.stack(outs, dim=1), state
+
+
+def _write_tiny_qwen4_ckpt(root: Path, *, seed: int = 7) -> dict[str, Any]:
+    """Create a tiny 2-layer (1 GDN + 1 QSA) Qwen4 MoE safetensors checkpoint for CPU tests."""
+    torch.manual_seed(seed)
+    root.mkdir(parents=True, exist_ok=True)
+    d = 16
+    vocab = 32
+    hc = 4
+    rank = 8
+    hq, hkv, dh = 2, 1, 8
+    hk_gdn, hv_gdn, dk_gdn, dv_gdn = 2, 4, 4, 4
+    conv_k = 3
+    n_exp, top_k, i_exp = 4, 2, 8
+
+    cfg = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "hidden_size": d,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "head_dim": dh,
+            "num_attention_heads": hq,
+            "num_key_value_heads": hkv,
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 1.0,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 4,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 2,
+            "linear_conv_kernel_dim": conv_k,
+            "linear_num_key_heads": hk_gdn,
+            "linear_num_value_heads": hv_gdn,
+            "linear_key_head_dim": dk_gdn,
+            "linear_value_head_dim": dv_gdn,
+            "output_gate_type": "silu",
+            "num_experts": n_exp,
+            "num_experts_per_tok": top_k,
+            "moe_intermediate_size": i_exp,
+            "shared_expert_intermediate_size": i_exp,
+            "ple_layer_ids": [],
+        },
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    p = "model.language_model"
+    tensors: dict[str, torch.Tensor] = {
+        f"{p}.embed_tokens.weight": torch.randn((vocab, d), dtype=torch.float16) * 0.1,
+        "lm_head.weight": torch.randn((vocab, d), dtype=torch.float16) * 0.1,
+    }
+
+    def _add_hc(key: str, use_combine: bool) -> None:
+        tensors[f"{key}.hc_norm.weight"] = torch.zeros((hc, d), dtype=torch.bfloat16)
+        tensors[f"{key}.input_mix_weight_down.weight"] = (
+            torch.randn((rank, hc * d), dtype=torch.float16) * 0.05
+        )
+        tensors[f"{key}.input_mix_weight_up.weight"] = (
+            torch.randn((hc * d, rank), dtype=torch.float16) * 0.05
+        )
+        if use_combine:
+            tensors[f"{key}.block_inject_weight.weight"] = (
+                torch.randn((hc, hc * d), dtype=torch.float16) * 0.05
+            )
+
+    def _add_lin(key: str, in_d: int, out_d: int) -> None:
+        tensors[f"{key}.weight"] = torch.randn((out_d, in_d), dtype=torch.float16) * 0.05
+
+    for li, lt in enumerate(["linear_attention", "indexed_attention"]):
+        lk = f"{p}.layers.{li}"
+        _add_hc(f"{lk}.attn_hyper_connection", True)
+        _add_hc(f"{lk}.mlp_hyper_connection", True)
+        if lt == "linear_attention":
+            ak = f"{lk}.linear_attn"
+            qkv_d = 2 * hk_gdn * dk_gdn + hv_gdn * dv_gdn
+            _add_lin(f"{ak}.in_proj_qkv", d, qkv_d)
+            _add_lin(f"{ak}.in_proj_z", d, hv_gdn * dv_gdn)
+            _add_lin(f"{ak}.in_proj_b", d, hv_gdn)
+            _add_lin(f"{ak}.in_proj_a", d, hv_gdn)
+            _add_lin(f"{ak}.out_proj", hv_gdn * dv_gdn, d)
+            tensors[f"{ak}.conv1d.weight"] = (
+                torch.randn((qkv_d, 1, conv_k), dtype=torch.float16) * 0.1
+            )
+            tensors[f"{ak}.A_log"] = torch.full((hv_gdn,), -1.0, dtype=torch.float32)
+            tensors[f"{ak}.dt_bias"] = torch.zeros((hv_gdn,), dtype=torch.bfloat16)
+            tensors[f"{ak}.norm.weight"] = torch.ones((dv_gdn,), dtype=torch.bfloat16)
+        else:
+            ak = f"{lk}.self_attn"
+            _add_lin(f"{ak}.q_proj", d, hq * 2 * dh)
+            _add_lin(f"{ak}.k_proj", d, hkv * dh)
+            _add_lin(f"{ak}.v_proj", d, hkv * dh)
+            _add_lin(f"{ak}.o_proj", hq * dh, d)
+            tensors[f"{ak}.q_norm.weight"] = torch.zeros((dh,), dtype=torch.bfloat16)
+            tensors[f"{ak}.k_norm.weight"] = torch.zeros((dh,), dtype=torch.bfloat16)
+            idx_k = f"{ak}.indexer"
+            _add_lin(f"{idx_k}.index_qk_proj", d, (2 + 1) * 4)
+            tensors[f"{idx_k}.q_layernorm.weight"] = torch.zeros((4,), dtype=torch.bfloat16)
+            tensors[f"{idx_k}.k_layernorm.weight"] = torch.zeros((4,), dtype=torch.bfloat16)
+
+        mk = f"{lk}.mlp"
+        tensors[f"{mk}.gate.weight"] = torch.randn((n_exp, d), dtype=torch.float16) * 0.1
+        tensors[f"{mk}.shared_expert_gate.weight"] = torch.randn((1, d), dtype=torch.float16) * 0.1
+        for e in range(n_exp):
+            _add_lin(f"{mk}.experts.{e}.gate_proj", d, i_exp)
+            _add_lin(f"{mk}.experts.{e}.up_proj", d, i_exp)
+            _add_lin(f"{mk}.experts.{e}.down_proj", i_exp, d)
+        _add_lin(f"{mk}.shared_expert.gate_proj", d, i_exp)
+        _add_lin(f"{mk}.shared_expert.up_proj", d, i_exp)
+        _add_lin(f"{mk}.shared_expert.down_proj", i_exp, d)
+
+    _add_hc(f"{p}.hyper_connection_mixer", False)
+    save_file(tensors, str(root / "model.safetensors"))
+    return cfg
+
+
+def test_specs_polish_thresholds_and_compressed_exl3_fits() -> None:
+    assert POLISH_AUTO_MAX_BPW == 4.2
+    assert POLISH_HARD_DISABLE_BPW == 4.6
+    assert resolve_polish_auto_action(4.2, gpu_only_fits=True, stage5_mode="full") == (
+        "full",
+        "auto_stage5_le_4.2bpw",
+    )
+    assert resolve_polish_auto_action(
+        4.0, gpu_only_fits=False, compressed_exl3_fits=True, stage5_mode="fast"
+    ) == (
+        "fast",
+        "auto_stage5_le_4.2bpw",
+    )
+    assert resolve_polish_auto_action(
+        4.0, gpu_only_fits=False, compressed_exl3_fits=False, stage5_mode="fast"
+    ) == (
+        "ridge",
+        "auto_ridge_vram_fallback",
+    )
+    assert resolve_polish_auto_action(4.4, gpu_only_fits=True, stage5_mode="full") == (
+        "ridge",
+        "auto_ridge_lt_4.6bpw",
+    )
+    assert resolve_polish_auto_action(4.6, gpu_only_fits=True, stage5_mode="full") == (
+        "off",
+        "auto_off_ge_4.6bpw",
+    )
+
+
+def test_is_qwen4_architecture_and_parse_config(tmp_path: Path) -> None:
+    q4 = tmp_path / "q4"
+    q4.mkdir()
+    (q4 / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": {
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "indexed_attention",
+                    ],
+                    "num_experts": 256,
+                    "ple_layer_ids": [2],
+                    "indexer_budget": 2048,
+                    "indexer_compress_ratio": 4,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_qwen4_architecture(q4) is True
+    cfg = parse_qwen4_config(json.loads((q4 / "config.json").read_text(encoding="utf-8")))
+    assert cfg.layer_types[-1] == "full_attention"
+    assert cfg.sparse_threshold == 2051
+    assert cfg.ple_layer_ids == (2,)
+    assert cfg.use_moe is True
+
+    other = tmp_path / "llama"
+    other.mkdir()
+    (other / "config.json").write_text(
+        json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}),
+        encoding="utf-8",
+    )
+    assert is_qwen4_architecture(other) is False
+
+
+def test_qwen4_compressed_linear_svh_relative_ste_and_frozen_suh() -> None:
+    torch.manual_seed(0)
+    w_rot = torch.randn((128, 128), dtype=torch.float32) * 0.05
+    suh = torch.ones((128,), dtype=torch.float32)
+    svh = torch.linspace(0.5, 1.5, 128, dtype=torch.float32)
+    layer = _CompressedEXL3Linear(w_rot, svh, suh, train_suh=False, train_bias=False)
+    x = torch.randn((2, 4, 128), dtype=torch.float32, requires_grad=True)
+    y = layer(x)
+    loss = y.pow(2).mean()
+    loss.backward()
+    assert layer.suh_delta is None
+    assert layer.svh_delta.grad is not None
+    assert torch.isfinite(layer.svh_delta.grad).all()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_qwen4_gated_residual_exact_math() -> None:
+    torch.manual_seed(1)
+    h, d, r = 4, 8, 6
+    norm_w = torch.randn((h, d)) * 0.1
+    down_w = torch.randn((r, h * d)) * 0.1
+    up_w = torch.randn((h * d, r)) * 0.1
+    inject_w = torch.randn((h, h * d)) * 0.1
+    hc = Qwen4GatedResidual(h, d, 1e-6, norm_w, down_w, up_w, inject_w, use_combine=True)
+    streams = torch.randn((2, 5, h, d), requires_grad=True)
+
+    # Exact reference from exllamav3 hyperconnections.py:670-682, 920-935.
+    x = streams.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * (1.0 + norm_w)
+    flat = normed.flatten(-2)
+    t = F.silu(F.linear(flat, down_w) / float(h))
+    w = torch.sigmoid(F.linear(t, up_w))
+    ref_mixed = (w.unflatten(-1, (h, d)) * normed).mean(dim=-2)
+    ref_post = 2.0 * torch.sigmoid(F.linear(flat, inject_w) / float(h))
+
+    post, mixed = hc.mix(streams)
+    assert post is not None
+    assert torch.allclose(mixed, ref_mixed, atol=1e-5)
+    assert torch.allclose(post, ref_post, atol=1e-5)
+
+    y_sub = torch.randn((2, 5, d))
+    out = hc.apply(streams, y_sub, post)
+    ref_out = x + ref_post.unsqueeze(-1) * y_sub.unsqueeze(-2)
+    assert torch.allclose(out, ref_out, atol=1e-5)
+
+    out.pow(2).sum().backward()
+    assert hc.norm_w.grad is not None and torch.isfinite(hc.norm_w.grad).all()
+    assert not hc.down_w.requires_grad
+    assert not hc.up_w.requires_grad
+    assert hc.inject_w is not None and not hc.inject_w.requires_grad
+
+
+def test_qwen4_ple_layer_signed_sqrt_and_dilated_conv() -> None:
+    torch.manual_seed(2)
+    h, d, ple_d, k_sz, dil = 4, 8, 12, 4, 3
+    key_proj = nn.Linear(ple_d, h * d, bias=False)
+    val_proj = nn.Linear(ple_d, d, bias=False)
+    ple = Qwen4PLELayer(
+        h,
+        d,
+        1e-6,
+        dil,
+        key_proj,
+        val_proj,
+        torch.zeros((h, d)),
+        torch.zeros((h, d)),
+        torch.zeros((h, d)),
+        torch.randn((h * d, 1, k_sz)) * 0.05,
+    )
+    streams = torch.randn((1, 10, h, d), requires_grad=True)
+    emb = torch.randn((1, 10, ple_d))
+    out, conv_stream = ple.forward_streams(streams, emb)
+    assert out.shape == streams.shape
+    assert conv_stream.shape == (1, h * d, (k_sz - 1) * dil + 10)
+    out.sum().backward()
+    assert key_proj.weight.grad is not None and torch.isfinite(key_proj.weight.grad).all()
+    assert val_proj.weight.grad is not None and torch.isfinite(val_proj.weight.grad).all()
+    assert ple.norm_conv_w.grad is not None
+
+
+def test_qwen4_gdn_chunk_matches_recurrent_oracle_and_backward() -> None:
+    torch.manual_seed(3)
+    bsz, seq_len, hk, hv, kd, vd = 2, 19, 2, 4, 8, 6
+    q = torch.randn((bsz, seq_len, hk, kd), requires_grad=True)
+    k = torch.randn((bsz, seq_len, hk, kd), requires_grad=True)
+    v = torch.randn((bsz, seq_len, hv, vd), requires_grad=True)
+    g = -F.softplus(torch.randn((bsz, seq_len, hv))) * 0.5
+    g.requires_grad_(True)
+    beta = torch.sigmoid(torch.randn((bsz, seq_len, hv))).requires_grad_(True)
+
+    o_chunk, s_chunk = chunk_gated_delta_rule_differentiable(q, k, v, g, beta, chunk_size=8)
+    o_ref, s_ref = _sequential_gdn_oracle(
+        q.detach(), k.detach(), v.detach(), g.detach(), beta.detach()
+    )
+    assert torch.allclose(o_chunk, o_ref, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(s_chunk, s_ref, atol=1e-4, rtol=1e-4)
+
+    o_chunk.pow(2).sum().backward()
+    for t in (q, k, v, g, beta):
+        assert t.grad is not None and torch.isfinite(t.grad).all()
+
+    d = 16
+    gdn = Qwen4GDNLayer(
+        hk,
+        hv,
+        kd,
+        vd,
+        1e-6,
+        nn.Linear(d, 2 * hk * kd + hv * vd, bias=False),
+        nn.Linear(d, hv * vd, bias=False),
+        nn.Linear(d, hv, bias=False),
+        nn.Linear(d, hv, bias=False),
+        nn.Linear(hv * vd, d, bias=False),
+        torch.randn((2 * hk * kd + hv * vd, 1, 3)) * 0.05,
+        torch.full((hv,), -1.0),
+        torch.zeros((hv,)),
+        torch.ones((vd,)),
+        chunk_size=8,
+    )
+    x = torch.randn((1, 12, d), requires_grad=True)
+    y = gdn(x)
+    assert y.shape == x.shape
+    y.pow(2).mean().backward()
+    assert gdn.norm_w.grad is not None and torch.isfinite(gdn.norm_w.grad).all()
+
+
+def test_qwen4_qsa_attention_dense_and_sparse_mask() -> None:
+    torch.manual_seed(4)
+    d, hq, hkv, dh = 16, 4, 2, 8
+    idx_proj = nn.Linear(d, (2 + 1) * 4, bias=False)
+    indexer = Qwen4QSAIndexerLite(
+        n_heads=2,
+        head_dim=4,
+        token_budget=8,
+        compress_ratio=2,
+        rms_eps=1e-6,
+        index_qk_proj=idx_proj,
+        q_norm_w=torch.zeros((4,)),
+        k_norm_w=torch.zeros((4,)),
+    )
+    attn = Qwen4QSAAttentionLayer(
+        hq,
+        hkv,
+        dh,
+        1e-6,
+        nn.Linear(d, hq * 2 * dh, bias=False),
+        nn.Linear(d, hkv * dh, bias=False),
+        nn.Linear(d, hkv * dh, bias=False),
+        nn.Linear(hq * dh, d, bias=False),
+        torch.zeros((dh,)),
+        torch.zeros((dh,)),
+        qsa_indexer=indexer,
+        sparse_threshold=indexer.sparse_threshold,
+    )
+    cos_s, sin_s = _build_rope_tables(6, dh, 10000.0, torch.device("cpu"))
+    x_short = torch.randn((1, 6, d), requires_grad=True)
+    y_short = attn(x_short, cos=cos_s, sin=sin_s)
+    assert attn.last_used_sparse is False
+    y_short.pow(2).mean().backward()
+    assert attn.q_norm_w.grad is not None
+
+    cos_l, sin_l = _build_rope_tables(12, dh, 10000.0, torch.device("cpu"))
+    x_long = torch.randn((1, 12, d), requires_grad=True)
+    mask = indexer.compute_token_mask(x_long, cos_l, sin_l)
+    assert mask.shape == (1, 1, 12, 12)
+    assert mask.dtype == torch.bool
+    # Strictly causal: upper triangle must be False.
+    assert not mask[0, 0].triu(diagonal=1).any()
+    y_long = attn(x_long, cos=cos_l, sin=sin_l)
+    assert attn.last_used_sparse is True
+    assert y_long.shape == x_long.shape
+    y_long.pow(2).mean().backward()
+    assert idx_proj.weight.grad is None
+
+
+def test_qwen4_moe_sparse_active_expert_dispatch() -> None:
+    torch.manual_seed(5)
+    d, i_exp, n_exp = 8, 6, 4
+    # Force every token to pick experts 0 and 2 ONLY.
+    router_w = torch.zeros((n_exp, d))
+    router_w[0, :] = 10.0
+    router_w[2, :] = 9.0
+    router_w[1, :] = -10.0
+    router_w[3, :] = -10.0
+    calls = [0] * n_exp
+
+    class _CountingLinear(nn.Linear):
+        def __init__(self, e_id: int, in_f: int, out_f: int) -> None:
+            super().__init__(in_f, out_f, bias=False)
+            self._e_id = e_id
+
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            calls[self._e_id] += 1
+            return super().forward(inp)
+
+    experts = [
+        Qwen4DenseMLP(
+            _CountingLinear(e, d, i_exp),
+            nn.Linear(d, i_exp, bias=False),
+            nn.Linear(i_exp, d, bias=False),
+        )
+        for e in range(n_exp)
+    ]
+    shared = Qwen4DenseMLP(
+        nn.Linear(d, i_exp, bias=False),
+        nn.Linear(d, i_exp, bias=False),
+        nn.Linear(i_exp, d, bias=False),
+    )
+    moe = Qwen4MoEMLP(
+        router_w=router_w,
+        top_k=2,
+        experts=experts,
+        shared_expert=shared,
+        shared_expert_gate_w=torch.randn((1, d)),
+    )
+    x = torch.ones((2, 3, d), requires_grad=True)
+    y = moe(x)
+    assert moe.last_active_experts == 2
+    assert calls[0] == 1 and calls[2] == 1
+    assert calls[1] == 0 and calls[3] == 0
+    y.pow(2).sum().backward()
+    assert experts[0].gate_proj.weight.grad is not None
+    assert experts[1].gate_proj.weight.grad is None
+    assert experts[3].gate_proj.weight.grad is None
+
+
+def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> None:
+    ok_p, rel = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.001, 2.0]))
+    assert ok_p is True and rel < 1e-2
+    bad_p, _ = evaluate_step0_parity(torch.tensor([1.0, 2.0]), torch.tensor([1.1, 2.0]))
+    assert bad_p is False
+
+    acc, _ = evaluate_engine_gate(1.0, 2.0, 0.997, 2.03)
+    assert acc is True
+    rej_kl, _ = evaluate_engine_gate(1.0, 2.0, 0.9985, 2.0)
+    assert rej_kl is False
+    rej_p99, _ = evaluate_engine_gate(1.0, 2.0, 0.95, 2.05)
+    assert rej_p99 is False
+
+    ckpt = tmp_path / "qwen4_ckpt"
+    _write_tiny_qwen4_ckpt(ckpt)
+    shard_path = ckpt / "model.safetensors"
+    orig_bytes = shard_path.read_bytes()
+
+    cache_path = tmp_path / "qwen4_teacher_pre_head.safetensors"
+    train_b = [torch.randint(0, 32, (1, 6))]
+    val_b = [torch.randint(0, 32, (1, 6))]
+    _save_teacher_cache(
+        cache_path,
+        torch.randn((32, 16), dtype=torch.float16),
+        [torch.randn((1, 6, 16), dtype=torch.float16)],
+        [torch.randn((1, 6, 16), dtype=torch.float16)],
+    )
+    assert resolve_teacher_cache_path(ckpt) == cache_path
+    assert _load_teacher_cache(cache_path, 1, 1) is not None
+
+    # 1. Step-0 parity failure aborts cleanly without touching shard bytes.
+    res_abort = run_qwen4_exl3_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=train_b,
+        val_batches=val_b,
+        steps=2,
+        grad_accum=1,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        multi_gpu=False,
+        exl3_hidden_fn=lambda _d, _b, _dev: ([torch.full((1, 6, 16), 99.0)], None),
+    )
+    assert res_abort["applied"] is False
+    assert "step0_parity_failed" in res_abort["reason"]
+    assert shard_path.read_bytes() == orig_bytes
+
+    # 2. Post-polish engine gate rejection restores exact original bytes.
+    t_val_vec = torch.randn((1, 6, 16))
+    _save_teacher_cache(
+        cache_path,
+        torch.randn((32, 16), dtype=torch.float16),
+        [torch.randn((1, 6, 16), dtype=torch.float16)],
+        [t_val_vec.to(torch.float16)],
+    )
+    call_count = {"n": 0}
+
+    # Grab exact runner output on val_b[0] by doing a quick parity-free capture via exception hook.
+    def _mock_engine_reject(
+        _d: Path, _b: Any, _dev: torch.device
+    ) -> tuple[list[torch.Tensor], None]:
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return [t_val_vec.clone()], None
+        return [t_val_vec + 10.0], None
+
+    res_reject = run_qwen4_exl3_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=train_b,
+        val_batches=val_b,
+        steps=2,
+        grad_accum=1,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        multi_gpu=False,
+        parity_max_rel_err=100.0,
+        exl3_hidden_fn=_mock_engine_reject,
+    )
+    assert res_reject["applied"] is True
+    assert res_reject["accepted"] is False
+    assert res_reject["rolled_back"] is True
+    assert shard_path.read_bytes() == orig_bytes
+
+    # 3. Post-polish engine gate acceptance persists updated shard bytes.
+    call_count_acc = {"n": 0}
+
+    def _mock_engine_accept(
+        _d: Path, _b: Any, _dev: torch.device
+    ) -> tuple[list[torch.Tensor], None]:
+        call_count_acc["n"] += 1
+        if call_count_acc["n"] == 1:
+            return [t_val_vec + 2.0], None
+        return [t_val_vec.clone()], None
+
+    res_accept = run_qwen4_exl3_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=train_b,
+        val_batches=val_b,
+        steps=2,
+        grad_accum=1,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        multi_gpu=False,
+        parity_max_rel_err=100.0,
+        exl3_hidden_fn=_mock_engine_accept,
+    )
+    assert res_accept["applied"] is True
+    assert res_accept["accepted"] is True
+    assert res_accept["rolled_back"] is False
+    assert res_accept["patched_keys"] > 0
+
+    # 4. Stage 5 dispatcher routes Qwen4* checkpoints directly to run_qwen4_exl3_polish.
+    import pack_llama.polish.qwen4_polish as q4_mod
+
+    dispatched: dict[str, Any] = {}
+    orig_fn = q4_mod.run_qwen4_exl3_polish
+
+    def _spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        dispatched["called"] = True
+        dispatched["teacher_cache_path"] = kwargs.get("teacher_cache_path")
+        return {"applied": False, "accepted": False, "reason": "spy"}
+
+    q4_mod.run_qwen4_exl3_polish = _spy  # type: ignore[assignment]
+    try:
+        res_disp = run_exl3_torch_polish(
+            ckpt,
+            ckpt,
+            bits=3.5,
+            train_batches=train_b,
+            val_batches=val_b,
+            steps=1,
+            grad_accum=1,
+            teacher_cache_path=cache_path,
+            device="cpu",
+        )
+    finally:
+        q4_mod.run_qwen4_exl3_polish = orig_fn  # type: ignore[assignment]
+    assert dispatched.get("called") is True
+    assert dispatched.get("teacher_cache_path") == cache_path
+    assert res_disp["reason"] == "spy"
+
+
+def test_stage5_gdn_dense_long_context_guard(tmp_path: Path) -> None:
+    gdn_dir = tmp_path / "gdn_dense"
+    gdn_dir.mkdir()
+    (gdn_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen3_5ForCausalLM"],
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_num_key_heads": 16,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _is_gdn_dense_architecture(gdn_dir) is True
+    ok_short, m_short = _check_gdn_long_context_batches([torch.zeros((1, 512))])
+    assert ok_short is False and m_short == 512
+    ok_long, m_long = _check_gdn_long_context_batches([torch.zeros((1, 2048))])
+    assert ok_long is True and m_long == 2048
+
+    res = run_exl3_torch_polish(
+        gdn_dir,
+        gdn_dir,
+        bits=3.5,
+        train_batches=[torch.zeros((1, 512), dtype=torch.long)],
+        val_batches=[torch.zeros((1, 512), dtype=torch.long)],
+        device="cpu",
+    )
+    assert res["applied"] is False
+    assert "gdn_dense_long_ctx_guard" in res["reason"]
+
+
+@pytest.mark.gpu
+def test_qwen4_polish_gpu_parity() -> None:
+    import os
+
+    ckpt_dir = os.environ.get("PACK_LLAMA_QWEN4_TEST_DIR", "").strip()
+    if not torch.cuda.is_available() or not ckpt_dir:
+        pytest.skip(
+            "requires CUDA and PACK_LLAMA_QWEN4_TEST_DIR pointing to a Qwen4 EXL3 checkpoint"
+        )
+    ckpt = Path(ckpt_dir)
+    assert is_qwen4_architecture(ckpt)
+    val_ids = torch.randint(0, 1000, (1, 128), dtype=torch.long)
+    res = run_qwen4_exl3_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=[val_ids],
+        val_batches=[val_ids],
+        steps=1,
+        grad_accum=1,
+        parity_max_rel_err=1e-2,
+    )
+    assert res.get("step0_rel_err", float("inf")) < 1e-2

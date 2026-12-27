@@ -340,6 +340,27 @@ def _cmd_draft(args: argparse.Namespace) -> int:
 def _cmd_mtp(args: argparse.Namespace) -> int:
     from .mtp_opt import MtpQuantConfig, run_mtp_job
 
+    def _run_qwen4_mtp(mcfg: MtpQuantConfig, *, log_fn: Any = print) -> dict[str, Any]:
+        from .draft.qwen4_mtp_quant import Qwen4MTPQuantConfig, quantize_qwen4_mtp
+
+        if mcfg.target_quant_dir is None:
+            raise ValueError("Qwen4Exp MTP requires --target-quant")
+        qcfg = Qwen4MTPQuantConfig(
+            bf16_dir=mcfg.model_dir,
+            target_quant_dir=mcfg.target_quant_dir,
+            work_dir=mcfg.work_dir,
+            out_file=mcfg.out_file,
+            distilled_mtp=mcfg.distilled_mtp,
+            distill_hsm=mcfg.distill_hsm,
+            polish_svh=mcfg.polish_svh,
+            svh_ridge_alpha=mcfg.svh_ridge_alpha,
+            svh_clamp=mcfg.svh_clamp,
+            hot_patch=mcfg.hot_patch,
+            ab_max_new_tokens=mcfg.max_new_tokens,
+            dry_run=mcfg.dry_run,
+        )
+        return quantize_qwen4_mtp(qcfg, log_fn=log_fn)
+
     cfg = MtpQuantConfig(
         model_dir=Path(args.model),
         work_dir=Path(args.work_dir),
@@ -349,10 +370,14 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
         max_k=int(args.max_k),
         max_new_tokens=int(args.max_new_tokens),
         polish_svh=not bool(args.no_polish),
+        target_quant_dir=Path(args.target_quant) if args.target_quant else None,
+        distill_hsm=bool(args.distill_hsm),
+        distilled_mtp=Path(args.distilled_mtp) if args.distilled_mtp else None,
+        hot_patch=bool(args.hot_patch),
         dry_run=bool(args.dry_run),
     )
     try:
-        summary = run_mtp_job(cfg)
+        summary = run_mtp_job(cfg, qwen4_handler=_run_qwen4_mtp)
     except ValueError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
@@ -987,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mtp = sub.add_parser(
         "mtp",
-        help="Calibrate, allocate, and .svh-polish an embedded DFly2/DFly2-LC MTP drafter (exllamav3 >= 1.7.6)",
+        help="Calibrate, distill, quantize, and polish an embedded MTP drafter (Qwen4Exp, DFly2/DFly2-LC, standard)",
     )
     mtp.add_argument(
         "-i",
@@ -995,7 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--in-dir",
         dest="model",
         required=True,
-        help="Model directory containing DFly MTP weights",
+        help="Model directory containing BF16/FP16 MTP weights",
     )
     mtp.add_argument(
         "-w",
@@ -1010,6 +1035,30 @@ def build_parser() -> argparse.ArgumentParser:
         dest="out_file",
         required=True,
         help="Output quantized mtp.safetensors path",
+    )
+    mtp.add_argument(
+        "--target-quant",
+        dest="target_quant",
+        default=None,
+        help="Quantized target EXL3 checkpoint dir for target-coupled Qwen4Exp MTP distillation/quant/hot-patch",
+    )
+    mtp.add_argument(
+        "--distill-hsm",
+        dest="distill_hsm",
+        action="store_true",
+        help="Run decoupled 2-GPU D=3 HSM distillation before quantizing Qwen4Exp MTP",
+    )
+    mtp.add_argument(
+        "--distilled-mtp",
+        dest="distilled_mtp",
+        default=None,
+        help="Path to pre-distilled BF16 mtp.safetensors for Qwen4Exp MTP quantization",
+    )
+    mtp.add_argument(
+        "--hot-patch",
+        dest="hot_patch",
+        action="store_true",
+        help="Hot-patch quantized mtp.safetensors into --target-quant with A/B gate and rollback",
     )
     mtp.add_argument(
         "-b",
