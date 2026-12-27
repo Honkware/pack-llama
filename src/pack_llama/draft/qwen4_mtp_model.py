@@ -528,6 +528,7 @@ class Qwen4ExpMTPModel(nn.Module):
         p_mix: float = 0.5,
         position_ids: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        use_checkpoint: bool = False,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Run D-step Hidden-State Mixing (HSM) rollout with right-shifted self-feedback.
 
@@ -573,9 +574,18 @@ class Qwen4ExpMTPModel(nn.Module):
                         ).to(torch.float32)
                     cur_stack = mask * shifted_pred + (1.0 - mask) * target_hc_stack.float()
 
-            stack_out, collapsed = self.forward_stack(
-                cur_stack, token_emb, position_ids=position_ids
-            )
+            if use_checkpoint and torch.is_grad_enabled():
+                stack_out, collapsed = torch.utils.checkpoint.checkpoint(
+                    self.forward_stack,
+                    cur_stack,
+                    token_emb,
+                    position_ids,
+                    use_reentrant=False,
+                )
+            else:
+                stack_out, collapsed = self.forward_stack(
+                    cur_stack, token_emb, position_ids=position_ids
+                )
             outputs.append((stack_out, collapsed))
             cur_stack = stack_out
 

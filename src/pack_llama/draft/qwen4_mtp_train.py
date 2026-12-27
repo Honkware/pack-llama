@@ -352,10 +352,17 @@ def build_param_groups(
     return groups
 
 
-def snapshot_initial_params(model: Qwen4ExpMTPModel) -> dict[str, torch.Tensor]:
-    """Keep FP32 copy of trainable weights for nonzero-grad masked L2 anchoring."""
+def snapshot_initial_params(
+    model: Qwen4ExpMTPModel,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> dict[str, torch.Tensor]:
+    """Keep a copy of trainable weights for nonzero-grad masked L2 anchoring."""
     return {
-        name: param.detach().clone().float()
+        name: param.detach()
+        .to(device=device if device is not None else param.device, dtype=dtype)
+        .clone()
         for name, param in model.named_parameters()
         if param.requires_grad
     }
@@ -705,7 +712,7 @@ def distill_qwen4_mtp_hsm(
     if unexpected:
         log_fn(f"[qwen4_mtp_train] ignored {len(unexpected)} unexpected mtp.* keys")
 
-    init_params = snapshot_initial_params(student)
+    init_params = snapshot_initial_params(student, device=torch.device("cpu"), dtype=torch.bfloat16)
     param_groups = build_param_groups(
         student,
         lr_dense=dcfg.lr_dense,
@@ -768,6 +775,7 @@ def distill_qwen4_mtp_hsm(
                         depths=dcfg.depths,
                         p_mix=p_mix,
                         generator=gen_rng,
+                        use_checkpoint=True,
                     )
                     loss = hc_stack.new_zeros((), dtype=torch.float32)
                     for d_idx, (_stack_out, collapsed) in enumerate(hsm_outs):

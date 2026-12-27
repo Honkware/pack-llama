@@ -149,6 +149,23 @@ def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
     assert model.layers[0].mlp.expert_down_weight.grad is not None
     assert model.layers[0].self_attn.indexer.index_qk_proj.weight.grad is None
 
+    # Per-depth checkpointing must match uncheckpointed outputs and gradients.
+    model.zero_grad(set_to_none=True)
+    outs_det = model.forward_hsm_depths(
+        hc_stack, tok_emb, depths=3, p_mix=1.0, use_checkpoint=False
+    )
+    sum(y.pow(2).mean() for _, y in outs_det).backward()
+    assert model.fc_hidden.weight.grad is not None
+    det_grad = model.fc_hidden.weight.grad.detach().clone()
+    model.zero_grad(set_to_none=True)
+    outs_ckpt = model.forward_hsm_depths(
+        hc_stack, tok_emb, depths=3, p_mix=1.0, use_checkpoint=True
+    )
+    sum(y.pow(2).mean() for _, y in outs_ckpt).backward()
+    assert model.fc_hidden.weight.grad is not None
+    assert torch.allclose(outs_ckpt[-1][1], outs_det[-1][1], atol=1e-6)
+    assert torch.allclose(model.fc_hidden.weight.grad, det_grad, atol=1e-5)
+
     # Export -> load round-trip must have zero missing/unexpected keys and match exactly.
     exported = model.export_mtp_state_dict(dtype=torch.float32)
     model2 = Qwen4ExpMTPModel(cfg)
