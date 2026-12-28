@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -1051,4 +1052,203 @@ def build_model_adapted_cal_pack(
         "val_mix": dict(Counter(val_labels)),
         "disjoint_audit": audit,
     }
+
+
+def solve_optimal_cal_mix(
+    pool_covs: dict[str, Sequence[np.ndarray]],
+    probe_covs: dict[str, Sequence[np.ndarray]],
+    *,
+    pool_expert_counts: dict[str, np.ndarray] | None = None,
+    alpha_logdet: float = 0.05,
+    gamma_moe: float = 0.10,
+    min_weights: dict[str, float] | None = None,
+    max_weights: dict[str, float] | None = None,
+    reg_eps: float = 1e-3,
+    softmax_beta: float = 8.0,
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Solve convex minimax optimal calibration mix weights w* on the simplex.
+
+    Minimizes:
+        smooth_max_m E_m(w) - alpha_logdet * mean_l logdet(H_l(w))
+                            - gamma_moe * mean_e log1p(sum_k w_k c_{k,e})
+    where E_m(w) = mean_l tr(H_l(w)^{-1} H_l^{(m)}) / d_l measures whitened mismatch
+    between calibration mix H_l(w) = sum_k w_k H_l^{(k)} + reg_eps * I and each held-out
+    target domain probe H_l^{(m)}.
+    """
+    from scipy.optimize import minimize
+
+    pool_names = sorted(pool_covs.keys())
+    probe_names = sorted(probe_covs.keys())
+    if not pool_names:
+        raise ValueError("pool_covs must be non-empty")
+    if not probe_names:
+        raise ValueError("probe_covs must be non-empty")
+
+    n_pools = len(pool_names)
+    n_layers = len(pool_covs[pool_names[0]])
+    if n_layers <= 0:
+        raise ValueError("pool_covs must contain at least one layer matrix")
+    for k in pool_names:
+        if len(pool_covs[k]) != n_layers:
+            raise ValueError(f"pool {k!r} has {len(pool_covs[k])} layers, expected {n_layers}")
+    for m in probe_names:
+        if len(probe_covs[m]) != n_layers:
+            raise ValueError(f"probe {m!r} has {len(probe_covs[m])} layers, expected {n_layers}")
+
+    def _norm_spd(mat: np.ndarray) -> np.ndarray:
+        a = np.asarray(mat, dtype=np.float64)
+        a = 0.5 * (a + a.T)
+        d = a.shape[0]
+        tr_mean = float(np.trace(a)) / max(1, d)
+        scale = tr_mean if tr_mean > 1e-18 else 1.0
+        return a / scale
+
+    p_mats: list[list[np.ndarray]] = [
+        [_norm_spd(pool_covs[k][li]) for k in pool_names] for li in range(n_layers)
+    ]
+    q_mats: list[list[np.ndarray]] = [
+        [_norm_spd(probe_covs[m][li]) for m in probe_names] for li in range(n_layers)
+    ]
+    dims = [m.shape[0] for m in p_mats[0]]
+    eye_mats = [reg_eps * np.eye(d, dtype=np.float64) for d in dims]
+
+    c_mat: np.ndarray | None = None
+    if pool_expert_counts:
+        c_rows = [
+            np.asarray(pool_expert_counts.get(k, 0.0), dtype=np.float64).reshape(-1)
+            for k in pool_names
+        ]
+        max_len = max(r.size for r in c_rows)
+        if max_len > 0:
+            c_mat = np.zeros((n_pools, max_len), dtype=np.float64)
+            for i, r in enumerate(c_rows):
+                if r.size == max_len:
+                    c_mat[i] = np.maximum(r, 0.0)
+                elif r.size == 1:
+                    c_mat[i] = max(float(r[0]), 0.0)
+
+    lo_map = dict(min_weights or {})
+    hi_map = {"wiki": 0.10}
+    if max_weights is not None:
+        hi_map.update(max_weights)
+    bounds: list[tuple[float, float]] = []
+    for k in pool_names:
+        lo = min(max(float(lo_map.get(k, 0.0)), 0.0), 1.0)
+        hi = min(max(float(hi_map.get(k, 1.0)), lo), 1.0)
+        bounds.append((lo, hi))
+
+    # Build feasible uniform-ish initial point inside box bounds summing to 1.
+    w0 = np.full(n_pools, 1.0 / n_pools, dtype=np.float64)
+    for _ in range(5):
+        w0 = np.clip(w0, [b[0] for b in bounds], [b[1] for b in bounds])
+        diff = 1.0 - float(w0.sum())
+        if abs(diff) < 1e-12:
+            break
+        if diff > 0:
+            free = np.array([b[1] - w0[i] for i, b in enumerate(bounds)])
+        else:
+            free = np.array([w0[i] - b[0] for i, b in enumerate(bounds)])
+        s_free = float(free.sum())
+        if s_free <= 1e-12:
+            break
+        w0 = w0 + diff * (free / s_free)
+    w0 = np.clip(w0, [b[0] for b in bounds], [b[1] for b in bounds])
+    w0 = w0 / max(float(w0.sum()), 1e-18)
+
+    def _eval_mismatch_and_stats(w: np.ndarray) -> tuple[np.ndarray, float, float, list[np.ndarray], list[np.ndarray]]:
+        w_sum = max(float(np.sum(w)), 1e-18)
+        wn = w / w_sum
+        e_m = np.zeros(len(probe_names), dtype=np.float64)
+        logdet_acc = 0.0
+        eff_rank_acc = 0.0
+        h_invs: list[np.ndarray] = []
+        h_list: list[np.ndarray] = []
+        for li in range(n_layers):
+            h = eye_mats[li].copy()
+            for ki in range(n_pools):
+                if wn[ki] != 0.0:
+                    h += wn[ki] * p_mats[li][ki]
+            h = 0.5 * (h + h.T)
+            eigvals, eigvecs = np.linalg.eigh(h)
+            eigvals = np.maximum(eigvals, reg_eps * 0.1)
+            inv_h = (eigvecs / eigvals[None, :]) @ eigvecs.T
+            h_invs.append(inv_h)
+            h_list.append(h)
+            logdet_acc += float(np.sum(np.log(eigvals))) / dims[li]
+            p_eig = eigvals / max(float(np.sum(eigvals)), 1e-18)
+            eff_rank_acc += float(np.exp(-np.sum(p_eig * np.log(np.maximum(p_eig, 1e-18)))))
+            for mi in range(len(probe_names)):
+                e_m[mi] += float(np.sum(inv_h * q_mats[li][mi])) / dims[li]
+        e_m /= n_layers
+        return e_m, logdet_acc / n_layers, eff_rank_acc / n_layers, h_invs, h_list
+
+    def _obj_and_grad(w: np.ndarray) -> tuple[float, np.ndarray]:
+        e_m, logdet_mean, _eff_r, h_invs, _h_list = _eval_mismatch_and_stats(w)
+        z = softmax_beta * e_m
+        z_max = float(np.max(z))
+        exp_z = np.exp(z - z_max)
+        sum_exp = float(np.sum(exp_z))
+        smax = (z_max + math.log(max(sum_exp, 1e-30))) / softmax_beta
+        sm_w = exp_z / max(sum_exp, 1e-30)
+
+        obj = smax - alpha_logdet * logdet_mean
+        grad = np.zeros(n_pools, dtype=np.float64)
+
+        for li in range(n_layers):
+            inv_h = h_invs[li]
+            # Weighted sum of probe covariances: M_l = sum_m sm_w[m] * Q_l^{(m)}
+            q_mix = np.zeros_like(inv_h)
+            for mi in range(len(probe_names)):
+                q_mix += sm_w[mi] * q_mats[li][mi]
+            # d/dH tr(H^{-1} Q) = - H^{-1} Q H^{-1}
+            g_h = -(inv_h @ q_mix @ inv_h) / (n_layers * dims[li])
+            # d/dH (-alpha * logdet(H) / n_layers / d_l) = -alpha * H^{-1} / (n_layers * d_l)
+            if alpha_logdet != 0.0:
+                g_h -= (alpha_logdet / (n_layers * dims[li])) * inv_h
+            for ki in range(n_pools):
+                grad[ki] += float(np.sum(g_h * p_mats[li][ki]))
+
+        if c_mat is not None and gamma_moe != 0.0:
+            counts = np.maximum(w @ c_mat, 0.0)
+            moe_val = float(np.mean(np.log1p(counts)))
+            obj -= gamma_moe * moe_val
+            d_moe = -(gamma_moe / counts.size) / (1.0 + counts)
+            grad += c_mat @ d_moe
+        return float(obj), grad
+
+    e_uni, _ld_uni, r_uni, _, _ = _eval_mismatch_and_stats(w0)
+    res = minimize(
+        _obj_and_grad,
+        w0,
+        jac=True,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda _w: np.ones(n_pools)}],
+        options={"ftol": 1e-8, "maxiter": 200},
+    )
+    w_opt = np.clip(res.x, [b[0] for b in bounds], [b[1] for b in bounds])
+    w_opt = w_opt / float(w_opt.sum()) if float(w_opt.sum()) > 1e-18 else w0
+
+    e_opt, _ld_opt, r_opt, _, _ = _eval_mismatch_and_stats(w_opt)
+    worst_uni = float(np.max(e_uni))
+    worst_opt = float(np.max(e_opt))
+    red_pct = ((worst_opt / max(worst_uni, 1e-18)) - 1.0) * 100.0
+
+    opt_dict = {pool_names[i]: round(float(w_opt[i]), 6) for i in range(n_pools)}
+    diag = {
+        "converged": bool(res.success),
+        "message": str(res.message),
+        "n_iter": int(getattr(res, "nit", 0)),
+        "per_probe_mismatch_before_uniform": {
+            probe_names[i]: round(float(e_uni[i]), 6) for i in range(len(probe_names))
+        },
+        "per_probe_mismatch_optimal": {
+            probe_names[i]: round(float(e_opt[i]), 6) for i in range(len(probe_names))
+        },
+        "worst_probe_reduction_pct": round(red_pct, 3),
+        "effective_rank_before": round(r_uni, 3),
+        "effective_rank_optimal": round(r_opt, 3),
+    }
+    return opt_dict, diag
+
 

@@ -559,6 +559,9 @@ def install_fast_2sided_hooks(
             )
             had_n = int(getattr(exl3_quant_mod, "had_n", 128))
             key = str(quant_args.get("key") or "")
+            k_bits = float(quant_args.get("K", 0.0) or 0.0)
+            if k_bits >= 4.0 and ".experts." not in key and sigma_reg_out > 0.04:
+                sigma_reg_out = 0.04
             keep_H = bool(verbose or quant_args.get("no_refit"))
 
             cache_file: Path | None = None

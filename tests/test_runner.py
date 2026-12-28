@@ -2068,3 +2068,49 @@ def test_moe_affinity_hook_patches_convert_model_by_value_import() -> None:
     assert mock_aff.quantize_gate_up is _orig_aff
     assert mock_conv.quantize_affinity_gate_up is _orig_conv
 
+
+def test_moe_down_lw_qis_hook_scopes_strictly_to_cold_median_down_proj() -> None:
+    from types import SimpleNamespace
+
+    from pack_llama.runner.hooks import install_pack_llama_hooks
+
+    torch.manual_seed(0)
+    x = torch.randn(128, 64)
+    h_base = (x.T @ x) / 128.0
+    h_out_ref = torch.eye(64) * 2.0
+
+    def _make_hd(n_tok: int) -> tuple[dict[str, object], torch.Tensor]:
+        return {"H": h_base.clone(), "num_total": n_tok}, h_out_ref.clone()
+
+    def _fake_get_h_data(_args: object, linear: object, _cap: object, _state: object):
+        return _make_hd(int(getattr(linear, "_n_tok", 0)))
+
+    mock_conv = SimpleNamespace(get_H_data=_fake_get_h_data)
+    cold_lin = SimpleNamespace(key="model.layers.2.mlp.experts.3.down_proj", _n_tok=500)
+    hot_lin = SimpleNamespace(key="model.layers.2.mlp.experts.3.down_proj", _n_tok=8000)
+    dense_lin = SimpleNamespace(key="model.layers.2.self_attn.q_proj", _n_tok=500)
+
+    with install_pack_llama_hooks(
+        exl3_quant_mod=SimpleNamespace(),
+        exl3_linear_mod=SimpleNamespace(),
+        exl3_moe_aff_mod=SimpleNamespace(),
+        exl3_convert_mod=mock_conv,
+        enable_ungated_moe_affinity=False,
+        enable_moe_down_lw_qis=True,
+    ) as stats:
+        hd_cold, ho_cold = mock_conv.get_H_data({}, cold_lin, None, None)
+        hd_hot, ho_hot = mock_conv.get_H_data({}, hot_lin, None, None)
+        hd_dense, ho_dense = mock_conv.get_H_data({}, dense_lin, None, None)
+
+        assert not torch.allclose(hd_cold["H"], h_base)
+        assert torch.allclose(ho_cold, h_out_ref)
+        assert torch.allclose(hd_hot["H"], h_base)
+        assert torch.allclose(ho_hot, h_out_ref)
+        assert torch.allclose(hd_dense["H"], h_base)
+        assert torch.allclose(ho_dense, h_out_ref)
+        assert stats["moe_down_lw_qis_applied"] == 1
+        assert stats["moe_down_lw_qis_skipped_hot"] == 1
+
+    assert mock_conv.get_H_data is _fake_get_h_data
+
+

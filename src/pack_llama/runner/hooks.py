@@ -350,6 +350,7 @@ def install_pack_llama_hooks(
     enable_fp16_gauge_balance: bool = True,
     enable_viterbi_v2: bool = True,
     enable_ungated_moe_affinity: bool = True,
+    enable_moe_down_lw_qis: bool = True,
     sigma_reg_out_floor: float = 0.05,
 ) -> Iterator[dict[str, int]]:
     """Reversibly install pack-llama v2 PTQ hooks into stock exllamav3 in-process."""
@@ -794,6 +795,60 @@ def install_pack_llama_hooks(
         _patch(exl3_moe_aff_mod, "quantize_gate_up", _pl_quantize_gate_up)
         if exl3_convert_mod is not None and hasattr(exl3_convert_mod, "quantize_affinity_gate_up"):
             _patch(exl3_convert_mod, "quantize_affinity_gate_up", _pl_quantize_gate_up)
+
+    shrink_lw_fn = getattr(hessian_mod, "shrink_lw_qis", None) if hessian_mod is not None else None
+    if (
+        enable_moe_down_lw_qis
+        and shrink_lw_fn is not None
+        and exl3_convert_mod is not None
+        and hasattr(exl3_convert_mod, "get_H_data")
+    ):
+        orig_get_h_data = exl3_convert_mod.get_H_data
+        stats["moe_down_lw_qis_applied"] = 0
+        stats["moe_down_lw_qis_skipped_hot"] = 0
+
+        def _pl_get_h_data_lw(
+            args: Any,
+            linear: Any,
+            capture_H: Any,
+            state: Any,
+            _orig: Any = orig_get_h_data,
+            _shrink: Any = shrink_lw_fn,
+        ) -> Any:
+            hd, hout = _orig(args, linear, capture_H, state)
+            key = str(getattr(linear, "key", "") or "")
+            if ".experts." not in key or not key.endswith(".down_proj"):
+                return hd, hout
+            if not isinstance(hd, dict):
+                return hd, hout
+            h_in = hd.get("H")
+            if not isinstance(h_in, torch.Tensor) or h_in.ndim != 2:
+                return hd, hout
+            d_dim = int(h_in.shape[0])
+            if d_dim != int(h_in.shape[1]) or d_dim < 64 or d_dim > 2048:
+                return hd, hout
+            n_tok = int(hd.get("num_total", 0) or 0)
+            if n_tok <= 0:
+                return hd, hout
+            if n_tok >= 10 * d_dim:
+                stats["moe_down_lw_qis_skipped_hot"] += 1
+                return hd, hout
+            n_eff = max(8.0, float(n_tok) / 26.8)
+            try:
+                orig_dt = h_in.dtype
+                h_shrunk = _shrink(h_in, n_eff)
+                if (
+                    isinstance(h_shrunk, torch.Tensor)
+                    and h_shrunk.shape == h_in.shape
+                    and bool(torch.isfinite(h_shrunk).all().item())
+                ):
+                    hd["H"] = h_shrunk.to(device=h_in.device, dtype=orig_dt)
+                    stats["moe_down_lw_qis_applied"] += 1
+            except Exception:
+                pass
+            return hd, hout
+
+        _patch(exl3_convert_mod, "get_H_data", _pl_get_h_data_lw)
 
     if (
         enable_hot_first

@@ -238,3 +238,46 @@ def test_load_overrefusal_prompts_stratified_disjoint_and_safe_filter(tmp_path: 
     assert len(fb_cal) == 10 and len(fb_ev) == 10
     assert not (set(fb_cal) & set(fb_ev))
 
+
+def test_solve_optimal_cal_mix_minimizes_worst_domain_and_respects_wiki_cap() -> None:
+    import numpy as np
+
+    from pack_llama.calibrate import solve_optimal_cal_mix
+
+    # 3 orthogonal-ish subspaces in R^6: pool_a covers [0,1], pool_b covers [2,3], wiki covers [4,5].
+    # Probes care heavily about [2,3] and [0,1] (with a slight preference for [2,3]).
+    def _diag_cov(vals: list[float]) -> np.ndarray:
+        return np.diag(np.asarray(vals, dtype=np.float64))
+
+    pool_covs = {
+        "pool_a": [_diag_cov([10.0, 10.0, 0.2, 0.2, 0.1, 0.1])],
+        "pool_b": [_diag_cov([0.2, 0.2, 10.0, 10.0, 0.1, 0.1])],
+        "wiki": [_diag_cov([0.1, 0.1, 0.1, 0.1, 10.0, 10.0])],
+    }
+    probe_covs = {
+        "probe_a": [_diag_cov([8.0, 8.0, 0.2, 0.2, 0.2, 0.2])],
+        "probe_b": [_diag_cov([0.2, 0.2, 9.0, 9.0, 0.2, 0.2])],
+        "probe_c": [_diag_cov([1.0, 1.0, 4.0, 4.0, 0.5, 0.5])],
+    }
+    expert_counts = {
+        "pool_a": np.array([10.0, 2.0, 0.0, 1.0]),
+        "pool_b": np.array([2.0, 8.0, 12.0, 1.0]),
+        "wiki": np.array([1.0, 0.0, 0.0, 5.0]),
+    }
+
+    w_opt, diag = solve_optimal_cal_mix(
+        pool_covs,
+        probe_covs,
+        pool_expert_counts=expert_counts,
+        max_weights={"wiki": 0.10},
+    )
+    assert abs(sum(w_opt.values()) - 1.0) < 1e-4
+    assert w_opt["wiki"] <= 0.10 + 1e-6
+    assert diag["converged"] is True
+    assert max(diag["per_probe_mismatch_optimal"].values()) <= max(
+        diag["per_probe_mismatch_before_uniform"].values()
+    )
+    assert w_opt["pool_b"] > 0.35
+    assert w_opt["pool_a"] > 0.25
+
+
