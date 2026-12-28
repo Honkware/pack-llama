@@ -24,6 +24,7 @@ from .stream import (
     StreamedBlockOffloader,
     TemporaryDeviceContext,
     recommend_stage5_tuning,
+    resolve_teacher_cache_path,
     streamed_layer_stage5_step,
 )
 
@@ -112,24 +113,59 @@ def _teacher_cache_fingerprint(
     return h.hexdigest()[:16]
 
 
+def _read_logit_scaling_from_dir(ref_dir: Path) -> tuple[float, float]:
+    """Read `(output_multiplier, final_logit_softcapping)` from `ref_dir/config.json`."""
+    import json
+
+    cfg_path = ref_dir / "config.json"
+    if not cfg_path.is_file():
+        return 1.0, 0.0
+    try:
+        cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1.0, 0.0
+    if not isinstance(cfg_raw, dict):
+        return 1.0, 0.0
+    sub = cfg_raw.get("text_config") if isinstance(cfg_raw.get("text_config"), dict) else {}
+    out_mult = float(cfg_raw.get("output_multiplier", sub.get("output_multiplier", 1.0)))
+    softcap = float(
+        cfg_raw.get("final_logit_softcapping", sub.get("final_logit_softcapping", 0.0))
+    )
+    return out_mult, softcap
+
+
 def _load_teacher_cache(
     cache_file: Path,
     n_train: int,
     n_val: int,
+    *,
+    expected_fingerprint: str | None = None,
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]] | None:
     """Load cached `(lm_head_w, teacher_train, teacher_val)` from a safetensors file if valid."""
     if not cache_file.is_file():
         return None
-    from safetensors.torch import load_file
+    from safetensors import SafetensorError, safe_open
 
-    data = load_file(str(cache_file), device="cpu")
-    if "lm_head" not in data:
+    try:
+        with safe_open(str(cache_file), framework="pt", device="cpu") as sf:
+            meta = sf.metadata() or {}
+            if expected_fingerprint is not None:
+                saved_fp = meta.get("fingerprint")
+                if saved_fp and saved_fp != expected_fingerprint:
+                    return None
+            keys = set(sf.keys())
+            if "lm_head" not in keys:
+                return None
+            if not all(f"tr_{i}" in keys for i in range(n_train)):
+                return None
+            if not all(f"va_{i}" in keys for i in range(n_val)):
+                return None
+            lm_head = sf.get_tensor("lm_head")
+            tr = [sf.get_tensor(f"tr_{i}") for i in range(n_train)]
+            va = [sf.get_tensor(f"va_{i}") for i in range(n_val)]
+    except (OSError, RuntimeError, ValueError, SafetensorError):
         return None
-    tr = [data[f"tr_{i}"] for i in range(n_train) if f"tr_{i}" in data]
-    va = [data[f"va_{i}"] for i in range(n_val) if f"va_{i}" in data]
-    if len(tr) != n_train or len(va) != n_val:
-        return None
-    return data["lm_head"], tr, va
+    return lm_head, tr, va
 
 
 def _save_teacher_cache(
@@ -137,6 +173,8 @@ def _save_teacher_cache(
     lm_head_w: torch.Tensor,
     teacher_train: list[torch.Tensor],
     teacher_val: list[torch.Tensor],
+    *,
+    fingerprint: str | None = None,
 ) -> None:
     """Atomically save `(lm_head_w, teacher_train, teacher_val)` to disk."""
     import os
@@ -151,9 +189,13 @@ def _save_teacher_cache(
         tensors[f"tr_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
     for i, h in enumerate(teacher_val):
         tensors[f"va_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
+    metadata: dict[str, str] | None = {"fingerprint": str(fingerprint)} if fingerprint else None
     tmp = cache_file.with_name(f"{cache_file.name}.tmp.{os.getpid()}")
     try:
-        save_file(tensors, str(tmp))
+        if metadata is not None:
+            save_file(tensors, str(tmp), metadata=metadata)
+        else:
+            save_file(tensors, str(tmp))
         os.replace(tmp, cache_file)
     except Exception:
         if tmp.exists():
@@ -361,18 +403,35 @@ def _collect_streamed_teacher_pre_head(
     train_batches: Sequence[torch.Tensor],
     val_batches: Sequence[torch.Tensor],
     device: torch.device,
+    *,
+    max_train_rows: int | None = None,
+    max_val_rows: int | None = None,
+    log_every_layers: int = 8,
+    log_every_rows: int = 16,
+    log_fn: Any | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor, float, float]:
     """Stream unquantized teacher via exllamav3 (1 block in VRAM) to cache pre-lm_head hidden states."""
-    import json
+    import sys
+    import time
 
     from exllamav3 import Config, Model
     from safetensors import safe_open
 
+    tr_used = (
+        list(train_batches[: max(0, int(max_train_rows))])
+        if max_train_rows is not None
+        else list(train_batches)
+    )
+    va_used = (
+        list(val_batches[: max(0, int(max_val_rows))])
+        if max_val_rows is not None
+        else list(val_batches)
+    )
     all_seqs = [
         (b if b.ndim == 2 else b.unsqueeze(0)).detach().to(dtype=torch.long, device="cpu")
-        for b in (*train_batches, *val_batches)
+        for b in (*tr_used, *va_used)
     ]
-    n_tr = len(train_batches)
+    n_tr = len(tr_used)
     ref_cfg = Config.from_directory(str(ref_dir))
     ref_model = Model.from_config(ref_cfg)
     ref_steps = ref_model.fwd_modules
@@ -380,10 +439,24 @@ def _collect_streamed_teacher_pre_head(
     states = [ref_model.prepare_inputs(r, p) for r, p in zip(all_seqs, params_rows, strict=True)]
     lm_head_w: torch.Tensor | None = None
 
+    _emit = (
+        log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
+    )
+    t0 = time.monotonic()
+    total_layers = len(ref_steps)
+    total_rows = len(all_seqs)
+    eff_layer_step = int(log_every_layers) if log_every_layers and log_every_layers > 0 else 0
+    eff_row_step = int(log_every_rows) if log_every_rows and log_every_rows > 0 else 0
+    if eff_layer_step > 0 or eff_row_step > 0:
+        _emit(
+            f"[pack-llama] stage5 teacher stream start: "
+            f"{total_rows} rows (tr={n_tr}, va={len(va_used)}) x {total_layers} modules"
+        )
+
     try:
         with torch.inference_mode():
             for idx, (mod, inst, _m_idx) in enumerate(ref_steps):
-                is_last = idx == len(ref_steps) - 1
+                is_last = idx == total_layers - 1
                 ref_cfg.stc.begin_deferred_load()
                 mod.load(device if not mod.caps.get("prefer_cpu") else "cpu")
                 ref_cfg.stc.end_deferred_load()
@@ -394,6 +467,12 @@ def _collect_streamed_teacher_pre_head(
                         lm_head_w = w_attr.detach().cpu().contiguous()
                     mod.unload()
                     ref_cfg.stc.close()
+                    if eff_layer_step > 0:
+                        _emit(
+                            f"[pack-llama] stage5 teacher stream: "
+                            f"layer {idx + 1}/{total_layers} lm_head done "
+                            f"(elapsed={time.monotonic() - t0:.1f}s)"
+                        )
                     break
                 next_states: list[Any] = []
                 for r in range(len(states)):
@@ -407,9 +486,23 @@ def _collect_streamed_teacher_pre_head(
                         y = y.detach().cpu()
                     next_states.append(y)
                     del x
+                    if eff_row_step > 0 and ((r + 1) % eff_row_step == 0 or r == total_rows - 1):
+                        _emit(
+                            f"[pack-llama] stage5 teacher stream: "
+                            f"layer {idx + 1}/{total_layers} row {r + 1}/{total_rows} "
+                            f"elapsed={time.monotonic() - t0:.1f}s"
+                        )
                 states = next_states
                 mod.unload()
                 ref_cfg.stc.close()
+                if eff_layer_step > 0 and (
+                    idx == 0 or (idx + 1) % eff_layer_step == 0 or idx == total_layers - 1
+                ):
+                    _emit(
+                        f"[pack-llama] stage5 teacher stream: "
+                        f"layer {idx + 1}/{total_layers} done "
+                        f"({total_rows} rows, elapsed={time.monotonic() - t0:.1f}s)"
+                    )
     finally:
         with suppress(Exception):
             ref_model.unload()
@@ -430,15 +523,7 @@ def _collect_streamed_teacher_pre_head(
     if lm_head_w is None:
         raise RuntimeError(f"Could not extract lm_head weight from {ref_dir}")
 
-    cfg_path = ref_dir / "config.json"
-    out_mult, softcap = 1.0, 0.0
-    if cfg_path.is_file():
-        cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        sub = cfg_raw.get("text_config") if isinstance(cfg_raw.get("text_config"), dict) else {}
-        out_mult = float(cfg_raw.get("output_multiplier", sub.get("output_multiplier", 1.0)))
-        softcap = float(
-            cfg_raw.get("final_logit_softcapping", sub.get("final_logit_softcapping", 0.0))
-        )
+    out_mult, softcap = _read_logit_scaling_from_dir(ref_dir)
 
     teacher_train = [t.to(torch.float16).cpu() for t in states[:n_tr]]
     teacher_val = [t.to(torch.float16).cpu() for t in states[n_tr:]]
@@ -728,6 +813,7 @@ def run_exl3_torch_polish(
         return {"applied": False, "accepted": False, "reason": "skipped: empty batches"}
 
     import gc
+    import sys
     from pathlib import Path
 
     from safetensors import safe_open
@@ -846,13 +932,67 @@ def run_exl3_torch_polish(
 
     reused_quant_skeleton = False
     if use_stream:
-        if teacher_cache_path is not None:
+        resolved_cache_path = resolve_teacher_cache_path(root, teacher_cache_path)
+        save_cache_target = (
+            resolved_cache_path
+            if (resolved_cache_path is not None and resolved_cache_path.suffix.lower() != ".pt")
+            else None
+        )
+        cache_fp = (
+            _teacher_cache_fingerprint(ref_path, train_batches, val_batches)
+            if resolved_cache_path is not None
+            else None
+        )
+
+        def _try_save_cache(
+            lm_head_t: torch.Tensor,
+            tr_h: list[torch.Tensor],
+            va_h: list[torch.Tensor],
+        ) -> None:
+            if save_cache_target is None:
+                return
+            try:
+                _save_teacher_cache(
+                    save_cache_target,
+                    lm_head_t,
+                    tr_h,
+                    va_h,
+                    fingerprint=cache_fp,
+                )
+                print(
+                    f"[pack-llama] stage5 saved teacher cache: {save_cache_target} "
+                    f"(tr={len(tr_h)}, va={len(va_h)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError as exc:
+                print(
+                    f"[pack-llama] warn: could not save teacher cache {save_cache_target}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if resolved_cache_path is not None:
             cached = _load_teacher_cache(
-                Path(teacher_cache_path), len(train_batches), len(val_batches)
+                resolved_cache_path,
+                len(train_batches),
+                len(val_batches),
+                expected_fingerprint=cache_fp,
             )
             if cached is not None:
                 lm_head_cpu, teacher_train, teacher_val = cached
                 lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
+                c_mult, c_cap = _read_logit_scaling_from_dir(ref_path)
+                if output_multiplier is None:
+                    eff_out_mult = c_mult
+                if final_logit_softcapping is None:
+                    eff_softcap = c_cap
+                print(
+                    f"[pack-llama] stage5 reused teacher cache: {resolved_cache_path} "
+                    f"(tr={len(teacher_train)}, va={len(teacher_val)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if teacher_train is None or teacher_val is None or lm_head_w is None:
             try:
                 (
@@ -867,6 +1007,7 @@ def run_exl3_torch_polish(
                     eff_out_mult = s_mult
                 if final_logit_softcapping is None:
                     eff_softcap = s_cap
+                _try_save_cache(lm_head_cpu, teacher_train, teacher_val)
             except (ImportError, RuntimeError, ValueError, OSError, KeyError, AttributeError):
                 teacher_train = None
                 teacher_val = None
@@ -934,6 +1075,7 @@ def run_exl3_torch_polish(
                         "accepted": False,
                         "reason": f"stream_layers_unsupported: {exc}",
                     }
+            _try_save_cache(lm_head_w, teacher_train, teacher_val)
             teacher = t_hf
         else:
             # Avoid loading a 100 GB CPU BF16 model when quant_dir already supplies non-trellis weights.

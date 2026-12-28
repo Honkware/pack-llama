@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import os
 import sys
 import threading
@@ -1172,6 +1173,289 @@ def _collect_yaqa_exl3_fallback(
             model.unload()
 
 
+_PARTIAL_CKPT_VERSION = 1
+
+
+def _yaqa_partial_ckpt_path(out_path: Path, pass_idx: int) -> Path:
+    """Return the per-pass partial checkpoint path inside `out_path`."""
+    return out_path / f"_yaqa_partial_pass{int(pass_idx)}.pt"
+
+
+def _hash_cal_rows(cal_rows: list[torch.Tensor]) -> str:
+    """Compute a deterministic SHA-256 digest of calibration row shapes, dtypes, and token IDs."""
+    h = hashlib.sha256()
+    h.update(f"count={len(cal_rows)}|".encode("ascii"))
+    for row in cal_rows:
+        t = row.detach().cpu().contiguous()
+        h.update(f"{tuple(t.shape)}:{t.dtype}:".encode("ascii"))
+        if t.numel() > 0:
+            try:
+                raw = t.view(torch.uint8).numpy().tobytes()
+            except Exception:
+                raw = bytes(t.reshape(-1).view(torch.uint8).tolist())
+            h.update(raw)
+        h.update(b";")
+    return h.hexdigest()
+
+
+def _hash_targets(target_dims: dict[str, int]) -> str:
+    """Compute a deterministic SHA-256 digest of sorted `(key, out_features)` targets."""
+    h = hashlib.sha256()
+    for key in sorted(target_dims.keys()):
+        h.update(f"{key}:{int(target_dims[key])}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _hash_moe_blocks(moe_blocks: list[tuple[str, int, Any]]) -> str:
+    """Compute a deterministic SHA-256 digest of active MoE `(prefix, layer_idx)` blocks."""
+    if not moe_blocks:
+        return ""
+    h = hashlib.sha256()
+    for pref, l_idx, _mod in sorted(moe_blocks, key=lambda item: (int(item[1]), str(item[0]))):
+        h.update(f"{pref}:{int(l_idx)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _build_partial_ckpt_meta(
+    *,
+    model_dir: str | Path,
+    rows: int,
+    seqlen: int,
+    cal_hash: str,
+    samples: int,
+    temperature: float,
+    seed: int,
+    tf32: bool,
+    targets_hash: str,
+    moe_layers_hash: str,
+    expert_gateup_full_hout: bool,
+    pass_index: int,
+    total_passes: int,
+) -> dict[str, Any]:
+    """Build the validation metadata dictionary stored alongside a partial checkpoint."""
+    try:
+        resolved_model_dir = str(Path(model_dir).resolve())
+    except OSError:
+        resolved_model_dir = str(model_dir)
+    return {
+        "version": _PARTIAL_CKPT_VERSION,
+        "model_dir": resolved_model_dir,
+        "rows": int(rows),
+        "seqlen": int(seqlen),
+        "cal_hash": str(cal_hash),
+        "samples": int(samples),
+        "temperature": float(temperature),
+        "seed": int(seed),
+        "tf32": bool(tf32),
+        "targets_hash": str(targets_hash),
+        "moe_layers_hash": str(moe_layers_hash),
+        "expert_gateup_full_hout": bool(expert_gateup_full_hout),
+        "pass_index": int(pass_index),
+        "total_passes": int(total_passes),
+    }
+
+
+def _cleanup_partial_ckpt(ckpt_path: Path) -> None:
+    """Best-effort removal of a partial checkpoint file."""
+    try:
+        if ckpt_path.exists():
+            ckpt_path.unlink()
+    except OSError as exc:
+        print(
+            f" -- [yaqa_fast] Warning: failed to remove partial checkpoint {ckpt_path}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_valid_tensor(
+    t: Any,
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    *,
+    nonneg: bool = False,
+) -> bool:
+    if not (isinstance(t, torch.Tensor) and t.dtype == dtype and tuple(t.shape) == shape):
+        return False
+    return bool((t >= 0).all().item()) if nonneg else bool(torch.isfinite(t).all().item())
+
+
+def _save_partial_ckpt(ckpt_path: Path, payload: dict[str, Any]) -> bool:
+    """Atomically write a per-flush partial checkpoint via temp file, fsync, and os.replace."""
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ckpt_path.parent / f"{ckpt_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ckpt_path)
+        return True
+    except BaseException as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            print(
+                f" -- [yaqa_fast] Warning: failed to save partial checkpoint {ckpt_path}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        raise
+
+
+def _validate_moe_accum_payload(
+    moe_raw: Any,
+    *,
+    expected_moe_layers: set[int],
+    expert_gateup_full_hout: bool,
+) -> dict[int, tuple[str, dict[str, Any]]] | None:
+    """Validate deserialized `moe_accum` payload before resuming."""
+    if not isinstance(moe_raw, dict):
+        return None
+    validated: dict[int, tuple[str, dict[str, Any]]] = {}
+    for l_idx_raw, entry in moe_raw.items():
+        if not _is_strict_int(l_idx_raw) or l_idx_raw not in expected_moe_layers:
+            return None
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            return None
+        pref, state = entry
+        if not isinstance(pref, str) or not isinstance(state, dict):
+            return None
+        try:
+            n_exp = int(state["num_experts"])
+            hidden = int(state["hidden_size"])
+            inter = int(state["intermediate_size"])
+            full_gu = bool(state["full_gateup"])
+            down_tokens = int(state["down_tokens"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if n_exp <= 0 or hidden <= 0 or inter <= 0 or down_tokens < 0:
+            return None
+        if full_gu != bool(expert_gateup_full_hout and inter <= 512):
+            return None
+        specs = (
+            ("down_packed", torch.float32, (hidden * (hidden + 1) // 2,), False),
+            ("down_diag", torch.float32, (hidden,), False),
+            ("gate_diag", torch.float32, (n_exp, inter), False),
+            ("up_diag", torch.float32, (n_exp, inter), False),
+            ("counts", torch.long, (n_exp,), True),
+        )
+        if not all(_is_valid_tensor(state.get(k), dt, shp, nonneg=nn) for k, dt, shp, nn in specs):
+            return None
+        gh, uh = state.get("gate_hout"), state.get("up_hout")
+        if full_gu:
+            if not all(
+                _is_valid_tensor(mat, torch.float32, (n_exp, inter, inter)) for mat in (gh, uh)
+            ):
+                return None
+        elif gh is not None or uh is not None:
+            return None
+        validated[l_idx_raw] = (pref, state)
+    return validated
+
+
+def _load_partial_ckpt(
+    ckpt_path: Path,
+    expected_meta: dict[str, Any],
+    expected_dims: dict[str, int],
+    *,
+    expected_moe_layers: set[int] | None = None,
+) -> dict[str, Any] | None:
+    """Load and validate a partial checkpoint, discarding corrupted or mismatched files with a warning."""
+    if not ckpt_path.is_file():
+        return None
+
+    def _discard(reason: str) -> None:
+        print(
+            f" -- [yaqa_fast] Warning: ignoring partial checkpoint {ckpt_path.name} ({reason}); "
+            "starting pass from row 0",
+            file=sys.stderr,
+            flush=True,
+        )
+        _cleanup_partial_ckpt(ckpt_path)
+
+    try:
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        _discard(f"load error: {type(exc).__name__}: {exc}")
+        return None
+
+    if not isinstance(payload, dict):
+        _discard("payload is not a dict")
+        return None
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        _discard("missing metadata dict")
+        return None
+
+    for field, exp_val in expected_meta.items():
+        if field not in meta or meta[field] != exp_val:
+            _discard(f"mismatch on {field}: ckpt={meta.get(field)!r} expected={exp_val!r}")
+            return None
+
+    completed_rows = meta.get("completed_rows")
+    if (
+        not _is_strict_int(completed_rows)
+        or completed_rows <= 0
+        or completed_rows >= int(expected_meta["rows"])
+    ):
+        _discard(
+            f"invalid completed_rows={completed_rows!r} for rows={expected_meta['rows']!r}"
+        )
+        return None
+
+    hp, hd, tc = payload.get("hout_packed"), payload.get("hout_diag"), payload.get("tok_counts")
+    if not (isinstance(hp, dict) and isinstance(hd, dict) and isinstance(tc, dict)):
+        _discard("missing accumulator dicts")
+        return None
+
+    exp_keys = set(expected_dims.keys())
+    if set(hp.keys()) != exp_keys or set(hd.keys()) != exp_keys or set(tc.keys()) != exp_keys:
+        _discard("accumulator key set mismatch")
+        return None
+
+    for key, n in expected_dims.items():
+        if not _is_valid_tensor(hp[key], torch.float32, (n * (n + 1) // 2,)):
+            _discard(f"invalid hout_packed tensor for {key}")
+            return None
+        if not _is_valid_tensor(hd[key], torch.float32, (n,)):
+            _discard(f"invalid hout_diag tensor for {key}")
+            return None
+        if not _is_strict_int(tc[key]) or tc[key] < 0:
+            _discard(f"invalid tok_counts value for {key}: {tc[key]!r}")
+            return None
+
+    result: dict[str, Any] = {
+        "meta": meta,
+        "completed_rows": completed_rows,
+        "hout_packed": hp,
+        "hout_diag": hd,
+        "tok_counts": tc,
+        "moe_accum": None,
+    }
+    if expected_moe_layers:
+        if payload.get("moe_accum") is None:
+            _discard("missing moe_accum payload for active MoE layers")
+            return None
+        moe_valid = _validate_moe_accum_payload(
+            payload["moe_accum"],
+            expected_moe_layers=expected_moe_layers,
+            expert_gateup_full_hout=bool(expected_meta["expert_gateup_full_hout"]),
+        )
+        if moe_valid is None:
+            _discard("invalid moe_accum payload")
+            return None
+        result["moe_accum"] = moe_valid
+    return result
+
+
 def collect_yaqa_1pass(
     model_dir: str | Path,
     cal_data: str | Path,
@@ -1427,6 +1711,7 @@ def collect_yaqa_1pass(
         pending_moe_blocks = list(moe_blocks)
 
     max_seq_len = max((int(r.numel()) for r in cal_rows), default=int(cols or 2048))
+    cal_hash = _hash_cal_rows(cal_rows)
     avail_bytes = (
         int(max_ram_gb * (1024**3))
         if (max_ram_gb is not None and max_ram_gb > 0)
@@ -1487,6 +1772,48 @@ def collect_yaqa_1pass(
                 tok_counts[key] = 0
                 d_buffers[key] = []
 
+            ckpt_path = _yaqa_partial_ckpt_path(out_path, pass_idx)
+            active_moe_blocks = pending_moe_blocks if pass_idx == 1 else []
+            ckpt_meta = _build_partial_ckpt_meta(
+                model_dir=model_dir,
+                rows=len(cal_rows),
+                seqlen=max_seq_len,
+                cal_hash=cal_hash,
+                samples=samples,
+                temperature=temperature,
+                seed=seed,
+                tf32=tf32,
+                targets_hash=_hash_targets(out_dims),
+                moe_layers_hash=_hash_moe_blocks(active_moe_blocks),
+                expert_gateup_full_hout=bool(expert_gateup_full_hout),
+                pass_index=pass_idx,
+                total_passes=len(pass_batches),
+            )
+            start_row = 0
+            moe_accum_init: dict[int, tuple[str, dict[str, Any]]] | None = None
+            if resume:
+                loaded_ckpt = _load_partial_ckpt(
+                    ckpt_path,
+                    ckpt_meta,
+                    out_dims,
+                    expected_moe_layers={int(l_idx) for _p, l_idx, _m in active_moe_blocks},
+                )
+                if loaded_ckpt is not None:
+                    start_row = int(loaded_ckpt["completed_rows"])
+                    for key in out_dims:
+                        hout_packed[key].copy_(loaded_ckpt["hout_packed"][key])
+                        hout_diag[key].copy_(loaded_ckpt["hout_diag"][key])
+                        tok_counts[key] = int(loaded_ckpt["tok_counts"][key])
+                    if active_moe_blocks and loaded_ckpt.get("moe_accum") is not None:
+                        moe_accum_init = loaded_ckpt["moe_accum"]
+                    print(
+                        f" -- [yaqa_fast] Resume: loaded partial checkpoint for pass "
+                        f"{pass_idx}/{len(pass_batches)} at row {start_row}/{len(cal_rows)} "
+                        f"from {ckpt_path.name}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
             # Belt-and-suspenders dedup guard so gradient checkpointing recomputation never double-counts.
             cur_step = [0, 0]
             seen_lock = threading.Lock()
@@ -1533,6 +1860,8 @@ def collect_yaqa_1pass(
                 hooks.append(mod.register_forward_hook(_make_fwd_hook(key)))
 
             moe_accum: dict[int, tuple[str, dict[str, Any]]] = {}
+            if moe_accum_init:
+                moe_accum.update(moe_accum_init)
             moe_x_cache: dict[int, torch.Tensor] = {}
             if pass_idx == 1 and pending_moe_blocks:
 
@@ -1704,7 +2033,8 @@ def collect_yaqa_1pass(
                 )
 
             try:
-                for r, row in enumerate(cal_rows):
+                for r in range(start_row, len(cal_rows)):
+                    row = cal_rows[r]
                     ids = row.to(in_device)
                     if ids.ndim == 1:
                         ids = ids.unsqueeze(0)
@@ -1766,6 +2096,22 @@ def collect_yaqa_1pass(
                             flush=True,
                         )
                         _flush_all()
+                        if (r + 1) < len(cal_rows):
+                            ckpt_payload: dict[str, Any] = {
+                                "meta": {**ckpt_meta, "completed_rows": int(r + 1)},
+                                "hout_packed": hout_packed,
+                                "hout_diag": hout_diag,
+                                "tok_counts": tok_counts,
+                            }
+                            if active_moe_blocks:
+                                ckpt_payload["moe_accum"] = moe_accum
+                            if _save_partial_ckpt(ckpt_path, ckpt_payload):
+                                print(
+                                    f" -- [yaqa_fast] Saved partial checkpoint "
+                                    f"{ckpt_path.name} at row {r + 1}/{len(cal_rows)}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
             finally:
                 for h in hooks:
                     h.remove()
@@ -1815,6 +2161,7 @@ def collect_yaqa_1pass(
             with ThreadPoolExecutor(max_workers=max(1, save_workers)) as pool:
                 saved = list(pool.map(_save_one, list(hout_packed.keys())))
             saved_total += len(saved)
+            _cleanup_partial_ckpt(ckpt_path)
             print(
                 f" -- [yaqa_fast] Pass {pass_idx}/{len(pass_batches)} saved {len(saved)} Hessian files "
                 f"in {time.time() - ts:.1f}s",

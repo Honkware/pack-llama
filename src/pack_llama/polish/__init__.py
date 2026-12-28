@@ -37,7 +37,6 @@ from .qwen4_polish import (
     evaluate_step0_parity,
     is_qwen4_architecture,
     parse_qwen4_config,
-    resolve_teacher_cache_path,
     run_qwen4_exl3_polish,
 )
 from .ridge import (
@@ -74,6 +73,7 @@ from .stream import (
     _to_cpu_pinned,
     active_expert_ids_for_batch,
     recommend_stage5_tuning,
+    resolve_teacher_cache_path,
     stream_active_moe_experts,
     streamed_layer_stage5_step,
 )

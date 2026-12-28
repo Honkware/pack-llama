@@ -343,3 +343,482 @@ def test_moe_meta_tensor_resolution_parent_layer_hook() -> None:
     assert torch.allclose(got_tw, ref_tw, atol=1e-6)
 
 
+class _DummyCausalOut:
+    def __init__(self, logits: torch.Tensor) -> None:
+        self.logits = logits
+
+
+class _DummyMoEBlock(torch.nn.Module):
+    def __init__(self, d_model: int, inter: int, n_exp: int) -> None:
+        super().__init__()
+        self.top_k = 1
+        self.gate = torch.nn.Linear(d_model, n_exp, bias=False)
+        self.experts = torch.nn.ModuleList(
+            [
+                torch.nn.ModuleDict(
+                    {
+                        "gate_proj": torch.nn.Linear(d_model, inter, bias=False),
+                        "up_proj": torch.nn.Linear(d_model, inter, bias=False),
+                        "down_proj": torch.nn.Linear(inter, d_model, bias=False),
+                    }
+                )
+                for _ in range(n_exp)
+            ]
+        )
+        # Expose attribute access matching HF module layout for _extract_hf_moe_expert_tensors.
+        for e in self.experts:
+            e.gate_proj = e["gate_proj"]  # type: ignore[attr-defined]
+            e.up_proj = e["up_proj"]  # type: ignore[attr-defined]
+            e.down_proj = e["down_proj"]  # type: ignore[attr-defined]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self.gate(x)
+        idx = logits.argmax(dim=-1)
+        out = torch.zeros_like(x)
+        for e_idx, exp in enumerate(self.experts):
+            mask = idx == e_idx
+            if bool(mask.any().item()):
+                xe = x[mask]
+                h = torch.nn.functional.silu(exp.gate_proj(xe)) * exp.up_proj(xe)  # type: ignore[attr-defined]
+                out[mask] = exp.down_proj(h)  # type: ignore[attr-defined]
+        return out
+
+
+class _DummyLayer(torch.nn.Module):
+    def __init__(self, d_model: int, inter: int, n_exp: int, *, with_moe: bool = False) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(d_model, d_model, bias=False)
+        self.with_moe = with_moe
+        if with_moe:
+            self.mlp = _DummyMoEBlock(d_model, inter, n_exp)
+        else:
+            self.down_proj = torch.nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        y = hidden_states + torch.tanh(self.proj(hidden_states))
+        if self.with_moe:
+            y = y + self.mlp(y)
+        else:
+            y = y + self.down_proj(torch.relu(y))
+        return y
+
+
+class _DummyLM(torch.nn.Module):
+    def __init__(
+        self,
+        vocab: int = 32,
+        d_model: int = 12,
+        inter: int = 8,
+        n_exp: int = 2,
+        *,
+        with_moe: bool = False,
+    ) -> None:
+        super().__init__()
+        self.emb = torch.nn.Embedding(vocab, d_model)
+        self.layers = torch.nn.ModuleList(
+            [_DummyLayer(d_model, inter, n_exp, with_moe=with_moe)]
+        )
+        self.lm_head = torch.nn.Linear(d_model, vocab, bias=False)
+        self.forward_calls = 0
+
+    def get_input_embeddings(self) -> torch.nn.Module:
+        return self.emb
+
+    def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> _DummyCausalOut:
+        _ = use_cache
+        self.forward_calls += 1
+        h = self.emb(input_ids)
+        for layer in self.layers:
+            h = layer(h)
+        return _DummyCausalOut(self.lm_head(h))
+
+
+def _make_fake_yh(model_factory, cal_rows: list[torch.Tensor]):
+    import types
+
+    def _load_rows(_ns):
+        return [r.clone() for r in cal_rows]
+
+    def _load_model(_ns, _devices):
+        return model_factory()
+
+    def _find_targets(_ns, model):
+        targets = {}
+        for name, mod in model.named_modules():
+            if isinstance(mod, torch.nn.Linear) and name != "lm_head":
+                key = f"model.{name}" if not name.startswith("model.") else name
+                targets[name] = (key, mod)
+        return targets, model.layers[0], model.layers[-1], model.lm_head
+
+    return types.SimpleNamespace(
+        load_rows=_load_rows,
+        load_model=_load_model,
+        find_targets=_find_targets,
+    )
+
+
+def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pack_llama.yaqa_fast as yf
+
+    torch.manual_seed(101)
+    base_state = _DummyLM().state_dict()
+    cal_rows = [torch.randint(0, 32, (6,), dtype=torch.long) for _ in range(6)]
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    cal_file = tmp_path / "cal.safetensors"
+    cal_file.write_bytes(b"dummy")
+
+    def _mk_model() -> _DummyLM:
+        m = _DummyLM()
+        m.load_state_dict({k: v.clone() for k, v in base_state.items()})
+        return m
+
+    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+
+    # 1. Uninterrupted reference run (flush_rows=2 -> flushes at rows 2, 4, 6; checkpoints at 2, 4).
+    ref_dir = tmp_path / "ref"
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        ref_dir,
+        devices=[],
+        rows=6,
+        cols=6,
+        flush_rows=2,
+        samples=2,
+        seed=17,
+        tf32=False,
+        grad_ckpt=False,
+        resume=False,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+    assert not list(ref_dir.glob("_yaqa_partial_*.pt"))
+    assert not list(ref_dir.glob("*.tmp"))
+
+    # 2. Interrupted run: crash right after row 4 partial checkpoint is saved.
+    res_dir = tmp_path / "resumed"
+    orig_save = yf._save_partial_ckpt
+    seen_models: list[_DummyLM] = []
+
+    def _mk_tracked_model() -> _DummyLM:
+        m = _mk_model()
+        seen_models.append(m)
+        return m
+
+    monkeypatch.setattr(
+        yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_tracked_model, cal_rows)
+    )
+
+    def _crash_after_row4(ckpt_path: Path, payload: dict) -> bool:
+        ok = orig_save(ckpt_path, payload)
+        assert ok
+        if int(payload["meta"]["completed_rows"]) == 4:
+            raise RuntimeError("simulated disconnect after flush 4")
+        return ok
+
+    monkeypatch.setattr(yf, "_save_partial_ckpt", _crash_after_row4)
+    try:
+        yf.collect_yaqa_1pass(
+            model_dir,
+            cal_file,
+            res_dir,
+            devices=[],
+            rows=6,
+            cols=6,
+            flush_rows=2,
+            samples=2,
+            seed=17,
+            tf32=False,
+            grad_ckpt=False,
+            resume=True,
+            save_workers=2,
+            max_ram_gb=8.0,
+            backend="hf",
+        )
+        raise AssertionError("Expected simulated disconnect")
+    except RuntimeError as exc:
+        assert "simulated disconnect" in str(exc)
+
+    ckpt_file = res_dir / "_yaqa_partial_pass1.pt"
+    assert ckpt_file.is_file()
+    assert not list(res_dir.glob("*.tmp"))
+    assert seen_models[-1].forward_calls == 4
+
+    # 3. Resume from row 4 and verify only rows 4..5 execute + bit-for-bit identical outputs.
+    monkeypatch.setattr(yf, "_save_partial_ckpt", orig_save)
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        res_dir,
+        devices=[],
+        rows=6,
+        cols=6,
+        flush_rows=2,
+        samples=2,
+        seed=17,
+        tf32=False,
+        grad_ckpt=False,
+        resume=True,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+    assert seen_models[-1].forward_calls == 2
+    assert not ckpt_file.exists()
+    assert not list(res_dir.glob("_yaqa_partial_*.pt"))
+
+    ref_files = sorted(p.name for p in ref_dir.glob("*.safetensors"))
+    res_files = sorted(p.name for p in res_dir.glob("*.safetensors"))
+    assert ref_files == res_files and len(ref_files) == 2
+    for fname in ref_files:
+        ta = load_file(str(ref_dir / fname), device="cpu")
+        tb = load_file(str(res_dir / fname), device="cpu")
+        assert set(ta.keys()) == set(tb.keys())
+        for k in ta:
+            assert torch.equal(ta[k], tb[k]), f"Mismatch in {fname}:{k}"
+
+
+def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pack_llama.yaqa_fast as yf
+
+    torch.manual_seed(202)
+    base_state = _DummyLM(with_moe=True).state_dict()
+    cal_rows = [torch.randint(0, 32, (6,), dtype=torch.long) for _ in range(4)]
+    model_dir = tmp_path / "model_moe"
+    model_dir.mkdir()
+    cal_file = tmp_path / "cal.safetensors"
+    cal_file.write_bytes(b"dummy")
+
+    def _mk_model() -> _DummyLM:
+        m = _DummyLM(with_moe=True)
+        m.load_state_dict({k: v.clone() for k, v in base_state.items()})
+        return m
+
+    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+
+    ref_dir = tmp_path / "moe_ref"
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        ref_dir,
+        devices=[],
+        rows=4,
+        cols=6,
+        flush_rows=2,
+        samples=1,
+        seed=5,
+        tf32=False,
+        grad_ckpt=False,
+        resume=False,
+        collect_moe_experts=True,
+        expert_gateup_full_hout=True,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+
+    res_dir = tmp_path / "moe_res"
+    orig_save = yf._save_partial_ckpt
+
+    def _crash_after_row2(ckpt_path: Path, payload: dict) -> bool:
+        ok = orig_save(ckpt_path, payload)
+        assert ok
+        raise RuntimeError("simulated moe disconnect")
+
+    monkeypatch.setattr(yf, "_save_partial_ckpt", _crash_after_row2)
+    try:
+        yf.collect_yaqa_1pass(
+            model_dir,
+            cal_file,
+            res_dir,
+            devices=[],
+            rows=4,
+            cols=6,
+            flush_rows=2,
+            samples=1,
+            seed=5,
+            tf32=False,
+            grad_ckpt=False,
+            resume=True,
+            collect_moe_experts=True,
+            expert_gateup_full_hout=True,
+            save_workers=2,
+            max_ram_gb=8.0,
+            backend="hf",
+        )
+        raise AssertionError("Expected simulated moe disconnect")
+    except RuntimeError as exc:
+        assert "simulated moe disconnect" in str(exc)
+
+    monkeypatch.setattr(yf, "_save_partial_ckpt", orig_save)
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        res_dir,
+        devices=[],
+        rows=4,
+        cols=6,
+        flush_rows=2,
+        samples=1,
+        seed=5,
+        tf32=False,
+        grad_ckpt=False,
+        resume=True,
+        collect_moe_experts=True,
+        expert_gateup_full_hout=True,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+
+    assert not list(res_dir.glob("_yaqa_partial_*.pt"))
+    ref_files = sorted(p.name for p in ref_dir.glob("*.safetensors"))
+    res_files = sorted(p.name for p in res_dir.glob("*.safetensors"))
+    assert ref_files == res_files and len(ref_files) > 0
+    for fname in ref_files:
+        ta = load_file(str(ref_dir / fname), device="cpu")
+        tb = load_file(str(res_dir / fname), device="cpu")
+        assert set(ta.keys()) == set(tb.keys())
+        for k in ta:
+            assert torch.equal(ta[k], tb[k]), f"Mismatch in {fname}:{k}"
+
+
+def test_collect_yaqa_partial_ckpt_mismatch_corrupt_and_no_resume(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import pack_llama.yaqa_fast as yf
+
+    torch.manual_seed(303)
+    base_state = _DummyLM().state_dict()
+    cal_rows = [torch.randint(0, 32, (6,), dtype=torch.long) for _ in range(4)]
+    model_dir = tmp_path / "model_m"
+    model_dir.mkdir()
+    cal_file = tmp_path / "cal.safetensors"
+    cal_file.write_bytes(b"dummy")
+
+    seen_models: list[_DummyLM] = []
+
+    def _mk_model() -> _DummyLM:
+        m = _DummyLM()
+        m.load_state_dict({k: v.clone() for k, v in base_state.items()})
+        seen_models.append(m)
+        return m
+
+    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+
+    # Build a valid baseline checkpoint payload for direct mismatch tests.
+    dims = {"model.layers.0.proj": 12, "model.layers.0.down_proj": 12}
+    base_meta = yf._build_partial_ckpt_meta(
+        model_dir=model_dir,
+        rows=4,
+        seqlen=6,
+        cal_hash=yf._hash_cal_rows(cal_rows),
+        samples=1,
+        temperature=1.0,
+        seed=0,
+        tf32=False,
+        targets_hash=yf._hash_targets(dims),
+        moe_layers_hash="",
+        expert_gateup_full_hout=False,
+        pass_index=1,
+        total_passes=1,
+    )
+
+    def _write_ckpt(path: Path, meta_overrides: dict, *, drop_moe: bool = False) -> None:
+        payload = {
+            "meta": {**base_meta, "completed_rows": 2, **meta_overrides},
+            "hout_packed": {k: torch.zeros((n * (n + 1) // 2,), dtype=torch.float32) for k, n in dims.items()},
+            "hout_diag": {k: torch.zeros((n,), dtype=torch.float32) for k, n in dims.items()},
+            "tok_counts": {k: 12 for k in dims},
+        }
+        if not drop_moe and meta_overrides.get("moe_layers_hash"):
+            payload["moe_accum"] = None
+        assert yf._save_partial_ckpt(path, payload)
+
+    # Reject mismatched rows, seqlen, samples, targets_hash, pass_index, cal_hash, seed, tf32.
+    for bad in (
+        {"rows": 8},
+        {"seqlen": 12},
+        {"samples": 2},
+        {"targets_hash": "deadbeef"},
+        {"pass_index": 2},
+        {"cal_hash": "badhash"},
+        {"seed": 99},
+        {"tf32": True},
+        {"total_passes": 3},
+        {"completed_rows": 0},
+        {"completed_rows": 4},
+    ):
+        ck = tmp_path / "mismatch.pt"
+        _write_ckpt(ck, bad)
+        loaded = yf._load_partial_ckpt(ck, base_meta, dims)
+        assert loaded is None, f"Should reject mismatch {bad}"
+        assert not ck.exists()
+        err = capsys.readouterr().err
+        assert "Warning: ignoring partial checkpoint" in err
+
+    # Reject missing moe_accum when MoE layers are active.
+    moe_meta = {**base_meta, "moe_layers_hash": "abc123"}
+    ck_moe = tmp_path / "missing_moe.pt"
+    _write_ckpt(ck_moe, {"moe_layers_hash": "abc123"}, drop_moe=True)
+    assert yf._load_partial_ckpt(ck_moe, moe_meta, dims, expected_moe_layers={0}) is None
+    assert not ck_moe.exists()
+    assert "missing moe_accum" in capsys.readouterr().err
+
+    # Corrupted bytes file is warned, deleted, and run restarts cleanly from row 0.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    corrupt_ckpt = corrupt_dir / "_yaqa_partial_pass1.pt"
+    corrupt_ckpt.write_bytes(b"not a valid torch checkpoint")
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        corrupt_dir,
+        devices=[],
+        rows=4,
+        cols=6,
+        flush_rows=2,
+        samples=1,
+        seed=0,
+        tf32=False,
+        grad_ckpt=False,
+        resume=True,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+    assert seen_models[-1].forward_calls == 4
+    assert not corrupt_ckpt.exists()
+    assert "Warning: ignoring partial checkpoint" in capsys.readouterr().err
+
+    # resume=False ignores a valid partial checkpoint and runs all 4 rows fresh.
+    no_res_dir = tmp_path / "no_resume"
+    no_res_dir.mkdir()
+    valid_ckpt = no_res_dir / "_yaqa_partial_pass1.pt"
+    _write_ckpt(valid_ckpt, {})
+    assert valid_ckpt.is_file()
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        no_res_dir,
+        devices=[],
+        rows=4,
+        cols=6,
+        flush_rows=2,
+        samples=1,
+        seed=0,
+        tf32=False,
+        grad_ckpt=False,
+        resume=False,
+        save_workers=2,
+        max_ram_gb=8.0,
+        backend="hf",
+    )
+    assert seen_models[-1].forward_calls == 4
+    assert not valid_ckpt.exists()

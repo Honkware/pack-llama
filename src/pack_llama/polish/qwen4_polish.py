@@ -36,6 +36,7 @@ from .autograd import (
     should_run_polish,
     ste_fp16,
 )
+from .stream import resolve_teacher_cache_path
 
 # Check optional autograd-capable FLA package once (note: exllamav3.vendor.fla is forward-only).
 try:
@@ -1221,29 +1222,6 @@ def evaluate_engine_gate(
         True,
         f"accepted: engine kl {before_kl:.6g} -> {after_kl:.6g}, p99 {before_p99:.6g} -> {after_p99:.6g}",
     )
-
-
-def resolve_teacher_cache_path(
-    out_dir: Path,
-    teacher_cache_path: Path | str | None = None,
-) -> Path | None:
-    """Resolve explicit, env-configured (PACK_LLAMA_TEACHER_CACHE), or auto-discovered cache."""
-    if teacher_cache_path is not None:
-        return Path(teacher_cache_path)
-    env_val = os.environ.get("PACK_LLAMA_TEACHER_CACHE", "").strip()
-    if env_val:
-        return Path(env_val)
-    parent = out_dir.parent
-    for cand_name in (
-        "qwen4_teacher_pre_head.safetensors",
-        "qwen4_teacher_pre_head.pt",
-        "teacher_pre_head.safetensors",
-        "teacher_pre_head.pt",
-    ):
-        cand = parent / cand_name
-        if cand.is_file():
-            return cand
-    return None
 
 
 def _load_teacher_cache_any(

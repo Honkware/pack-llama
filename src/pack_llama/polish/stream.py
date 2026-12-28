@@ -2,11 +2,36 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Any
 
 import torch
+
+
+def resolve_teacher_cache_path(
+    out_dir: Path,
+    teacher_cache_path: Path | str | None = None,
+) -> Path | None:
+    """Resolve explicit, env-configured (PACK_LLAMA_TEACHER_CACHE), or auto-discovered cache."""
+    if teacher_cache_path is not None:
+        return Path(teacher_cache_path)
+    env_val = os.environ.get("PACK_LLAMA_TEACHER_CACHE", "").strip()
+    if env_val:
+        return Path(env_val)
+    parent = out_dir.parent
+    for cand_name in (
+        "qwen4_teacher_pre_head.safetensors",
+        "qwen4_teacher_pre_head.pt",
+        "teacher_pre_head.safetensors",
+        "teacher_pre_head.pt",
+    ):
+        cand = parent / cand_name
+        if cand.is_file():
+            return cand
+    return None
 
 
 def recommend_stage5_tuning(
