@@ -22,6 +22,12 @@ from .autograd import (
     topk_cakld_loss,
     validate_reconstruct_slice_args,
 )
+from .moe_grouped import (
+    EXL3GroupedLinearAutograd,
+    EXL3GroupedProjection,
+    Qwen4GroupedMoEExperts,
+    grouped_mm_dispatch,
+)
 from .qwen4_polish import (
     Qwen4DecoderBlock,
     Qwen4DenseMLP,
@@ -77,10 +83,13 @@ from .stream import (
     stream_active_moe_experts,
     streamed_layer_stage5_step,
 )
+from .triton_kernels import polish_acceleration_status
 
 __all__ = [
     "DiagonalFisherTrustRegion",
     "EXL3BilateralAutograd",
+    "EXL3GroupedLinearAutograd",
+    "EXL3GroupedProjection",
     "EXL3SvhAutograd",
     "POLISH_AUTO_MAX_BPW",
     "POLISH_HARD_DISABLE_BPW",
@@ -88,6 +97,7 @@ __all__ = [
     "Qwen4DenseMLP",
     "Qwen4GDNLayer",
     "Qwen4GatedResidual",
+    "Qwen4GroupedMoEExperts",
     "Qwen4MoEMLP",
     "Qwen4PLELayer",
     "Qwen4PolishConfig",
@@ -128,9 +138,11 @@ __all__ = [
     "evaluate_step0_parity",
     "exl3_bilateral_linear",
     "exl3_svh_linear",
+    "grouped_mm_dispatch",
     "is_qwen4_architecture",
     "load_shard_map",
     "parse_qwen4_config",
+    "polish_acceleration_status",
     "recommend_stage5_tuning",
     "resolve_teacher_cache_path",
     "run_closed_form_block_ridge_polish",

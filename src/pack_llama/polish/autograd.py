@@ -11,6 +11,7 @@ import torch
 
 from ..contract import VALID_EXL3_BITS
 from ..specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
+from .triton_kernels import _HAS_TRITON, triton_skewed_fkl_chunk_pass2
 
 try:
     import exllamav3_ext
@@ -541,9 +542,14 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                 if use_bf16:
                     w_had_bf = w_had.to(torch.bfloat16)
                     if need_svh and dsvh is not None and x_s_bf is not None:
-                        u_slice = (x_s_bf @ w_had_bf).float()
-                        dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                        del u_slice
+                        dsvh_acc = torch.zeros((n_slice,), dtype=torch.float32, device=x.device)
+                        n_rows_x = x_s_bf.shape[0]
+                        for r0 in range(0, n_rows_x, 2048):
+                            r1 = min(r0 + 2048, n_rows_x)
+                            u_tile = (x_s_bf[r0:r1] @ w_had_bf).float()
+                            dsvh_acc.add_((dy_slice[r0:r1] * u_tile).sum(dim=0))
+                        dsvh[n_offset : n_offset + n_slice] = dsvh_acc
+                        del dsvh_acc
                     if need_gx and gx_s is not None and svh32 is not None:
                         dy_s_bf = (dy_slice * svh32[n_offset : n_offset + n_slice]).to(
                             torch.bfloat16
@@ -708,25 +714,34 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
             wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)  # [C, D]
             ls_c, jac_s = _chunk_logits(hs, wc)
             lt_c, _ = _chunk_logits(ht, wc)
-            log_q = ls_c - lse_s.unsqueeze(-1)
-            log_p = lt_c - lse_t.unsqueeze(-1)
-            q = torch.exp(log_q)
-            p = torch.exp(log_p)
-            qj = q * jac_s if jac_s is not None else q * base_jac
-
-            if a > 0.0:
-                mix = (a * p + (1.0 - a) * q).clamp(min=eps)
-                d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
-                r = (1.0 - a) * (p / mix)
-                w_dot_q = w_dot_q + (r * q).sum(dim=-1)
+            if hs.is_cuda and _HAS_TRITON:
+                qj, qjr, d_c, wdq_c = triton_skewed_fkl_chunk_pass2(
+                    ls_c, lt_c, lse_s, lse_t, jac_s, a, base_jac, eps
+                )
+                d_tok = d_tok + d_c
+                w_dot_q = w_dot_q + wdq_c
                 qw_acc = qw_acc + qj @ wc
-                qrw_acc = qrw_acc + (qj * r) @ wc
+                qrw_acc = qrw_acc + qjr @ wc
             else:
-                d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
-                w_dot_q = w_dot_q + p.sum(dim=-1)
-                qw_acc = qw_acc + qj @ wc
-                pj = p * jac_s if jac_s is not None else p * base_jac
-                qrw_acc = qrw_acc + pj @ wc
+                log_q = ls_c - lse_s.unsqueeze(-1)
+                log_p = lt_c - lse_t.unsqueeze(-1)
+                q = torch.exp(log_q)
+                p = torch.exp(log_p)
+                qj = q * jac_s if jac_s is not None else q * base_jac
+
+                if a > 0.0:
+                    mix = (a * p + (1.0 - a) * q).clamp(min=eps)
+                    d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
+                    r = (1.0 - a) * (p / mix)
+                    w_dot_q = w_dot_q + (r * q).sum(dim=-1)
+                    qw_acc = qw_acc + qj @ wc
+                    qrw_acc = qrw_acc + (qj * r) @ wc
+                else:
+                    d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
+                    w_dot_q = w_dot_q + p.sum(dim=-1)
+                    qw_acc = qw_acc + qj @ wc
+                    pj = p * jac_s if jac_s is not None else p * base_jac
+                    qrw_acc = qrw_acc + pj @ wc
 
         d_tok_pos = d_tok.clamp(min=0.0)
         if h_delta > 0.0:

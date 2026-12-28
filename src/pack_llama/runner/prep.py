@@ -616,7 +616,15 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
     if ext_spec is not None:
         try:
             ext_mod = importlib.import_module("exllamav3_ext")
-            for sym in ("quantize_tiles", "dequantize_tiles", "bc_gemm", "hgemm"):
+            for sym in (
+                "quantize_tiles",
+                "dequantize_tiles",
+                "bc_gemm",
+                "hgemm",
+                "reconstruct_had_slice",
+                "reconstruct_had_batch",
+                "hgemm_recon",
+            ):
                 ext_symbols[sym] = hasattr(ext_mod, sym)
         except Exception as exc:
             print(f"[pack-llama] warn: could not import exllamav3_ext: {exc}", file=sys.stderr)
@@ -672,6 +680,9 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
         "exllamav3_ext_symbols": ext_symbols,
         "viterbi_v2_ready": viterbi_v2_ready,
         "triton_gather_ready": triton_gather_ready,
+        "polish_acceleration": importlib.import_module(
+            "pack_llama.polish.triton_kernels"
+        ).polish_acceleration_status(),
         "warnings": warnings,
     }
 

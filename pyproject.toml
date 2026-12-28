@@ -20,6 +20,11 @@ dependencies = [
 
 [project.optional-dependencies]
 adjoint = ["transformers>=4.45"]
+fast = [
+    "einops>=0.8",
+    "flash-linear-attention>=0.2; sys_platform == 'linux'",
+    "triton>=3.0; sys_platform == 'linux'",
+]
 xet = ["hf-xet>=1.1"]
 dev = ["mypy>=1.14", "pytest>=8.3", "ruff>=0.8"]
 

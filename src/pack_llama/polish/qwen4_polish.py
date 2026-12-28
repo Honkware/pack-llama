@@ -36,6 +36,11 @@ from .autograd import (
     should_run_polish,
     ste_fp16,
 )
+from .moe_grouped import (
+    _HAS_RECONSTRUCT_HAD_BATCH,
+    EXL3GroupedProjection,
+    Qwen4GroupedMoEExperts,
+)
 from .stream import resolve_teacher_cache_path
 
 # Check optional autograd-capable FLA package once (note: exllamav3.vendor.fla is forward-only).
@@ -1037,15 +1042,17 @@ class Qwen4MoEMLP(nn.Module):
         self,
         router_w: torch.Tensor,
         top_k: int,
-        experts: Sequence[Qwen4DenseMLP],
+        experts: Sequence[Qwen4DenseMLP] = (),
         *,
         shared_expert: Qwen4DenseMLP | None = None,
         shared_expert_gate_w: torch.Tensor | None = None,
+        grouped_experts: Qwen4GroupedMoEExperts | None = None,
     ) -> None:
         super().__init__()
         self.register_buffer("router_w", router_w.detach().float().clone(), persistent=False)
         self.top_k = int(top_k)
         self.experts = nn.ModuleList(experts)
+        self.grouped_experts = grouped_experts
         self.shared_expert = shared_expert
         if shared_expert_gate_w is not None:
             self.register_buffer(
@@ -1062,41 +1069,57 @@ class Qwen4MoEMLP(nn.Module):
         hidden = orig_shape[-1]
         x_flat = x.reshape(-1, hidden)
         num_tok = x_flat.shape[0]
+        num_experts = (
+            int(self.grouped_experts.gate_proj._meta.num_experts)
+            if self.grouped_experts is not None
+            else len(self.experts)
+        )
 
-        k_eff = min(self.top_k, len(self.experts))
+        k_eff = min(self.top_k, num_experts)
         logits = F.linear(x_flat.float(), self.router_w.float())
         probs = torch.softmax(logits, dim=-1)
         topk_w, topk_idx = torch.topk(probs, k=k_eff, dim=-1)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-12)
 
-        # Single GPU sort + single bincount sync replaces 256x torch.where syncs per layer.
+        # Single GPU sort + single bincount replaces 256x torch.where syncs per layer.
         flat_e = topk_idx.reshape(-1)
         order = torch.argsort(flat_e, stable=True)
         sorted_e = flat_e.index_select(0, order)
-        counts = torch.bincount(sorted_e, minlength=len(self.experts)).tolist()
+        counts_t = torch.bincount(sorted_e, minlength=num_experts)
         tok_order = order // k_eff
         x_sorted = x_flat.index_select(0, tok_order)
 
-        y_chunks: list[torch.Tensor] = []
-        active_count = 0
-        offset = 0
-        for e_id, cnt in enumerate(counts):
-            if cnt == 0:
-                continue
-            active_count += 1
-            x_e = x_sorted.narrow(0, offset, cnt)
-            y_chunks.append(self.experts[e_id](x_e).float())
-            offset += cnt
-        self.last_active_experts = active_count
-
-        if y_chunks:
-            y_all = torch.cat(y_chunks, dim=0)
+        if self.grouped_experts is not None:
+            # Zero-sync path: keep offs on device and avoid .tolist().
+            offs = torch.cumsum(counts_t, dim=0, dtype=torch.int32)
+            y_all = self.grouped_experts(x_sorted, sorted_e, offs).float()
+            self.last_active_experts = num_experts
             w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
             out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device).index_add(
                 0, tok_order, y_all * w_sorted
             )
         else:
-            out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device)
+            counts = counts_t.tolist()
+            y_chunks: list[torch.Tensor] = []
+            active_count = 0
+            offset = 0
+            for e_id, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                active_count += 1
+                x_e = x_sorted.narrow(0, offset, cnt)
+                y_chunks.append(self.experts[e_id](x_e).float())
+                offset += cnt
+            self.last_active_experts = active_count
+
+            if y_chunks:
+                y_all = torch.cat(y_chunks, dim=0)
+                w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+                out = torch.zeros(
+                    (num_tok, hidden), dtype=torch.float32, device=x.device
+                ).index_add(0, tok_order, y_all * w_sorted)
+            else:
+                out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device)
 
         if self.shared_expert is not None:
             sh = self.shared_expert(x_flat).float()
@@ -1489,6 +1512,7 @@ def _build_qwen4_runner_from_shards(
     slice_cols: int = 2048,
     multi_gpu: bool = True,
     ple_embeddings: dict[int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
+    use_grouped_moe: bool | None = None,
 ) -> tuple[
     nn.Embedding,
     nn.ModuleList,
@@ -1762,16 +1786,143 @@ def _build_qwen4_runner_from_shards(
             router_w = _get_tensor(f"{mk}.gate.weight")
             if router_w is None:
                 raise KeyError(f"Missing MoE router weight {mk}.gate.weight")
-            experts: list[Qwen4DenseMLP] = []
-            for e_idx in range(cfg.num_experts):
-                ek = f"{mk}.experts.{e_idx}"
-                experts.append(
-                    Qwen4DenseMLP(
-                        gate_proj=_wrap_linear(f"{ek}.gate_proj", l_dev, group_tag="expert"),
-                        up_proj=_wrap_linear(f"{ek}.up_proj", l_dev, group_tag="expert"),
-                        down_proj=_wrap_linear(f"{ek}.down_proj", l_dev, group_tag="expert"),
+
+            def _can_group_experts(
+                _mk: str = mk, _l_dev: torch.device = l_dev
+            ) -> tuple[bool, bool]:
+                """Return (eligible, is_packed_exl3)."""
+                if use_grouped_moe is False or cfg.num_experts <= 0:
+                    return False, False
+                all_packed = True
+                all_dense = True
+                for e_idx in range(cfg.num_experts):
+                    for p_name in ("gate_proj", "up_proj", "down_proj"):
+                        kp = f"{_mk}.experts.{e_idx}.{p_name}"
+                        if f"{kp}.bias" in shard_map:
+                            return False, False
+                        has_p = (
+                            f"{kp}.trellis" in shard_map
+                            and f"{kp}.suh" in shard_map
+                            and f"{kp}.svh" in shard_map
+                        )
+                        has_d = f"{kp}.weight" in shard_map
+                        all_packed = all_packed and has_p
+                        all_dense = all_dense and has_d
+                if all_packed:
+                    auto_ok = _HAS_RECONSTRUCT_HAD_BATCH and _l_dev.type == "cuda"
+                    if not (auto_ok or use_grouped_moe is True):
+                        return False, False
+                    t0 = _get_tensor(f"{_mk}.experts.0.gate_proj.trellis")
+                    t1 = _get_tensor(f"{_mk}.experts.0.down_proj.trellis")
+                    if t0 is None or t1 is None:
+                        return False, False
+                    shapes_ok = (
+                        t0.shape[0] * 16 % 128 == 0
+                        and t0.shape[1] * 16 % 128 == 0
+                        and t1.shape[0] * 16 % 128 == 0
+                        and t1.shape[1] * 16 % 128 == 0
                     )
+                    return shapes_ok, True
+                if use_grouped_moe is True and all_dense:
+                    return True, False
+                return False, False
+
+            can_group, grp_is_packed = _can_group_experts()
+            experts: list[Qwen4DenseMLP] = []
+            grouped_mod: Qwen4GroupedMoEExperts | None = None
+            if can_group:
+                grp_projs: dict[str, EXL3GroupedProjection] = {}
+                for p_name in ("gate_proj", "up_proj", "down_proj"):
+                    if grp_is_packed:
+                        t_list: list[torch.Tensor] = []
+                        svh_list: list[torch.Tensor] = []
+                        suh_list: list[torch.Tensor] = []
+                        kb_list: list[float] = []
+                        mcg_list: list[bool] = []
+                        mul1_list: list[bool] = []
+                        row_keys: list[str] = []
+                        orig_dt = torch.float16
+                        for e_idx in range(cfg.num_experts):
+                            kp = f"{mk}.experts.{e_idx}.{p_name}"
+                            tr = _get_tensor(f"{kp}.trellis")
+                            su = _get_tensor(f"{kp}.suh")
+                            sv = _get_tensor(f"{kp}.svh")
+                            assert tr is not None and su is not None and sv is not None
+                            if e_idx == 0:
+                                orig_dt = sv.dtype
+                            t_list.append(tr)
+                            suh_list.append(su)
+                            svh_list.append(sv)
+                            kb_list.append(float(tr.shape[2]) / 16.0)
+                            mcg_flag = f"{kp}.mcg" in shard_map
+                            mcg_list.append(mcg_flag)
+                            mul1_list.append((f"{kp}.mul1" in shard_map) or (not mcg_flag))
+                            row_keys.append(f"{kp}.svh")
+                        g_proj = EXL3GroupedProjection(
+                            t_list,
+                            svh_list,
+                            suh_list,
+                            k_bits_list=kb_list,
+                            mcg_list=mcg_list,
+                            mul1_list=mul1_list,
+                            is_rotated=True,
+                            row_keys=row_keys,
+                            device=l_dev,
+                        )
+                        used_compressed += cfg.num_experts
+                        stack_key = f"{mk}.experts.{p_name}.svh_grouped"
+                        exp_fn = g_proj.effective_svh
+                        exp_fn_wrapped: Callable[[], torch.Tensor]
+
+                        def _make_grouped_export(
+                            _fn: Callable[[], torch.Tensor] = exp_fn,
+                            _rk: tuple[str, ...] = tuple(row_keys),
+                        ) -> Callable[[], torch.Tensor]:
+                            def _export() -> torch.Tensor:
+                                return _fn()
+
+                            _export._row_keys = _rk  # type: ignore[attr-defined]
+                            return _export
+
+                        exp_fn_wrapped = _make_grouped_export()
+                        trainable.append(
+                            (stack_key, g_proj.svh_delta, exp_fn_wrapped, orig_dt, True, "expert")
+                        )
+                    else:
+                        w_list: list[torch.Tensor] = []
+                        svh_list = []
+                        suh_list = []
+                        for e_idx in range(cfg.num_experts):
+                            kp = f"{mk}.experts.{e_idx}.{p_name}"
+                            w_t = _get_tensor(f"{kp}.weight")
+                            assert w_t is not None
+                            w_kn = w_t.to(torch.float32).T.contiguous()
+                            w_list.append(w_kn)
+                            suh_list.append(torch.ones((w_kn.shape[0],), dtype=torch.float32))
+                            svh_list.append(torch.ones((w_kn.shape[1],), dtype=torch.float32))
+                        g_proj = EXL3GroupedProjection(
+                            w_list,
+                            svh_list,
+                            suh_list,
+                            is_rotated=False,
+                            device=l_dev,
+                        )
+                    grp_projs[p_name] = g_proj
+                grouped_mod = Qwen4GroupedMoEExperts(
+                    gate_proj=grp_projs["gate_proj"],
+                    up_proj=grp_projs["up_proj"],
+                    down_proj=grp_projs["down_proj"],
                 )
+            else:
+                for e_idx in range(cfg.num_experts):
+                    ek = f"{mk}.experts.{e_idx}"
+                    experts.append(
+                        Qwen4DenseMLP(
+                            gate_proj=_wrap_linear(f"{ek}.gate_proj", l_dev, group_tag="expert"),
+                            up_proj=_wrap_linear(f"{ek}.up_proj", l_dev, group_tag="expert"),
+                            down_proj=_wrap_linear(f"{ek}.down_proj", l_dev, group_tag="expert"),
+                        )
+                    )
             shared_mlp: Qwen4DenseMLP | None = None
             sh_gate_w: torch.Tensor | None = None
             if (
@@ -1791,6 +1942,7 @@ def _build_qwen4_runner_from_shards(
                 experts=experts,
                 shared_expert=shared_mlp,
                 shared_expert_gate_w=sh_gate_w.to(l_dev) if sh_gate_w is not None else None,
+                grouped_experts=grouped_mod,
             ).to(l_dev)
         else:
             mlp_mod = Qwen4DenseMLP(
@@ -1936,6 +2088,7 @@ def run_qwen4_exl3_polish(
     use_checkpoint: bool = True,
     micro_batch_size: int | None = None,
     checkpoint_stride: int | None = None,
+    use_grouped_moe: bool | None = None,
 ) -> dict[str, Any]:
     """Native compressed-EXL3 differentiable polish for Qwen4 / Qwen4Exp checkpoints."""
     if mode == "off" or not should_run_polish(bits, force=force):
@@ -2021,6 +2174,7 @@ def run_qwen4_exl3_polish(
             slice_cols=slice_cols,
             multi_gpu=multi_gpu,
             ple_embeddings=eff_ple_embeddings,
+            use_grouped_moe=use_grouped_moe,
         )
     except Exception:
         ple_cleanup()
@@ -2230,10 +2384,14 @@ def run_qwen4_exl3_polish(
     cur_mbs, cur_stride = _resolve_qwen4_runtime_batching(
         dev, accum, micro_batch_size, checkpoint_stride, use_checkpoint
     )
+    used_grouped_moe = any(
+        getattr(getattr(blk, "mlp", None), "grouped_experts", None) is not None for blk in blocks
+    )
     print(
         f"[qwen4-polish] start arch={cfg.arch} params={len(trainable)} "
         f"compressed={used_compressed} steps={total_steps} accum={accum} "
         f"mbs={cur_mbs} ckpt_stride={cur_stride} fla={int(_HAS_FLA_AUTOGRAD)} "
+        f"grouped_moe={int(used_grouped_moe)} "
         f"val={eval_val_count}/{len(val_batches)} step0_rel={parity_rel_err:.4f} step0_cos={parity_cos_sim:.5f} "
         f"before_eng={before_engine_kld['mean']:.5f} (p99={before_engine_kld['p99']:.5f}) "
         f"before_run={before_kld['mean']:.5f}",
@@ -2414,6 +2572,23 @@ def run_qwen4_exl3_polish(
     export_updates: dict[str, torch.Tensor] = {}
     with torch.no_grad():
         for key, _p, export_fn, dt, is_rel, _ in trainable:
+            row_keys = getattr(export_fn, "_row_keys", None)
+            if row_keys is not None:
+                eff_t = export_fn().detach().float()
+                g_snap = (
+                    ema_grads.get(key) if (ulp_snap and is_rel and dt == torch.float16) else None
+                )
+                snapped = (
+                    _snap_fp16_local(eff_t, g_snap.to(eff_t.device), midpoint_band=0.5)
+                    .to(dt)
+                    .cpu()
+                    if g_snap is not None
+                    else eff_t.to(dt).cpu()
+                )
+                for e_idx, ek in enumerate(row_keys):
+                    if ek in shard_map:
+                        export_updates[ek] = snapped[e_idx].contiguous()
+                continue
             if key not in shard_map:
                 continue
             eff_t = export_fn().detach().float()
