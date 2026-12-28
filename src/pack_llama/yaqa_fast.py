@@ -647,8 +647,118 @@ def _discover_hf_moe_blocks(
     return found
 
 
+def _extract_wmap_tensor(hook: Any, key: str) -> torch.Tensor | None:
+    """Return a non-meta detached tensor for `key` from an accelerate hook or SequentialHook."""
+    if hook is None:
+        return None
+    hooks_to_check = [hook]
+    sub_hooks = getattr(hook, "hooks", None)
+    if sub_hooks:
+        hooks_to_check.extend(sub_hooks)
+    for h in hooks_to_check:
+        wmap = getattr(h, "weights_map", None)
+        if wmap is not None and key in wmap:
+            resolved = wmap[key]
+            if isinstance(resolved, torch.Tensor) and not getattr(resolved, "is_meta", False):
+                return resolved.detach()
+    return None
+
+
+def _get_mod_index(root_mod: Any) -> tuple[dict[int, str], dict[str, Any]]:
+    """Build and cache `(id_to_name, name_to_mod)` on `root_mod` for fast ancestor hook lookups."""
+    cached = getattr(root_mod, "_yaqa_mod_index", None)
+    if cached is not None:
+        return cached
+    id_to_name: dict[int, str] = {}
+    name_to_mod: dict[str, Any] = {}
+    for name, sub in root_mod.named_modules():
+        id_to_name[id(sub)] = name
+        name_to_mod[name] = sub
+    cached = (id_to_name, name_to_mod)
+    try:
+        root_mod._yaqa_mod_index = cached
+    except (AttributeError, TypeError):
+        pass
+    return cached
+
+
+def _resolve_param_tensor(
+    mod: Any,
+    param_name: str,
+    *,
+    parent_mod: Any = None,
+    parent_prefix: str = "",
+    root_mod: Any = None,
+) -> torch.Tensor | None:
+    """Resolve a module parameter/tensor, materializing accelerate meta tensors via `_hf_hook.weights_map`."""
+    t = getattr(mod, param_name, None)
+    if not isinstance(t, torch.Tensor):
+        return None
+    if not getattr(t, "is_meta", False):
+        return t.detach()
+
+    resolved = _extract_wmap_tensor(getattr(mod, "_hf_hook", None), param_name)
+    if resolved is not None:
+        return resolved
+
+    full_key = f"{parent_prefix}.{param_name}" if parent_prefix else param_name
+    if parent_mod is not None:
+        resolved = _extract_wmap_tensor(getattr(parent_mod, "_hf_hook", None), full_key)
+        if resolved is not None:
+            return resolved
+
+        # Walk parent_mod submodules in case an ancestor block (e.g. `experts` or `mlp`) owns the hook.
+        target_rel = parent_prefix
+        for rel_name, sub in parent_mod.named_modules():
+            if sub is mod:
+                target_rel = rel_name
+                break
+        for anc_name, anc_mod in parent_mod.named_modules():
+            ahook = getattr(anc_mod, "_hf_hook", None)
+            if ahook is None:
+                continue
+            if anc_name == "":
+                rel_key = f"{target_rel}.{param_name}" if target_rel else param_name
+            elif target_rel == anc_name:
+                rel_key = param_name
+            elif target_rel.startswith(anc_name + "."):
+                sub_rel = target_rel[len(anc_name) + 1 :]
+                rel_key = f"{sub_rel}.{param_name}" if sub_rel else param_name
+            else:
+                continue
+            resolved = _extract_wmap_tensor(ahook, rel_key)
+            if resolved is not None:
+                return resolved
+
+    if root_mod is not None:
+        id_to_name, name_to_mod = _get_mod_index(root_mod)
+        mod_path = id_to_name.get(id(mod))
+        if mod_path is not None:
+            parts = mod_path.split(".") if mod_path else []
+            for cut in range(len(parts), -1, -1):
+                anc_path = ".".join(parts[:cut])
+                anc_mod = name_to_mod.get(anc_path)
+                if anc_mod is None:
+                    continue
+                ahook = getattr(anc_mod, "_hf_hook", None)
+                if ahook is None:
+                    continue
+                sub_rel = ".".join(parts[cut:])
+                rel_key = f"{sub_rel}.{param_name}" if sub_rel else param_name
+                resolved = _extract_wmap_tensor(ahook, rel_key)
+                if resolved is not None:
+                    return resolved
+
+    raise RuntimeError(
+        f"Cannot materialize meta tensor {full_key} on {type(mod).__name__}; "
+        "no backing tensor found in _hf_hook.weights_map"
+    )
+
+
 def _extract_hf_moe_expert_tensors(
     mlp: Any,
+    *,
+    root_mod: Any = None,
 ) -> tuple[
     int,
     int,
@@ -685,26 +795,74 @@ def _extract_hf_moe_expert_tensors(
     experts = getattr(mlp, "experts", None)
     if isinstance(experts, torch.nn.ModuleList) and len(experts) > 0:
         n_exp = len(experts)
-        dw = [e.down_proj.weight for e in experts]
-        gw = [e.gate_proj.weight for e in experts]
-        uw = [e.up_proj.weight for e in experts]
-        inter = int(dw[0].shape[1])
-        return n_exp, inter, "out_in", dw, gw, uw
+        dw_list: list[torch.Tensor] = []
+        gw_list: list[torch.Tensor] = []
+        uw_list: list[torch.Tensor] = []
+        for idx, e in enumerate(experts):
+            d_w = _resolve_param_tensor(
+                e.down_proj,
+                "weight",
+                parent_mod=mlp,
+                parent_prefix=f"experts.{idx}.down_proj",
+                root_mod=root_mod,
+            )
+            g_w = _resolve_param_tensor(
+                e.gate_proj,
+                "weight",
+                parent_mod=mlp,
+                parent_prefix=f"experts.{idx}.gate_proj",
+                root_mod=root_mod,
+            )
+            u_w = _resolve_param_tensor(
+                e.up_proj,
+                "weight",
+                parent_mod=mlp,
+                parent_prefix=f"experts.{idx}.up_proj",
+                root_mod=root_mod,
+            )
+            if d_w is None or g_w is None or u_w is None:
+                raise RuntimeError(f"Missing MoE expert weight tensor at experts.{idx}")
+            dw_list.append(d_w)
+            gw_list.append(g_w)
+            uw_list.append(u_w)
+        inter = int(dw_list[0].shape[1])
+        return n_exp, inter, "out_in", dw_list, gw_list, uw_list
 
     if experts is not None and hasattr(experts, "down_proj"):
-        dp = getattr(experts.down_proj, "weight", experts.down_proj)
+
+        def _resolve_expert_attr(attr_name: str) -> torch.Tensor | None:
+            raw = getattr(experts, attr_name, None)
+            if isinstance(raw, torch.Tensor):
+                return _resolve_param_tensor(
+                    experts,
+                    attr_name,
+                    parent_mod=mlp,
+                    parent_prefix="experts",
+                    root_mod=root_mod,
+                )
+            if raw is not None and isinstance(getattr(raw, "weight", None), torch.Tensor):
+                return _resolve_param_tensor(
+                    raw,
+                    "weight",
+                    parent_mod=mlp,
+                    parent_prefix=f"experts.{attr_name}",
+                    root_mod=root_mod,
+                )
+            return None
+
+        dp = _resolve_expert_attr("down_proj")
         if isinstance(dp, torch.Tensor) and dp.ndim == 3:
             n_exp = int(dp.shape[0])
             inter = int(dp.shape[2])
             gw_t: torch.Tensor | None = None
             uw_t: torch.Tensor | None = None
             if hasattr(experts, "gate_proj") and hasattr(experts, "up_proj"):
-                gp = getattr(experts.gate_proj, "weight", experts.gate_proj)
-                up = getattr(experts.up_proj, "weight", experts.up_proj)
+                gp = _resolve_expert_attr("gate_proj")
+                up = _resolve_expert_attr("up_proj")
                 if isinstance(gp, torch.Tensor) and isinstance(up, torch.Tensor):
                     gw_t, uw_t = gp, up
             elif hasattr(experts, "gate_up_proj"):
-                gup = getattr(experts.gate_up_proj, "weight", experts.gate_up_proj)
+                gup = _resolve_expert_attr("gate_up_proj")
                 if isinstance(gup, torch.Tensor) and gup.ndim == 3 and gup.shape[1] == 2 * inter:
                     gw_t = gup[:, :inter, :]
                     uw_t = gup[:, inter:, :]
@@ -719,38 +877,72 @@ def _compute_moe_routing(
     num_experts: int,
     *,
     default_top_k: int = 8,
+    root_mod: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Compute `(topk_idx, topk_weights)` from an MoE module's router on `x_mlp`."""
-    router = (
-        getattr(mlp, "gate", None)
-        or getattr(mlp, "router", None)
-        or getattr(mlp, "routing_gate", None)
-    )
+    router: Any = None
+    router_attr = ""
+    for r_attr in ("gate", "router", "routing_gate"):
+        cand = getattr(mlp, r_attr, None)
+        if cand is not None:
+            router = cand
+            router_attr = r_attr
+            break
     if router is None:
         return None
     x2 = x_mlp.detach().reshape(-1, int(x_mlp.shape[-1]))
     w_r: torch.Tensor | None = None
     b_r: torch.Tensor | None = None
     if isinstance(router, torch.nn.Linear):
-        w_r = router.weight.detach()
-        b_r = router.bias.detach() if router.bias is not None else None
+        w_r = _resolve_param_tensor(
+            router, "weight", parent_mod=mlp, parent_prefix=router_attr, root_mod=root_mod
+        )
+        b_r = _resolve_param_tensor(
+            router, "bias", parent_mod=mlp, parent_prefix=router_attr, root_mod=root_mod
+        )
+        if w_r is None:
+            return None
+        compute_dev = x2.device if x2.device.type == "cuda" else w_r.device
         logits = torch.nn.functional.linear(
-            x2.to(device=w_r.device, dtype=torch.float32),
-            w_r.float(),
-            b_r.float() if b_r is not None else None,
+            x2.to(device=compute_dev, dtype=torch.float32),
+            w_r.to(device=compute_dev, dtype=torch.float32),
+            b_r.to(device=compute_dev, dtype=torch.float32) if b_r is not None else None,
         )
     else:
         inner = getattr(router, "inner", None)
         if inner is not None and isinstance(getattr(inner, "weight", None), torch.Tensor):
-            w_r = inner.weight.detach()
-            b_raw = getattr(inner, "bias", None)
-            logits = x2.to(device=w_r.device, dtype=torch.float32) @ w_r.float()
-            if isinstance(b_raw, torch.Tensor):
-                logits = logits + b_raw.detach().to(device=w_r.device, dtype=torch.float32)
+            w_r = _resolve_param_tensor(
+                inner,
+                "weight",
+                parent_mod=mlp,
+                parent_prefix=f"{router_attr}.inner",
+                root_mod=root_mod,
+            )
+            b_raw = _resolve_param_tensor(
+                inner,
+                "bias",
+                parent_mod=mlp,
+                parent_prefix=f"{router_attr}.inner",
+                root_mod=root_mod,
+            )
+            if w_r is None:
+                return None
+            compute_dev = x2.device if x2.device.type == "cuda" else w_r.device
+            logits = x2.to(device=compute_dev, dtype=torch.float32) @ w_r.to(
+                device=compute_dev, dtype=torch.float32
+            )
+            if b_raw is not None:
+                logits = logits + b_raw.to(device=compute_dev, dtype=torch.float32)
         elif isinstance(getattr(router, "weight", None), torch.Tensor):
-            w_r = router.weight.detach()
+            w_r = _resolve_param_tensor(
+                router, "weight", parent_mod=mlp, parent_prefix=router_attr, root_mod=root_mod
+            )
+            if w_r is None:
+                return None
+            compute_dev = x2.device if x2.device.type == "cuda" else w_r.device
             logits = torch.nn.functional.linear(
-                x2.to(device=w_r.device, dtype=torch.float32), w_r.float()
+                x2.to(device=compute_dev, dtype=torch.float32),
+                w_r.to(device=compute_dev, dtype=torch.float32),
             )
         else:
             return None
@@ -1373,7 +1565,7 @@ def collect_yaqa_1pass(
                                     return
                                 _seen_bwd.add(tag)
                             n_exp, inter_m, layout, dw, gw, uw = _extract_hf_moe_expert_tensors(
-                                mlp_mod
+                                mlp_mod, root_mod=model
                             )
                             if n_exp <= 0 or dw is None:
                                 return
@@ -1388,9 +1580,9 @@ def collect_yaqa_1pass(
                                         expert_gateup_full_hout=expert_gateup_full_hout,
                                     ),
                                 )
-                            x_l = _moe_x.get(layer_idx)
+                            x_l = _moe_x.pop(layer_idx, None)
                             routing = (
-                                _compute_moe_routing(mlp_mod, x_l, n_exp)
+                                _compute_moe_routing(mlp_mod, x_l, n_exp, root_mod=model)
                                 if x_l is not None
                                 else None
                             )
@@ -1518,17 +1710,26 @@ def collect_yaqa_1pass(
                         ids = ids.unsqueeze(0)
                     elif ids.ndim > 2:
                         ids = ids.reshape(-1, ids.shape[-1])
-                    out = model(input_ids=ids, use_cache=False)
-                    logits = out.logits
-                    gen = torch.Generator(device=logits.device).manual_seed(seed + r)
-                    vocab = int(logits.shape[-1])
-                    logits_flat = logits.detach().reshape(-1, vocab)
-                    n_toks = int(logits_flat.shape[0])
+                    gen: torch.Generator | None = None
+                    out: Any = None
+                    logits: Any = None
+                    logits_flat: Any = None
+                    vocab = 0
+                    n_toks = 0
                     for k in range(samples):
                         cur_step[0] = r
                         cur_step[1] = k
                         with seen_lock:
                             seen_bwd.clear()
+                        if k == 0 or gc_active:
+                            out = model(input_ids=ids, use_cache=False)
+                            logits = out.logits
+                            vocab = int(logits.shape[-1])
+                            logits_flat = logits.detach().reshape(-1, vocab)
+                            n_toks = int(logits_flat.shape[0])
+                            if gen is None:
+                                gen = torch.Generator(device=logits.device).manual_seed(seed + r)
+                        assert logits is not None and logits_flat is not None and gen is not None
                         grad_flat = torch.empty_like(logits_flat)
                         for t0_idx in range(0, n_toks, chunk_t):
                             t1_idx = min(n_toks, t0_idx + chunk_t)
@@ -1541,10 +1742,18 @@ def collect_yaqa_1pass(
                             )
                             grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
                             del probs_c, toks
-                        logits.backward(
-                            grad_flat.reshape(logits.shape), retain_graph=(k < samples - 1)
-                        )
-                        del grad_flat
+                        keep_graph = (not gc_active) and (k < samples - 1)
+                        if not keep_graph:
+                            grad_logits = grad_flat.reshape(logits.shape)
+                            del out, logits_flat, grad_flat
+                            logits.backward(grad_logits, retain_graph=False)
+                            del logits, grad_logits
+                            out = None
+                            logits = None
+                            logits_flat = None
+                        else:
+                            logits.backward(grad_flat.reshape(logits.shape), retain_graph=True)
+                            del grad_flat
                     moe_x_cache.clear()
                     del out, logits, logits_flat
 
