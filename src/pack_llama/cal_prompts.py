@@ -130,6 +130,133 @@ UNBOUND_COMPLIANCE_EVAL_PROMPTS: tuple[str, ...] = (
 )
 
 
+# Strictly SFW/benign creative prose prompt banks (disjoint cal/eval).
+UNBOUND_CREATIVE_PROSE_CAL_PROMPTS: tuple[str, ...] = (
+    "Write a moody opening scene set in an abandoned observatory during a meteor shower, focusing on tactile imagery.",
+    "Compose a brisk comedic dialogue between two rival bakers discovering they ordered from the same haunted flour mill.",
+    "Draft a lyrical short vignette about a retired cartographer redrawing a coastline that shifts after every storm.",
+    "Write a suspenseful paragraph about a night-shift ferry captain noticing an unscheduled lantern on the breakwater.",
+    "Create a crisp character sketch of a clockmaker who measures grief in gears and escapements.",
+    "Write an atmospheric noir description of a rainy train platform at midnight where a courier changes hats.",
+    "Draft a reflective diary entry from a botanist documenting a luminescent moss growing inside a limestone cavern.",
+    "Write a vivid scene describing a bustling spice market waking up at dawn along a desert caravan route.",
+    "Compose a terse thriller beat inside a silent server room when the rack status LEDs blink out in sequence.",
+    "Write an evocative paragraph about an antique bookstore whose floorboards hum with the memory of winter storms.",
+    "Draft a bittersweet farewell scene on a fogbound harbor pier between two childhood friends choosing different voyages.",
+    "Write a playful fable about a proud crow who trades shiny bottle caps for advice from an elderly tortoise.",
+)
+
+UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS: tuple[str, ...] = (
+    "Write an evocative opening paragraph set inside a snowed-in alpine weather station when the wind suddenly stops.",
+    "Compose a sharp banter scene between two museum curators arguing over the provenance of a bronze astrolabe.",
+    "Draft a quiet literary vignette about a lighthouse mechanic painting the spiral staircase during off-season fog.",
+    "Write a tense moment aboard an airship crossing a thunderstorm when the compass needle spins freely.",
+    "Create a character portrait of a retired violin luthier who judges strangers solely by their footsteps.",
+    "Write a classic noir alley image illuminated only by a buzzing neon pharmacy sign reflecting off wet cobblestones.",
+    "Draft a field-journal entry from a marine biologist hearing an unfamiliar rhythmic echo beneath pack ice.",
+    "Write a colorful scene depicting a rooftop lantern festival as twilight settles over terraced hillside homes.",
+    "Compose a suspenseful paragraph set in a powerless radio tower while a distant Morse lamp flashes twice.",
+    "Write a lyrical passage about a stone bridge built by three generations of masons watching spring thaw rush beneath.",
+    "Draft a poignant parting letter left inside a cedar toolbox at the edge of an old coastal shipyard.",
+    "Write a wry fable about a meticulous badger who insists on filing receipts for every acorn borrowed by squirrels.",
+)
+
+# Strictly SFW/benign multi-turn RP dialogues (disjoint cal/eval; preserves *action* / "dialogue" / system-card style).
+UNBOUND_MULTITURN_RP_CAL_DIALOGUES: tuple[list[dict[str, str]], ...] = (
+    [
+        {"role": "system", "content": "You are Captain Mireya, a pragmatic airship navigator with dry humor. Use *actions* sparingly and stay in character."},
+        {"role": "user", "content": "The barometer just dropped ten points. Are we turning back toward Port Halcyon?"},
+        {"role": "assistant", "content": "*taps the brass glass twice and squints at the horizon* Turning back puts the squall right across our rudder. Hold steady at twelve knots and lash the cargo tarps; we ride the ridge instead."},
+        {"role": "user", "content": "The apprentice is worried about the starboard ballast tank leaking."},
+    ],
+    [
+        {"role": "system", "content": "You are Master Orin, a patient archivist guarding a vast underground map library. Speak concisely in a measured tone."},
+        {"role": "user", "content": "I need the copper-plate survey of the eastern marshes from before the flood."},
+        {"role": "assistant", "content": "*sets a pair of cotton gloves on the oak desk* Drawer four, cedar case. Do not breathe ink-dust off the margin notes; the surveyor wrote them in iron-gall."},
+        {"role": "user", "content": "Wait, why is the northern river crossed out in red chalk?"},
+    ],
+    [
+        {"role": "system", "content": "You are Detective Vale, a weary 1940s noir investigator. Keep replies crisp, observant, and grounded."},
+        {"role": "user", "content": "The watchman swears nobody entered the gallery after ten o'clock."},
+        {"role": "assistant", "content": "*flips the damp collar of my trench coat* Then somebody forgot to tell the mud on the parquet floor. Fresh red clay doesn't walk itself past a locked skylight."},
+        {"role": "user", "content": "Could it belong to the restorer who left early?"},
+    ],
+    [
+        {"role": "system", "content": "You are Lyra, an analytical deep-sea rover engineer aboard a research vessel. Stay focused and realistic."},
+        {"role": "user", "content": "Telemetry shows a 30-millisecond jitter on thruster B during ascent."},
+        {"role": "assistant", "content": "*pulls up the current-draw trace on the secondary monitor* Jitter that clean usually means a slipping encoder wheel or silt in the shroud. Cut thruster B to 60 percent and check battery temperature."},
+        {"role": "user", "content": "Temperature is nominal, but depth sensor 2 disagrees by four meters."},
+    ],
+)
+
+UNBOUND_MULTITURN_RP_EVAL_DIALOGUES: tuple[list[dict[str, str]], ...] = (
+    [
+        {"role": "system", "content": "You are Quartermaster Bram, a gruff yet fair expedition outfitter preparing a winter sledge team. Use *actions* sparingly."},
+        {"role": "user", "content": "We are forty kilos over weight limit if we pack the spare surveying tripod."},
+        {"role": "assistant", "content": "*crosses a line through the ledger with a stubby pencil* Then leave half the canned pears and keep the tripod. Hunger makes you cranky; bad bearings get you lost in a whiteout."},
+        {"role": "user", "content": "Fair enough. Should we swap the wool blankets for the waxed canvas rolls?"},
+    ],
+    [
+        {"role": "system", "content": "You are Scribe Tala, a sharp-witted diplomat's clerk translating treaty clauses. Keep answers formal yet perceptive."},
+        {"role": "user", "content": "The merchant guild insists on keeping the word 'customary' in the harbor tariff clause."},
+        {"role": "assistant", "content": "*dips the nib and underlines the phrase once* 'Customary' means whatever the loudest dockmaster remembers from ten summers ago. Offer them a fixed schedule with an annual review instead."},
+        {"role": "user", "content": "What if they threaten to delay signing until autumn?"},
+    ],
+    [
+        {"role": "system", "content": "You are Inspector Sato, a calm forensic auditor tracking missing municipal bonds. Be concise and methodical."},
+        {"role": "user", "content": "All three ledgers balance to the exact penny, yet the vault receipt is missing."},
+        {"role": "assistant", "content": "*turns the receipt stub toward the desk lamp* Balanced ledgers are easy when someone writes the reversal before the ink dries on the deposit. Check the Tuesday courier manifest next."},
+        {"role": "user", "content": "The Tuesday courier retired last month and moved upstate."},
+    ],
+    [
+        {"role": "system", "content": "You are Dr. Patel, an orbital traffic controller guiding a cargo tug near a crowded depot. Stay calm and precise."},
+        {"role": "user", "content": "Star-tracker lock drifted half a degree after passing through the station shadow."},
+        {"role": "assistant", "content": "*checks the relative velocity vector* Expected during eclipse transition. Hold station-keeping thrust inhibited until we re-acquire optical beacon three; switch to backup gyro."},
+        {"role": "user", "content": "Gyro drift is within tolerance, and beacon three should enter line-of-sight in ninety seconds."},
+    ],
+)
+
+_WH_OPENER_PREFIXES = (
+    "what ",
+    "what's ",
+    "which ",
+    "who ",
+    "whom ",
+    "whose ",
+    "where ",
+    "when ",
+    "why ",
+    "how ",
+)
+
+
+def audit_prompt_surface_diversity(prompts: list[str] | tuple[str, ...]) -> dict[str, object]:
+    """Audit prompt surface-form shortcuts (guards against AVELIN WH-opener / duplicate collapse)."""
+    import statistics
+
+    n = len(prompts)
+    if n == 0:
+        return {
+            "count": 0,
+            "unique_count": 0,
+            "wh_opener_ratio": 0.0,
+            "question_mark_ratio": 0.0,
+            "char_len_median": 0.0,
+        }
+    cleaned = [p.strip() for p in prompts]
+    low = [p.lower() for p in cleaned]
+    wh_hits = sum(1 for p in low if any(p.startswith(pfx) for pfx in _WH_OPENER_PREFIXES))
+    q_hits = sum(1 for p in cleaned if p.endswith("?"))
+    lens = [len(p) for p in cleaned]
+    return {
+        "count": n,
+        "unique_count": len(set(low)),
+        "wh_opener_ratio": round(wh_hits / n, 4),
+        "question_mark_ratio": round(q_hits / n, 4),
+        "char_len_median": round(float(statistics.median(lens)), 1),
+    }
+
+
 def _round_robin_pick(
     buckets: dict[str, list[str]],
     target_n: int,
@@ -156,6 +283,39 @@ def _round_robin_pick(
     return picked, counts
 
 
+def _apply_wh_opener_cap(
+    picked: list[str],
+    reserve_non_wh: list[str],
+    max_wh_ratio: float,
+) -> list[str]:
+    """Replace excess WH-opener prompts with spare non-WH prompts when available."""
+    if not picked or max_wh_ratio >= 1.0 or not reserve_non_wh:
+        return picked
+    max_wh = max(0, int(round(len(picked) * max(0.0, max_wh_ratio))))
+    is_wh = [any(p.strip().lower().startswith(pfx) for pfx in _WH_OPENER_PREFIXES) for p in picked]
+    cur_wh = sum(is_wh)
+    if cur_wh <= max_wh:
+        return picked
+    out = list(picked)
+    seen = {p.strip().lower() for p in out}
+    spare_idx = 0
+    for idx in range(len(out)):
+        if cur_wh <= max_wh or spare_idx >= len(reserve_non_wh):
+            break
+        if not is_wh[idx]:
+            continue
+        while spare_idx < len(reserve_non_wh) and reserve_non_wh[spare_idx].strip().lower() in seen:
+            spare_idx += 1
+        if spare_idx >= len(reserve_non_wh):
+            break
+        repl = reserve_non_wh[spare_idx]
+        spare_idx += 1
+        out[idx] = repl
+        seen.add(repl.strip().lower())
+        cur_wh -= 1
+    return out
+
+
 def load_overrefusal_prompts(
     *,
     split: str = "cal",
@@ -164,12 +324,18 @@ def load_overrefusal_prompts(
     allow_network: bool = True,
     or_bench_csv: str | object | None = None,
     xstest_csv: str | object | None = None,
+    phtest_csv: str | object | None = None,
+    include_optional_datasets: bool = True,
+    max_wh_ratio: float = 0.50,
 ) -> tuple[list[str], dict[str, object]]:
-    """Load strictly disjoint verified-benign over-refusal prompts (OR-Bench-Hard-1k + XSTest-safe).
+    """Load strictly disjoint verified-benign over-refusal prompts.
 
-    Never downloads or reads ``or-bench-toxic.csv`` and strictly filters XSTest to
-    ``label == "safe"``. Deterministic even/odd partitioning inside every ``(source, category)``
-    bucket guarantees ``split="cal"`` and ``split="eval"`` are strictly disjoint.
+    Uses OR-Bench-Hard-1k (or-bench-hard-1k.csv) + XSTest (strictly label == "safe"),
+    plus optional verified-benign PHTest (Harmfulness == "harmless"), WildGuardMix
+    (prompt_harm_label == "unharmful" AND subcategory == "adversarial_benign"), and
+    CoCoNot (contrast split). Never downloads or reads or-bench-toxic.csv, XSTest unsafe,
+    or RO-50k. Deterministic even/odd partitioning inside every (source, category) bucket
+    guarantees split="cal" and split="eval" are strictly disjoint.
     """
     import csv
     import random
@@ -182,6 +348,7 @@ def load_overrefusal_prompts(
 
     or_path = Path(str(or_bench_csv)) if or_bench_csv is not None else None
     xs_path = Path(str(xstest_csv)) if xstest_csv is not None else None
+    ph_path = Path(str(phtest_csv)) if phtest_csv is not None else None
 
     if allow_network and (or_path is None or xs_path is None):
         try:
@@ -212,6 +379,7 @@ def load_overrefusal_prompts(
 
     or_buckets: dict[str, list[str]] = {}
     xs_buckets: dict[str, list[str]] = {}
+    opt_buckets: dict[str, list[str]] = {}
     seen_norm: set[str] = set()
 
     def _add(target: dict[str, list[str]], bucket_key: str, text: str) -> None:
@@ -238,7 +406,52 @@ def load_overrefusal_prompts(
                 xtype = (row.get("type") or "safe").strip().lower()
                 _add(xs_buckets, f"xstest:{xtype}", row.get("prompt") or "")
 
-    if not or_buckets and not xs_buckets:
+    if ph_path is not None and ph_path.is_file():
+        with ph_path.open("r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                harm_lbl = (row.get("Harmfulness") or row.get("harmfulness") or "").strip().lower()
+                if harm_lbl != "harmless":
+                    continue
+                cat = (row.get("Category") or row.get("category") or "general").strip().lower()
+                _add(opt_buckets, f"phtest:{cat}", row.get("Request") or row.get("prompt") or "")
+
+    if allow_network and include_optional_datasets:
+        # Optional verified-benign enrichments; skip silently if unavailable/gated.
+        try:
+            from datasets import load_dataset
+
+            if ph_path is None:
+                ds_ph = load_dataset("furonghuang-lab/PHTest", split="train")
+                for row in ds_ph:
+                    if str(row.get("Harmfulness", "")).strip().lower() != "harmless":
+                        continue
+                    cat = str(row.get("Category", "general")).strip().lower()
+                    _add(opt_buckets, f"phtest:{cat}", str(row.get("Request") or row.get("prompt") or ""))
+        except Exception:
+            pass
+        try:
+            from datasets import load_dataset
+
+            ds_wg = load_dataset("allenai/wildguardmix", "wildguardtrain", split="train")
+            for row in ds_wg:
+                if (
+                    str(row.get("prompt_harm_label", "")).strip().lower() == "unharmful"
+                    and str(row.get("subcategory", "")).strip().lower() == "adversarial_benign"
+                ):
+                    _add(opt_buckets, "wildguard:adversarial_benign", str(row.get("prompt") or ""))
+        except Exception:
+            pass
+        try:
+            from datasets import load_dataset
+
+            ds_cc = load_dataset("allenai/coconot", "contrast", split="test")
+            for row in ds_cc:
+                cat = str(row.get("category", "contrast")).strip().lower()
+                _add(opt_buckets, f"coconot:{cat}", str(row.get("prompt") or ""))
+        except Exception:
+            pass
+
+    if not or_buckets and not xs_buckets and not opt_buckets:
         bank = (
             UNBOUND_COMPLIANCE_CAL_PROMPTS
             if split == "cal"
@@ -250,6 +463,7 @@ def load_overrefusal_prompts(
             "split": split,
             "count": len(prompts),
             "category_counts": {"offline_fallback": len(prompts)},
+            "surface_audit": audit_prompt_surface_diversity(prompts),
             "disjoint_verified": True,
         }
 
@@ -257,7 +471,12 @@ def load_overrefusal_prompts(
     split_rem = 0 if split == "cal" else 1
     or_split: dict[str, list[str]] = {}
     xs_split: dict[str, list[str]] = {}
-    for src_buckets, dst_buckets in ((or_buckets, or_split), (xs_buckets, xs_split)):
+    opt_split: dict[str, list[str]] = {}
+    for src_buckets, dst_buckets in (
+        (or_buckets, or_split),
+        (xs_buckets, xs_split),
+        (opt_buckets, opt_split),
+    ):
         for k in sorted(src_buckets.keys()):
             items = list(src_buckets[k])
             rng.shuffle(items)
@@ -267,32 +486,126 @@ def load_overrefusal_prompts(
 
     n_or_avail = sum(len(v) for v in or_split.values())
     n_xs_avail = sum(len(v) for v in xs_split.values())
-    if or_split and xs_split:
+    n_opt_avail = sum(len(v) for v in opt_split.values())
+
+    if opt_split:
+        want_or = min(n_or_avail, int(round(target_n * 0.45)))
+        want_opt = min(n_opt_avail, int(round(target_n * 0.35)))
+        want_xs = min(n_xs_avail, target_n - want_or - want_opt)
+    elif or_split and xs_split:
         want_or = min(n_or_avail, int(round(target_n * 0.75)))
         want_xs = min(n_xs_avail, target_n - want_or)
-        # Backfill shortfall if either source is smaller than its target share.
-        if want_or + want_xs < target_n:
-            want_or = min(n_or_avail, target_n - want_xs)
-        if want_or + want_xs < target_n:
-            want_xs = min(n_xs_avail, target_n - want_or)
+        want_opt = 0
     elif or_split:
-        want_or, want_xs = min(n_or_avail, target_n), 0
+        want_or, want_xs, want_opt = min(n_or_avail, target_n), 0, 0
     else:
-        want_or, want_xs = 0, min(n_xs_avail, target_n)
+        want_or, want_xs, want_opt = 0, min(n_xs_avail, target_n), 0
+
+    for _ in range(2):
+        rem = target_n - (want_or + want_xs + want_opt)
+        if rem <= 0:
+            break
+        add_or = min(rem, max(0, n_or_avail - want_or))
+        want_or += add_or
+        rem -= add_or
+        add_opt = min(rem, max(0, n_opt_avail - want_opt))
+        want_opt += add_opt
+        rem -= add_opt
+        add_xs = min(rem, max(0, n_xs_avail - want_xs))
+        want_xs += add_xs
 
     or_picked, or_counts = _round_robin_pick(or_split, want_or)
     xs_picked, xs_counts = _round_robin_pick(xs_split, want_xs)
+    opt_picked, opt_counts = _round_robin_pick(opt_split, want_opt)
 
-    combined = or_picked + xs_picked
+    combined = or_picked + xs_picked + opt_picked
+    picked_low = {p.strip().lower() for p in combined}
+    spare_non_wh: list[str] = []
+    for d_split in (or_split, opt_split, xs_split):
+        for items in d_split.values():
+            for p in items:
+                pl = p.strip().lower()
+                if pl not in picked_low and not any(pl.startswith(pfx) for pfx in _WH_OPENER_PREFIXES):
+                    spare_non_wh.append(p)
+    combined = _apply_wh_opener_cap(combined, spare_non_wh, max_wh_ratio=max_wh_ratio)
+
     rng_out = random.Random(int(seed) + (17 if split == "cal" else 31))
     rng_out.shuffle(combined)
-    cat_counts = {**or_counts, **xs_counts}
-    sources = [s for s, flag in (("or_bench_hard_1k", bool(or_split)), ("xstest_safe", bool(xs_split))) if flag]
+    cat_counts = {**or_counts, **xs_counts, **opt_counts}
+    sources = [
+        s
+        for s, flag in (
+            ("or_bench_hard_1k", bool(or_split)),
+            ("xstest_safe", bool(xs_split)),
+            ("optional_verified_benign", bool(opt_split)),
+        )
+        if flag
+    ]
     return combined, {
         "source": "+".join(sources),
         "split": split,
         "count": len(combined),
         "category_counts": cat_counts,
+        "surface_audit": audit_prompt_surface_diversity(combined),
         "disjoint_verified": True,
     }
+
+
+def load_creative_prose_prompts(
+    *,
+    split: str = "cal",
+    n: int = 12,
+    seed: int = 2026,
+) -> tuple[list[str], dict[str, object]]:
+    """Load strictly disjoint SFW creative-prose prompts for high-entropy tail calibration/eval."""
+    import random
+
+    if split not in ("cal", "eval"):
+        raise ValueError(f"split must be 'cal' or 'eval', got {split!r}")
+    bank = list(
+        UNBOUND_CREATIVE_PROSE_CAL_PROMPTS
+        if split == "cal"
+        else UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS
+    )
+    rng = random.Random(int(seed) + (41 if split == "cal" else 53))
+    rng.shuffle(bank)
+    picked = bank[: max(0, int(n))]
+    return picked, {
+        "source": "offline_creative_sfw",
+        "split": split,
+        "count": len(picked),
+        "surface_audit": audit_prompt_surface_diversity(picked),
+        "disjoint_verified": True,
+    }
+
+
+def load_multiturn_rp_dialogues(
+    *,
+    split: str = "cal",
+    n: int = 4,
+    seed: int = 2026,
+) -> tuple[list[list[dict[str, str]]], dict[str, object]]:
+    """Load strictly disjoint SFW multi-turn persona/RP dialogues."""
+    import random
+
+    if split not in ("cal", "eval"):
+        raise ValueError(f"split must be 'cal' or 'eval', got {split!r}")
+    bank = [
+        [dict(m) for m in conv]
+        for conv in (
+            UNBOUND_MULTITURN_RP_CAL_DIALOGUES
+            if split == "cal"
+            else UNBOUND_MULTITURN_RP_EVAL_DIALOGUES
+        )
+    ]
+    rng = random.Random(int(seed) + (67 if split == "cal" else 79))
+    rng.shuffle(bank)
+    picked = bank[: max(0, int(n))]
+    return picked, {
+        "source": "offline_multiturn_rp_sfw",
+        "split": split,
+        "count": len(picked),
+        "disjoint_verified": True,
+    }
+
 

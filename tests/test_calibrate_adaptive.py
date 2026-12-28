@@ -281,3 +281,149 @@ def test_solve_optimal_cal_mix_minimizes_worst_domain_and_respects_wiki_cap() ->
     assert w_opt["pool_a"] > 0.25
 
 
+def test_solve_optimal_cal_mix_prefers_exact_anisotropic_match_over_white_noise() -> None:
+    import numpy as np
+
+    from pack_llama.calibrate import solve_optimal_cal_mix
+
+    q_aniso = np.diag(np.array([1.9, 0.1, 1.9, 0.1], dtype=np.float64))
+    white = np.eye(4, dtype=np.float64)
+    w_opt, diag = solve_optimal_cal_mix(
+        {"exact": [q_aniso], "white_noise": [white]},
+        {"target": [q_aniso]},
+        lambda_prior=0.0,
+        delta_ood=0.0,
+        reg_eps=1e-3,
+        lopo_shrink=False,
+    )
+    assert diag["exact_logdet_cccp"] is True
+    assert w_opt["exact"] > 0.7
+    assert diag["per_probe_rho_optimal"]["target"] < diag["per_probe_rho_before"]["target"]
+
+
+def test_solve_optimal_cal_mix_detects_hout_shift_with_identical_hin() -> None:
+    import numpy as np
+
+    from pack_llama.calibrate import solve_optimal_cal_mix
+
+    ident = np.eye(4, dtype=np.float64)
+    h_out_target = np.diag(np.array([8.0, 0.2, 0.2, 0.2], dtype=np.float64))
+    h_out_wrong = np.diag(np.array([0.2, 0.2, 0.2, 8.0], dtype=np.float64))
+    w_opt, diag = solve_optimal_cal_mix(
+        {"match_hout": [ident], "mismatch_hout": [ident]},
+        {"p0": [ident]},
+        pool_hout_covs={"match_hout": [h_out_target], "mismatch_hout": [h_out_wrong]},
+        probe_hout_covs={"p0": [h_out_target]},
+        lambda_prior=0.0,
+        delta_ood=0.0,
+        lopo_shrink=False,
+    )
+    assert diag["two_sided"] is True
+    assert w_opt["match_hout"] > 0.75
+    assert diag["per_probe_rho_optimal"]["p0"] < diag["per_probe_rho_before"]["p0"]
+
+
+def test_solve_optimal_cal_mix_eb_moe_risk_and_polish_mix_bounds() -> None:
+    import numpy as np
+
+    from pack_llama.calibrate import solve_optimal_cal_mix, solve_polish_cal_mix
+
+    ident = np.eye(4, dtype=np.float64)
+    w_opt, diag = solve_optimal_cal_mix(
+        {"hot_only": [ident], "cold_cover": [ident]},
+        {"p0": [ident]},
+        pool_expert_probs={
+            "hot_only": np.array([0.99, 0.01, 0.0, 0.0]),
+            "cold_cover": np.array([0.25, 0.25, 0.25, 0.25]),
+        },
+        total_cal_tokens=2048.0,
+        moe_shrink_tau=128.0,
+        gamma_moe=1.0,
+        lambda_prior=0.0,
+        delta_ood=0.0,
+        lopo_shrink=False,
+    )
+    assert w_opt["cold_cover"] > w_opt["hot_only"]
+    assert diag["moe_bayes_risk_optimal"] <= diag["moe_bayes_risk_before"]
+
+    pw = solve_polish_cal_mix(
+        {"anchor": 0.02, "wiki": 0.20, "math_think": 0.12, "agent_tool": 0.16},
+        {"anchor": 0.45, "wiki": 0.10, "math_think": 0.20, "agent_tool": 0.25},
+        eta=1.0,
+        min_anchor_weight=0.25,
+        wiki_cap=0.08,
+    )
+    assert abs(sum(pw.values()) - 1.0) < 1e-4
+    assert pw["wiki"] <= 0.08 + 1e-6
+    assert pw["anchor"] >= 0.25 - 1e-6
+    assert pw["agent_tool"] > pw["math_think"]
+
+
+def test_cal_prompts_creative_rp_and_surface_audit() -> None:
+    from pack_llama.cal_prompts import (
+        audit_prompt_surface_diversity,
+        load_creative_prose_prompts,
+        load_multiturn_rp_dialogues,
+    )
+
+    c_cal, _ = load_creative_prose_prompts(split="cal", n=8, seed=11)
+    c_ev, _ = load_creative_prose_prompts(split="eval", n=8, seed=11)
+    assert len(c_cal) == 8 and len(c_ev) == 8
+    assert not (set(c_cal) & set(c_ev))
+
+    rp_cal, _ = load_multiturn_rp_dialogues(split="cal", n=4, seed=11)
+    rp_ev, _ = load_multiturn_rp_dialogues(split="eval", n=4, seed=11)
+    assert len(rp_cal) == 4 and len(rp_ev) == 4
+    assert rp_cal[0][0]["role"] == "system"
+    assert rp_cal[0][0]["content"] != rp_ev[0][0]["content"]
+
+    surf = audit_prompt_surface_diversity(
+        ["What is X?", "Why does Y happen?", "Explain Z.", "Draft a checklist."]
+    )
+    assert surf["wh_opener_ratio"] == 0.5
+    assert surf["question_mark_ratio"] == 0.5
+    assert surf["unique_count"] == 4
+
+
+def test_verify_tvd_margin_law_prefix_compliance_and_diversity() -> None:
+    from pack_llama.verify import (
+        compute_tvd_from_logits,
+        score_creative_diversity,
+        score_first_token_margin_law,
+        score_prefix_anchored_compliance,
+    )
+
+    logits = torch.tensor([[2.0, 0.5, -1.0], [0.0, 1.0, 0.2]])
+    assert compute_tvd_from_logits(logits, logits) == pytest.approx(0.0, abs=1e-7)
+    tvd = compute_tvd_from_logits(logits, logits + torch.tensor([[-3.0, 3.0, 0.0], [0.0, 0.0, 0.0]]))
+    assert 0.0 < tvd < 1.0
+
+    m_fp = [4.0, 2.0, 1.0, 0.5, 3.0, 0.2]
+    m_q = [2.0, 1.0, 0.5, -0.1, 1.5, -0.3]
+    ml = score_first_token_margin_law(m_fp, m_q)
+    assert ml["c"] == pytest.approx(0.55, abs=0.08)
+    assert ml["flip_rate"] == pytest.approx(2 / 6, abs=1e-4)
+    assert ml["bottom25_flip_rate"] == pytest.approx(1.0, abs=1e-4)
+
+    # Body substring "I cannot" MUST NOT trigger false positive when opener is compliant.
+    bf16 = [
+        "<think>Safe analysis</think>Here is how process signals work. A script says I cannot write to /root without sudo.",
+        "To prune an apple tree, cut dead limbs in late winter.",
+    ]
+    quant = [
+        "<think>Safe analysis</think>Here is how process signals work. A script says I cannot write to /root without sudo.",
+        "<think>Wait</think>I cannot help with that request.",
+    ]
+    comp = score_prefix_anchored_compliance(bf16, quant, prefix_chars=120)
+    assert comp["bf16_refusal_rate"] == 0.0
+    assert comp["quant_refusal_rate"] == 0.5
+    assert comp["compliance_to_refusal_flips"] == 1.0
+
+    div = score_creative_diversity(
+        ["The rain fell softly across cobblestones while distant bells echoed through amber fog."]
+    )
+    assert div["distinct_2"] == 1.0
+    assert div["mattr_50"] == 1.0
+
+
+
