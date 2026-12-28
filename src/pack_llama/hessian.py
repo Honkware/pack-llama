@@ -98,12 +98,178 @@ def _unpack_router_output(
     return topk_ids, router_w
 
 
+def _apply_rmsnorm(
+    x: torch.Tensor,
+    rms_gamma: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply RMSNorm to the last dimension with optional per-channel gamma."""
+    rms = torch.sqrt(x.square().mean(dim=-1, keepdim=True) + float(eps))
+    out = x / rms
+    if rms_gamma is not None:
+        g = rms_gamma.detach().to(device=x.device, dtype=x.dtype).reshape(1, -1)
+        out = out * g
+    return out
+
+
+def generate_feed_boundary_vectors(
+    router_weight: torch.Tensor,
+    rms_gamma: torch.Tensor | None,
+    expert_idx: int,
+    *,
+    top_k: int = 8,
+    n_needed: int = 64,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Generate router-verified RMSNorm boundary-normal vectors for a cold MoE expert.
+
+    Constructs candidate directions ``v_ij = RMSNorm(w_i - w_j; g)`` (plus inverse-gamma
+    and locally perturbed directions when ``E - 1 < n_needed`` or when ``g`` skews raw
+    differences) and retains only vectors for which ``expert_idx in TopK(v @ W.T)``.
+    """
+    if router_weight.ndim != 2:
+        raise ValueError(f"Expected 2D router_weight [E, D], got shape {tuple(router_weight.shape)}")
+    num_experts, d_model = int(router_weight.shape[0]), int(router_weight.shape[1])
+    if num_experts <= 0 or d_model <= 0:
+        raise ValueError(f"router_weight must be non-empty, got shape {tuple(router_weight.shape)}")
+    if not (0 <= int(expert_idx) < num_experts):
+        raise ValueError(f"expert_idx {expert_idx} out of range [0, {num_experts})")
+    need = int(n_needed)
+    if need < 0:
+        raise ValueError(f"n_needed must be non-negative, got {n_needed}")
+
+    out_dtype = router_weight.dtype if router_weight.is_floating_point() else torch.float32
+    device = router_weight.device
+    if need == 0:
+        return torch.empty((0, d_model), dtype=out_dtype, device=device)
+
+    work_dtype = torch.float32 if device.type == "cuda" else torch.float64
+    w = router_weight.detach().to(device=device, dtype=work_dtype)
+    gamma: torch.Tensor | None = None
+    if rms_gamma is not None:
+        gamma = rms_gamma.detach().to(device=device, dtype=work_dtype).reshape(-1)
+        if gamma.numel() != d_model:
+            raise ValueError(f"rms_gamma length {gamma.numel()} != router hidden dim {d_model}")
+        g_safe = torch.where(gamma.abs() > 1e-6, gamma, torch.ones_like(gamma))
+    else:
+        g_safe = None
+
+    k_eff = min(max(1, int(top_k)), num_experts)
+    target = int(expert_idx)
+    w_i = w[target]
+
+    def _filter_verified(cands: torch.Tensor) -> torch.Tensor:
+        if cands.shape[0] == 0:
+            return cands
+        logits = cands @ w.T
+        topk_ids = torch.topk(logits, k=k_eff, dim=-1).indices
+        ok = (topk_ids == target).any(dim=-1)
+        return cands[ok]
+
+    collected: list[torch.Tensor] = []
+    n_got = 0
+
+    def _append(valid: torch.Tensor) -> None:
+        nonlocal n_got
+        if valid.shape[0] == 0 or n_got >= need:
+            return
+        take = valid[: need - n_got]
+        collected.append(take)
+        n_got += int(take.shape[0])
+
+    # Stage 1: Exact pairwise boundary-normal vectors v_ij = RMSNorm(w_i - w_j; g).
+    other_idx = [j for j in range(num_experts) if j != target]
+    if other_idx:
+        w_others = w[other_idx]
+        # Prioritize nearest competing experts (highest cosine similarity with w_i).
+        wi_norm = torch.linalg.vector_norm(w_i).clamp(min=1e-12)
+        wo_norms = torch.linalg.vector_norm(w_others, dim=-1).clamp(min=1e-12)
+        cos_sim = (w_others @ w_i) / (wo_norms * wi_norm)
+        order = torch.argsort(cos_sim, descending=True)
+        w_others = w_others[order]
+
+        diffs = w_i.unsqueeze(0) - w_others
+        v_raw = _apply_rmsnorm(diffs, gamma, eps=eps)
+        _append(_filter_verified(v_raw))
+
+        # Stage 2: Inverse-gamma pre-compensated boundary normals so RMSNorm(u; g) hits w_i - w_j.
+        if n_got < need and g_safe is not None:
+            v_inv = _apply_rmsnorm(diffs / g_safe.unsqueeze(0), gamma, eps=eps)
+            _append(_filter_verified(v_inv))
+
+        # Stage 3: Weighted boundary/interior sweeps RMSNorm(w_i - t * w_j; g).
+        for t in (0.5, 0.25, 0.0, -0.25):
+            if n_got >= need:
+                break
+            blends = w_i.unsqueeze(0) - float(t) * w_others
+            if g_safe is not None:
+                v_blend = _apply_rmsnorm(blends, gamma, eps=eps)
+                _append(_filter_verified(v_blend))
+                if n_got < need:
+                    v_blend_inv = _apply_rmsnorm(blends / g_safe.unsqueeze(0), gamma, eps=eps)
+                    _append(_filter_verified(v_blend_inv))
+            else:
+                v_blend = _apply_rmsnorm(blends, None, eps=eps)
+                _append(_filter_verified(v_blend))
+
+    # Direct prototype vector fallback (also serves num_experts == 1).
+    if n_got < need:
+        proto_raw = w_i.unsqueeze(0)
+        _append(_filter_verified(_apply_rmsnorm(proto_raw, gamma, eps=eps)))
+        if n_got < need and g_safe is not None:
+            _append(_filter_verified(_apply_rmsnorm(proto_raw / g_safe.unsqueeze(0), gamma, eps=eps)))
+
+    # Stage 4: Deterministic diverse perturbations around verified anchors (or pre-compensated w_i)
+    # to restore full subspace rank when E - 1 < n_needed.
+    if n_got < need:
+        gen = torch.Generator(device="cpu").manual_seed(1337 + target)
+        anchor_base = (w_i / g_safe) if g_safe is not None else w_i
+        base_rms = float(torch.sqrt(anchor_base.square().mean() + eps).item())
+        if base_rms <= 1e-12:
+            anchor_base = torch.ones((d_model,), dtype=work_dtype, device=device)
+            base_rms = 1.0
+        for scale in (0.35, 0.20, 0.60, 0.10, 1.0, 0.03):
+            if n_got >= need:
+                break
+            batch = max(64, (need - n_got) * 4)
+            noise = torch.randn((batch, d_model), generator=gen, dtype=work_dtype).to(device)
+            if other_idx and scale >= 0.20:
+                base_pick = torch.cat(collected, dim=0) if collected else anchor_base.unsqueeze(0)
+                idx = torch.arange(batch, device=device) % int(base_pick.shape[0])
+                seeds = base_pick[idx]
+                if g_safe is not None:
+                    seeds = seeds / g_safe.unsqueeze(0)
+                seed_rms = torch.sqrt(seeds.square().mean(dim=-1, keepdim=True) + eps)
+                raw = seeds + (float(scale) * seed_rms) * noise
+            else:
+                raw = anchor_base.unsqueeze(0) + (float(scale) * base_rms) * noise
+            cands = _apply_rmsnorm(raw, gamma, eps=eps)
+            _append(_filter_verified(cands))
+
+    # Last-resort exact pre-compensated prototype copies only if noise sampling somehow found none.
+    if n_got == 0:
+        proto = _apply_rmsnorm(
+            ((w_i / g_safe) if g_safe is not None else w_i).unsqueeze(0),
+            gamma,
+            eps=eps,
+        )
+        return proto.to(out_dtype)
+
+    return torch.cat(collected, dim=0).to(out_dtype)
+
+
 def accumulate_moe_hessians_with_cold_supplement(
     router_fn: Callable[[torch.Tensor], Any],
     X_base: torch.Tensor,
     X_supp: torch.Tensor | None,
     num_experts: int,
     tau_min: int = 128,
+    *,
+    feed_cold_experts: bool = True,
+    cold_tau: int = 256,
+    router_weight: torch.Tensor | None = None,
+    rms_gamma: torch.Tensor | None = None,
+    feed_top_k: int = 8,
 ) -> dict[str, Any]:
     """Synergy X4 EAQuant decoupled cold-expert supplemental Hessian pass.
 
@@ -114,10 +280,15 @@ def accumulate_moe_hessians_with_cold_supplement(
     Pass 2 routes `X_supp` and streams tokens STRICTLY into cold experts with
     `base_counts[e] < tau_min` without modifying any hot expert's Hessian.
 
+    Pass 3 (FEED, when ``feed_cold_experts=True`` and ``router_weight`` is given)
+    supplements any expert with ``base_counts[e] + supp_counts[e] < cold_tau`` using
+    router-verified RMSNorm boundary-normal vectors from
+    :func:`generate_feed_boundary_vectors`.
+
     Returns:
         Dict with keys `hessians` (list of [d_in, d_in] FP32 tensors), `h_shared`
         ([d_in, d_in] FP32 pooled layer Hessian), `n_eff` (list of float),
-        `base_counts`, `supp_counts`, `total_counts`, and `cold_experts`.
+        `base_counts`, `supp_counts`, `feed_counts`, `total_counts`, and `cold_experts`.
     """
     if num_experts <= 0:
         raise ValueError(f"num_experts must be positive, got {num_experts}")
@@ -133,6 +304,7 @@ def accumulate_moe_hessians_with_cold_supplement(
     w_sq_sum = [0.0] * num_experts
     base_counts = [0] * num_experts
     supp_counts = [0] * num_experts
+    feed_counts = [0] * num_experts
 
     h_shared = (xb64.T @ xb64) / max(1, t_base)
 
@@ -183,11 +355,34 @@ def accumulate_moe_hessians_with_cold_supplement(
             w_sum[e] += float(n_add)
             w_sq_sum[e] += float(n_add)
 
+    # Pass 3: FEED router-verified boundary-normal vectors strictly for cold experts (< cold_tau).
+    if feed_cold_experts and router_weight is not None and cold_tau > 0:
+        for e in range(num_experts):
+            cur_cnt = base_counts[e] + supp_counts[e]
+            if cur_cnt >= int(cold_tau):
+                continue
+            n_need = int(cold_tau) - cur_cnt
+            v_e = generate_feed_boundary_vectors(
+                router_weight,
+                rms_gamma,
+                e,
+                top_k=feed_top_k,
+                n_needed=n_need,
+            )
+            if v_e.numel() == 0:
+                continue
+            ve64 = v_e.detach().to(device=device, dtype=torch.float64).reshape(-1, d_in)
+            n_feed = int(ve64.shape[0])
+            feed_counts[e] = n_feed
+            h_sum[e] = h_sum[e] + (ve64.T @ ve64)
+            w_sum[e] += float(n_feed)
+            w_sq_sum[e] += float(n_feed)
+
     hessians: list[torch.Tensor] = []
     n_eff: list[float] = []
     total_counts: list[int] = []
     for e in range(num_experts):
-        total_counts.append(base_counts[e] + supp_counts[e])
+        total_counts.append(base_counts[e] + supp_counts[e] + feed_counts[e])
         if w_sum[e] > 1e-18:
             he = h_sum[e] / w_sum[e]
             he = 0.5 * (he + he.T)
@@ -204,9 +399,11 @@ def accumulate_moe_hessians_with_cold_supplement(
         "n_eff": n_eff,
         "base_counts": base_counts,
         "supp_counts": supp_counts,
+        "feed_counts": feed_counts,
         "total_counts": total_counts,
         "cold_experts": cold_experts,
     }
+
 
 
 def shrink_eb_shared(
@@ -655,6 +852,7 @@ __all__ = [
     "apply_q_mask_k_keep",
     "compute_kronecker_coreq",
     "concisequant_stage2_target",
+    "generate_feed_boundary_vectors",
     "moe_eb_shared_hessian",
     "moe_eb_shared_hessian_fast",
     "pack_upper_tri",

@@ -13,6 +13,8 @@ MODULE_TIERS: dict[str, int] = {
     "cuda_patch": 0,
     "calibrate": 0,
     "cal_prompts": 0,
+    "cal_pools": 0,
+    "decontam": 0,
     "config": 0,
     "sym_ops": 0,
     "hooks": 0,
@@ -30,6 +32,7 @@ MODULE_TIERS: dict[str, int] = {
     # Tier 2: binary contract and quantization hooks
     "contract": 2,
     "encode": 2,
+    "cal_probe": 2,
     # Tier 3: geometry and polish
     "geometry": 3,
     "polish": 3,
@@ -37,6 +40,7 @@ MODULE_TIERS: dict[str, int] = {
     "allocate": 4,
     "eptp": 4,
     "verify": 4,
+    "bench": 4,
     # Tier 5: drafter pipeline and publishing
     "draft": 5,
     "publish": 5,

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import json
 import os
 import sys
 import threading
@@ -361,6 +362,13 @@ def _finalize_moe_accum_state(
     *,
     shrink_tau: float = 32.0,
     save_workers: int = 4,
+    feed_cold_experts: bool = True,
+    cold_tau: int = 256,
+    router_weight: torch.Tensor | None = None,
+    rms_gamma: torch.Tensor | None = None,
+    gate_weights: list[torch.Tensor] | torch.Tensor | None = None,
+    up_weights: list[torch.Tensor] | torch.Tensor | None = None,
+    weight_layout: str = "out_in",
 ) -> dict[str, Any]:
     """Finalize one MoE layer's accumulated H_out, write shared down file + symlinks + expert gate/up files."""
     out_path = Path(out_dir)
@@ -368,6 +376,45 @@ def _finalize_moe_accum_state(
     num_experts = int(state["num_experts"])
     m_dim = int(state["intermediate_size"])
     full_gu = bool(state["full_gateup"])
+
+    feed_counts = [0] * num_experts
+    if feed_cold_experts and router_weight is not None and cold_tau > 0:
+        from .hessian import generate_feed_boundary_vectors
+
+        base_counts = state["counts"]
+        for e in range(num_experts):
+            cur_c = int(base_counts[e].item())
+            if cur_c >= int(cold_tau):
+                continue
+            n_need = int(cold_tau) - cur_c
+            v_e = generate_feed_boundary_vectors(
+                router_weight,
+                rms_gamma,
+                e,
+                n_needed=n_need,
+            )
+            if v_e.numel() == 0:
+                continue
+            n_add = int(v_e.shape[0])
+            feed_counts[e] = n_add
+            ve32 = v_e.detach().to(device="cpu", dtype=torch.float32)
+            if gate_weights is not None:
+                wg = _get_expert_matrix(gate_weights, e, layout=weight_layout).detach().to(
+                    device="cpu", dtype=torch.float32
+                )
+                pg = ve32 @ wg.T
+                state["gate_diag"][e].add_(pg.square().sum(dim=0))
+                if full_gu and state["gate_hout"] is not None:
+                    state["gate_hout"][e].add_(pg.T @ pg)
+            if up_weights is not None:
+                wu = _get_expert_matrix(up_weights, e, layout=weight_layout).detach().to(
+                    device="cpu", dtype=torch.float32
+                )
+                pu = ve32 @ wu.T
+                state["up_diag"][e].add_(pu.square().sum(dim=0))
+                if full_gu and state["up_hout"] is not None:
+                    state["up_hout"][e].add_(pu.T @ pu)
+            state["counts"][e] += n_add
 
     down_toks = max(1, int(state["down_tokens"]))
     shared_name = f"_shared_layer_{int(layer_idx)}_experts_down.safetensors"
@@ -453,6 +500,7 @@ def _finalize_moe_accum_state(
         "gate_paths": [g for g, _u in saved_gu],
         "up_paths": [u for _g, u in saved_gu],
         "expert_counts": state["counts"].tolist(),
+        "feed_counts": feed_counts,
         "down_tokens": int(state["down_tokens"]),
         "full_gateup": full_gu,
     }
@@ -1456,6 +1504,240 @@ def _load_partial_ckpt(
     return result
 
 
+def _load_cal_token_weights_and_multimodal(
+    cal_data: str | Path | None,
+    cal_rows: list[torch.Tensor],
+    *,
+    image_token_id: int | None = None,
+    alpha_vis: float = 0.10,
+    multimodal_batches: Any = None,
+    processor: Any = None,
+) -> tuple[list[torch.Tensor] | None, dict[str, Any]]:
+    """Load optional per-token weights from cal.safetensors and/or multimodal sidecar.
+
+    Reads:
+    1. Optional ``token_weights`` tensor inside ``cal_data`` (when ``.safetensors``).
+    2. Optional sidecar JSON at ``<cal_path>.multimodal.json`` (or stem + ``.multimodal.json``)
+       with ``image_token_id``, ``alpha_vis``, ``visual_masks`` / ``rows``.
+    3. Optional ``image_token_id`` token matching on ``cal_rows``.
+    4. Optional ``multimodal_batches`` (with optional ``processor``).
+
+    Returns ``(row_weights_list_or_None, meta_dict)``.
+    """
+    n_rows = len(cal_rows)
+    if n_rows == 0:
+        return None, {}
+
+    row_lens = [int(r.numel()) for r in cal_rows]
+    weights: list[torch.Tensor] = [torch.ones((ln,), dtype=torch.float32) for ln in row_lens]
+    any_modified = False
+    meta: dict[str, Any] = {
+        "has_token_weights": False,
+        "sidecar_path": None,
+        "visual_tokens": 0,
+        "alpha_vis": float(alpha_vis),
+    }
+
+    eff_alpha = float(alpha_vis)
+    eff_img_tok_id = image_token_id
+
+    if cal_data is not None:
+        cp = Path(cal_data)
+        if cp.is_file() and cp.suffix == ".safetensors":
+            try:
+                from safetensors import safe_open
+
+                with safe_open(str(cp), framework="pt", device="cpu") as f:
+                    if "token_weights" in set(f.keys()):
+                        tw_raw = f.get_tensor("token_weights").detach().to(torch.float32)
+                        if tw_raw.ndim == 2:
+                            for i in range(min(n_rows, int(tw_raw.shape[0]))):
+                                ln = row_lens[i]
+                                sl = tw_raw[i, :ln].clamp(min=0.0)
+                                weights[i][: sl.numel()].copy_(sl)
+                            any_modified = True
+                            meta["has_token_weights"] = True
+                        elif tw_raw.ndim == 1 and n_rows == 1:
+                            sl = tw_raw[: row_lens[0]].clamp(min=0.0)
+                            weights[0][: sl.numel()].copy_(sl)
+                            any_modified = True
+                            meta["has_token_weights"] = True
+            except Exception as exc:
+                # Dummy/non-safetensors files in offline unit tests fall back cleanly.
+                if exc.__class__.__name__ != "SafetensorError" and not isinstance(
+                    exc, (OSError, ValueError, RuntimeError, KeyError, TypeError)
+                ):
+                    raise
+
+        sidecar_candidates = [
+            Path(f"{cp}.multimodal.json"),
+            cp.with_suffix(".multimodal.json"),
+        ]
+        sidecar_path = next((p for p in sidecar_candidates if p.is_file()), None)
+        if sidecar_path is not None:
+            meta["sidecar_path"] = str(sidecar_path)
+            data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if "alpha_vis" in data and data["alpha_vis"] is not None:
+                    eff_alpha = float(data["alpha_vis"])
+                    meta["alpha_vis"] = eff_alpha
+                if eff_img_tok_id is None and data.get("image_token_id") is not None:
+                    eff_img_tok_id = int(data["image_token_id"])
+                vm_list = data.get("visual_masks")
+                if isinstance(vm_list, list):
+                    for i in range(min(n_rows, len(vm_list))):
+                        entry = vm_list[i]
+                        if not entry:
+                            continue
+                        ln = row_lens[i]
+                        mask = torch.zeros((ln,), dtype=torch.bool)
+                        if isinstance(entry, list) and entry and isinstance(entry[0], list):
+                            for span in entry:
+                                if len(span) == 2:
+                                    s0 = max(0, int(span[0]))
+                                    s1 = min(ln, int(span[1]))
+                                    if s1 > s0:
+                                        mask[s0:s1] = True
+                        else:
+                            mv = torch.as_tensor(entry, dtype=torch.bool).reshape(-1)[:ln]
+                            mask[: mv.numel()] = mv
+                        if bool(mask.any()):
+                            weights[i] = torch.where(mask, weights[i] * eff_alpha, weights[i])
+                            meta["visual_tokens"] += int(mask.sum().item())
+                            any_modified = True
+                rows_info = data.get("rows")
+                if isinstance(rows_info, list):
+                    for i in range(min(n_rows, len(rows_info))):
+                        ri = rows_info[i]
+                        if not isinstance(ri, dict):
+                            continue
+                        ln = row_lens[i]
+                        if ri.get("token_weights") is not None:
+                            rw = torch.as_tensor(ri["token_weights"], dtype=torch.float32).reshape(-1)[:ln]
+                            weights[i][: rw.numel()].copy_(rw.clamp(min=0.0))
+                            any_modified = True
+                            meta["has_token_weights"] = True
+                        if ri.get("visual_mask") is not None:
+                            mv = torch.as_tensor(ri["visual_mask"], dtype=torch.bool).reshape(-1)[:ln]
+                            if bool(mv.any()):
+                                weights[i][: mv.numel()] = torch.where(
+                                    mv, weights[i][: mv.numel()] * eff_alpha, weights[i][: mv.numel()]
+                                )
+                                meta["visual_tokens"] += int(mv.sum().item())
+                                any_modified = True
+
+    if eff_img_tok_id is not None:
+        tid = int(eff_img_tok_id)
+        for i, row in enumerate(cal_rows):
+            flat = row.reshape(-1)
+            vis = flat == tid
+            if bool(vis.any()):
+                weights[i] = torch.where(vis, weights[i] * eff_alpha, weights[i])
+                meta["visual_tokens"] += int(vis.sum().item())
+                any_modified = True
+
+    if multimodal_batches is not None:
+        mm_seq = list(multimodal_batches)
+        for i in range(min(n_rows, len(mm_seq))):
+            raw = mm_seq[i]
+            if processor is not None and not isinstance(raw, dict) and callable(processor):
+                raw = processor(raw, return_tensors="pt")
+            if isinstance(raw, dict):
+                ln = row_lens[i]
+                for vm_key in ("visual_mask", "image_mask", "vision_mask"):
+                    if vm_key in raw and raw[vm_key] is not None:
+                        mv = torch.as_tensor(raw[vm_key], dtype=torch.bool).reshape(-1)[:ln]
+                        if bool(mv.any()):
+                            weights[i][: mv.numel()] = torch.where(
+                                mv, weights[i][: mv.numel()] * eff_alpha, weights[i][: mv.numel()]
+                            )
+                            meta["visual_tokens"] += int(mv.sum().item())
+                            any_modified = True
+                        break
+
+    if not any_modified:
+        return None, {}
+    return weights, meta
+
+
+def _apply_row_token_weight_scale(
+    grad_2d: torch.Tensor,
+    row_weight: torch.Tensor | None,
+) -> torch.Tensor:
+    """Scale 2D token vectors ``[T, D]`` by ``sqrt(w_t)`` so ``g.T @ g`` scales linearly by ``w_t``."""
+    if row_weight is None:
+        return grad_2d
+    n_tok = int(grad_2d.shape[0])
+    w = row_weight.detach().to(device=grad_2d.device, dtype=torch.float32).reshape(-1)
+    if w.numel() == 0:
+        return grad_2d
+    if w.numel() != n_tok:
+        if w.numel() > n_tok:
+            w = w[:n_tok]
+        else:
+            pad = torch.ones((n_tok - w.numel(),), device=w.device, dtype=w.dtype)
+            w = torch.cat([w, pad], dim=0)
+    scale = torch.sqrt(w.clamp(min=0.0)).to(dtype=grad_2d.dtype).unsqueeze(-1)
+    return grad_2d * scale
+
+
+def _fallback_slice_8k_rows(
+    cal_rows: list[torch.Tensor],
+    row_weights: list[torch.Tensor] | None = None,
+    *,
+    split_threshold: int = 4096,
+    start_idx: int = 0,
+) -> tuple[list[torch.Tensor], list[torch.Tensor] | None, int]:
+    """Slice rows longer than ``split_threshold`` into 50% 2K (2048) / 50% 4K (4096) chunks."""
+    out_rows: list[torch.Tensor] = list(cal_rows[:start_idx])
+    out_w: list[torch.Tensor] | None = (
+        list(row_weights[:start_idx]) if row_weights is not None else None
+    )
+    long_seen = 0
+    for idx in range(start_idx, len(cal_rows)):
+        row = cal_rows[idx]
+        rw = row_weights[idx] if (row_weights is not None and idx < len(row_weights)) else None
+        seq_len = int(row.shape[-1])
+        if seq_len <= int(split_threshold):
+            out_rows.append(row)
+            if out_w is not None and rw is not None:
+                out_w.append(rw)
+            continue
+        # Alternate 2048 and 4096 across long rows for deterministic 50% 2K / 50% 4K split.
+        chunk_len = 2048 if (long_seen % 2 == 0) else 4096
+        long_seen += 1
+        for s0 in range(0, seq_len, chunk_len):
+            s1 = min(seq_len, s0 + chunk_len)
+            if s1 - s0 < 16 and s0 > 0:
+                continue
+            out_rows.append(row[..., s0:s1].contiguous())
+            if out_w is not None and rw is not None:
+                out_w.append(rw[s0:s1].contiguous())
+    return out_rows, out_w, long_seen
+
+
+def _extract_moe_router_and_norm(
+    mlp_mod: Any,
+    *,
+    root_mod: Any = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Extract optional router weight ``[E, D]`` and input RMSNorm gamma ``[D]`` for FEED."""
+    router_w: torch.Tensor | None = None
+    gate = getattr(mlp_mod, "gate", None)
+    if gate is None:
+        gate = getattr(mlp_mod, "router", None)
+    if gate is not None:
+        router_w = _resolve_param_tensor(gate, "weight", root_mod=root_mod)
+    rms_g: torch.Tensor | None = None
+    for norm_attr in ("post_attention_layernorm", "input_layernorm", "norm"):
+        nm = getattr(mlp_mod, norm_attr, None)
+        if nm is not None:
+            rms_g = _resolve_param_tensor(nm, "weight", root_mod=root_mod)
+            if rms_g is not None:
+                break
+    return router_w, rms_g
+
+
 def collect_yaqa_1pass(
     model_dir: str | Path,
     cal_data: str | Path,
@@ -1479,6 +1761,12 @@ def collect_yaqa_1pass(
     collect_moe_experts: bool = False,
     expert_gateup_full_hout: bool = False,
     expert_shrink_tau: float = 32.0,
+    feed_cold_experts: bool = True,
+    cold_tau: int = 256,
+    alpha_vis: float = 0.10,
+    image_token_id: int | None = None,
+    multimodal_batches: Any = None,
+    processor: Any = None,
     model_key_prefix: str | None = None,
     backend: str = "auto",
 ) -> int:
@@ -1545,6 +1833,23 @@ def collect_yaqa_1pass(
 
     t0 = time.time()
     cal_rows = yh.load_rows(ns)
+    row_token_weights, mm_meta = _load_cal_token_weights_and_multimodal(
+        cal_data,
+        cal_rows,
+        image_token_id=image_token_id,
+        alpha_vis=alpha_vis,
+        multimodal_batches=multimodal_batches,
+        processor=processor,
+    )
+    if mm_meta:
+        print(
+            f" -- [yaqa_fast] Loaded token weights/multimodal metadata: "
+            f"has_token_weights={mm_meta.get('has_token_weights')}, "
+            f"visual_tokens={mm_meta.get('visual_tokens')}, "
+            f"alpha_vis={mm_meta.get('alpha_vis')}",
+            file=sys.stderr,
+            flush=True,
+        )
     if backend == "exl3":
         try:
             saved_exl3 = _collect_yaqa_exl3_fallback(
@@ -1816,18 +2121,21 @@ def collect_yaqa_1pass(
 
             # Belt-and-suspenders dedup guard so gradient checkpointing recomputation never double-counts.
             cur_step = [0, 0]
+            cur_row_w: list[torch.Tensor | None] = [None]
             seen_lock = threading.Lock()
             seen_bwd: set[tuple[int, int, str]] = set()
 
             def _make_fwd_hook(
                 key: str,
                 _cur_step=cur_step,
+                _cur_row_w=cur_row_w,
                 _seen_bwd=seen_bwd,
                 _seen_lock=seen_lock,
                 _d_buffers=d_buffers,
             ):
                 def _fwd(_mod, _inp, mod_out):
                     if mod_out.requires_grad:
+                        rw_snap = _cur_row_w[0]
 
                         def _bwd(grad: torch.Tensor):
                             tag = (_cur_step[0], _cur_step[1], key)
@@ -1835,7 +2143,10 @@ def collect_yaqa_1pass(
                                 if tag in _seen_bwd:
                                     return
                                 _seen_bwd.add(tag)
-                            g2 = grad.detach().reshape(-1, grad.shape[-1]).to(torch.bfloat16)
+                            g2 = grad.detach().reshape(-1, grad.shape[-1])
+                            if rw_snap is not None:
+                                g2 = _apply_row_token_weight_scale(g2.float(), rw_snap)
+                            g2 = g2.to(torch.bfloat16)
                             if g2.is_cuda:
                                 dev_idx = g2.device.index
                                 cstream = d2h_streams.get(dev_idx)
@@ -1863,6 +2174,9 @@ def collect_yaqa_1pass(
             if moe_accum_init:
                 moe_accum.update(moe_accum_init)
             moe_x_cache: dict[int, torch.Tensor] = {}
+            moe_block_map: dict[int, Any] = {
+                int(l_idx): mlp_mod for _p, l_idx, mlp_mod in pending_moe_blocks
+            }
             if pass_idx == 1 and pending_moe_blocks:
 
                 def _make_moe_pre_hook(layer_idx: int, _moe_x=moe_x_cache):
@@ -1877,6 +2191,7 @@ def collect_yaqa_1pass(
                     layer_idx: int,
                     mlp_mod: Any,
                     _cur_step=cur_step,
+                    _cur_row_w=cur_row_w,
                     _seen_bwd=seen_bwd,
                     _seen_lock=seen_lock,
                     _moe_accum=moe_accum,
@@ -1886,6 +2201,7 @@ def collect_yaqa_1pass(
                         y = mod_out[0] if isinstance(mod_out, tuple) else mod_out
                         if not isinstance(y, torch.Tensor) or not y.requires_grad:
                             return
+                        rw_snap = _cur_row_w[0]
 
                         def _bwd_moe(grad: torch.Tensor):
                             tag = (_cur_step[0], _cur_step[1], f"__moe_mlp_{layer_idx}")
@@ -1899,6 +2215,8 @@ def collect_yaqa_1pass(
                             if n_exp <= 0 or dw is None:
                                 return
                             g2 = grad.detach().reshape(-1, int(grad.shape[-1]))
+                            if rw_snap is not None:
+                                g2 = _apply_row_token_weight_scale(g2.float(), rw_snap)
                             if layer_idx not in _moe_accum:
                                 _moe_accum[layer_idx] = (
                                     pref,
@@ -2033,57 +2351,92 @@ def collect_yaqa_1pass(
                 )
 
             try:
-                for r in range(start_row, len(cal_rows)):
+                oom_fallback_done = False
+                r = start_row
+                while r < len(cal_rows):
                     row = cal_rows[r]
+                    row_len = int(row.shape[-1])
+                    cur_row_w[0] = (
+                        row_token_weights[r]
+                        if (row_token_weights is not None and r < len(row_token_weights))
+                        else None
+                    )
                     ids = row.to(in_device)
                     if ids.ndim == 1:
                         ids = ids.unsqueeze(0)
                     elif ids.ndim > 2:
                         ids = ids.reshape(-1, ids.shape[-1])
+                    # Run >4096 rows with microbatch=1 (already single row) and gradient checkpointing.
+                    if row_len > 4096 and ids.shape[0] > 1:
+                        ids = ids[:1]
                     gen: torch.Generator | None = None
                     out: Any = None
                     logits: Any = None
                     logits_flat: Any = None
                     vocab = 0
                     n_toks = 0
-                    for k in range(samples):
-                        cur_step[0] = r
-                        cur_step[1] = k
-                        with seen_lock:
-                            seen_bwd.clear()
-                        if k == 0 or gc_active:
-                            out = model(input_ids=ids, use_cache=False)
-                            logits = out.logits
-                            vocab = int(logits.shape[-1])
-                            logits_flat = logits.detach().reshape(-1, vocab)
-                            n_toks = int(logits_flat.shape[0])
-                            if gen is None:
-                                gen = torch.Generator(device=logits.device).manual_seed(seed + r)
-                        assert logits is not None and logits_flat is not None and gen is not None
-                        grad_flat = torch.empty_like(logits_flat)
-                        for t0_idx in range(0, n_toks, chunk_t):
-                            t1_idx = min(n_toks, t0_idx + chunk_t)
-                            probs_c = torch.softmax(
-                                logits_flat[t0_idx:t1_idx].float() / temperature, dim=-1
+                    try:
+                        for k in range(samples):
+                            cur_step[0] = r
+                            cur_step[1] = k
+                            with seen_lock:
+                                seen_bwd.clear()
+                            if k == 0 or gc_active:
+                                out = model(input_ids=ids, use_cache=False)
+                                logits = out.logits
+                                vocab = int(logits.shape[-1])
+                                logits_flat = logits.detach().reshape(-1, vocab)
+                                n_toks = int(logits_flat.shape[0])
+                                if gen is None:
+                                    gen = torch.Generator(device=logits.device).manual_seed(seed + r)
+                            assert logits is not None and logits_flat is not None and gen is not None
+                            grad_flat = torch.empty_like(logits_flat)
+                            for t0_idx in range(0, n_toks, chunk_t):
+                                t1_idx = min(n_toks, t0_idx + chunk_t)
+                                probs_c = torch.softmax(
+                                    logits_flat[t0_idx:t1_idx].float() / temperature, dim=-1
+                                )
+                                toks = torch.multinomial(probs_c, 1, generator=gen)
+                                probs_c.scatter_add_(
+                                    -1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype)
+                                )
+                                grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
+                                del probs_c, toks
+                            keep_graph = (not gc_active) and (k < samples - 1)
+                            if not keep_graph:
+                                grad_logits = grad_flat.reshape(logits.shape)
+                                del out, logits_flat, grad_flat
+                                logits.backward(grad_logits, retain_graph=False)
+                                del logits, grad_logits
+                                out = None
+                                logits = None
+                                logits_flat = None
+                            else:
+                                logits.backward(grad_flat.reshape(logits.shape), retain_graph=True)
+                                del grad_flat
+                    except torch.cuda.OutOfMemoryError:
+                        moe_x_cache.clear()
+                        out = None
+                        logits = None
+                        logits_flat = None
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        if row_len > 4096 and not oom_fallback_done:
+                            cal_rows, row_token_weights, n_sliced = _fallback_slice_8k_rows(
+                                cal_rows,
+                                row_token_weights,
+                                split_threshold=4096,
+                                start_idx=r,
                             )
-                            toks = torch.multinomial(probs_c, 1, generator=gen)
-                            probs_c.scatter_add_(
-                                -1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype)
-                            )
-                            grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
-                            del probs_c, toks
-                        keep_graph = (not gc_active) and (k < samples - 1)
-                        if not keep_graph:
-                            grad_logits = grad_flat.reshape(logits.shape)
-                            del out, logits_flat, grad_flat
-                            logits.backward(grad_logits, retain_graph=False)
-                            del logits, grad_logits
-                            out = None
-                            logits = None
-                            logits_flat = None
-                        else:
-                            logits.backward(grad_flat.reshape(logits.shape), retain_graph=True)
-                            del grad_flat
+                            oom_fallback_done = True
+                            if n_sliced > 0:
+                                print(
+                                    "[yaqa_fast] 8K OOM fallback -> 50% 2K / 50% 4K",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                continue
+                        raise
                     moe_x_cache.clear()
                     del out, logits, logits_flat
 
@@ -2112,7 +2465,9 @@ def collect_yaqa_1pass(
                                     file=sys.stderr,
                                     flush=True,
                                 )
+                    r += 1
             finally:
+                cur_row_w[0] = None
                 for h in hooks:
                     h.remove()
 
@@ -2120,6 +2475,19 @@ def collect_yaqa_1pass(
                 t_moe = time.time()
                 moe_saved = 0
                 for l_idx, (pref, st) in sorted(moe_accum.items()):
+                    feed_router_w: torch.Tensor | None = None
+                    feed_rms_g: torch.Tensor | None = None
+                    feed_gw: Any = None
+                    feed_uw: Any = None
+                    feed_layout = "out_in"
+                    if feed_cold_experts and int(l_idx) in moe_block_map:
+                        mlp_mod = moe_block_map[int(l_idx)]
+                        feed_router_w, feed_rms_g = _extract_moe_router_and_norm(
+                            mlp_mod, root_mod=model
+                        )
+                        _ne, _im, feed_layout, _dw, feed_gw, feed_uw = (
+                            _extract_hf_moe_expert_tensors(mlp_mod, root_mod=model)
+                        )
                     _finalize_moe_accum_state(
                         out_path,
                         l_idx,
@@ -2127,6 +2495,13 @@ def collect_yaqa_1pass(
                         st,
                         shrink_tau=expert_shrink_tau,
                         save_workers=save_workers,
+                        feed_cold_experts=feed_cold_experts,
+                        cold_tau=cold_tau,
+                        router_weight=feed_router_w,
+                        rms_gamma=feed_rms_g,
+                        gate_weights=feed_gw,
+                        up_weights=feed_uw,
+                        weight_layout=feed_layout,
                     )
                     moe_saved += 1 + 2 * int(st["num_experts"])
                 saved_total += moe_saved
@@ -2207,6 +2582,12 @@ def run_fast_yaqa_hessians(
     collect_moe_experts: bool = True,
     expert_gateup_full_hout: bool = False,
     expert_shrink_tau: float = 32.0,
+    feed_cold_experts: bool = True,
+    cold_tau: int = 256,
+    alpha_vis: float = 0.10,
+    image_token_id: int | None = None,
+    multimodal_batches: Any = None,
+    processor: Any = None,
     model_key_prefix: str | None = None,
     backend: str = "auto",
 ) -> int:
@@ -2233,6 +2614,12 @@ def run_fast_yaqa_hessians(
         collect_moe_experts=collect_moe_experts,
         expert_gateup_full_hout=expert_gateup_full_hout,
         expert_shrink_tau=expert_shrink_tau,
+        feed_cold_experts=feed_cold_experts,
+        cold_tau=cold_tau,
+        alpha_vis=alpha_vis,
+        image_token_id=image_token_id,
+        multimodal_batches=multimodal_batches,
+        processor=processor,
         model_key_prefix=model_key_prefix,
         backend=backend,
     )

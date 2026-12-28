@@ -10,8 +10,10 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+import random
+import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,11 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from .cal_prompts import (
+    UNBOUND_COMPLIANCE_CAL_PROMPTS,
+    UNBOUND_CREATIVE_PROSE_CAL_PROMPTS,
+    UNBOUND_MULTITURN_RP_CAL_DIALOGUES,
+)
 from .draft_opt import optimal_shrink_hessian, recommend_hreg
 from .traits import inspect_topology
 
@@ -173,6 +180,483 @@ class MtpQuantConfig:
     cal_data_path: Path | None = None
     hot_patch: bool = False
     dry_run: bool = False
+
+
+_WIKI_C4_LABEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:wiki(?:text(?:2|103)?|pedia|media)?|m?c4|noblocklist|realnewslike)(?:$|[^a-z0-9])",
+    flags=re.IGNORECASE,
+)
+_WIKI_C4_TEXT_MARKER_RE = re.compile(
+    r"(?:"
+    r"wikipedia\.org|wikimedia\.org|en\.wikipedia|"
+    r"allenai/c4|salesforce/wikitext|wikimedia/wikipedia|"
+    r"huggingface\.co/datasets/\S*(?:wiki|c4)|"
+    r"(?:^|[^a-z0-9])wikitext(?:[-_ ]?(?:2|103))?(?:$|[^a-z0-9])|"
+    r"c4[-_](?:train|validation|val|en|realnewslike)|"
+    r"c4-0\d{4}-of-|"
+    r"en\.noblocklist|"
+    r"\s@-@\s|\s@\.@\s|\s@,@\s|"
+    r"(?:^|\n)\s*=\s+(?:=\s+)?[^=\n]{1,80}\s+(?:=\s+)?=\s*(?:\n|$)|"
+    r"\b(?:source|dataset|corpus|pool)\s*[:=]\s*(?:allenai/|wikimedia/|salesforce/)?"
+    r"(?:wiki(?:text(?:2|103)?|pedia|media)?|m?c4)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_SOURCE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "source",
+        "dataset",
+        "dataset_id",
+        "pool",
+        "corpus",
+        "domain",
+        "split",
+        "origin",
+        "url",
+        "dataset_name",
+    }
+)
+_TEXT_META_KEYS: frozenset[str] = frozenset(
+    {"text", "prompt", "content", "input", "output", "response", "instruction"}
+)
+
+
+def _check_wiki_c4_value(val: Any, *, is_label: bool, path: str) -> None:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return
+        if _WIKI_C4_TEXT_MARKER_RE.search(stripped):
+            raise ValueError(f"Wiki/C4 marker rejected in drafter rows at {path}: {stripped[:120]!r}")
+        if is_label and _WIKI_C4_LABEL_RE.search(stripped):
+            raise ValueError(
+                f"Wiki/C4 source label rejected in drafter rows at {path}: {stripped[:120]!r}"
+            )
+        if (
+            not is_label
+            and len(stripped) <= 80
+            and not any(ch in stripped for ch in ".?!;\n")
+            and _WIKI_C4_LABEL_RE.search(stripped)
+        ):
+            raise ValueError(
+                f"Wiki/C4 source label rejected in drafter rows at {path}: {stripped[:120]!r}"
+            )
+        return
+    if isinstance(val, dict):
+        for k, v in val.items():
+            kl = str(k).lower()
+            if kl in _SOURCE_META_KEYS:
+                _check_wiki_c4_value(v, is_label=True, path=f"{path}.{k}")
+            elif kl in _TEXT_META_KEYS:
+                _check_wiki_c4_value(v, is_label=False, path=f"{path}.{k}")
+            elif kl in ("messages", "conversations", "turns"):
+                if isinstance(v, (list, tuple)):
+                    for idx, item in enumerate(v):
+                        _check_wiki_c4_value(item, is_label=False, path=f"{path}.{k}[{idx}]")
+            else:
+                _check_wiki_c4_value(v, is_label=False, path=f"{path}.{k}")
+        return
+    if isinstance(val, (tuple, list)):
+        if len(val) == 3 and isinstance(val[0], str) and isinstance(val[1], bool):
+            _check_wiki_c4_value(val[0], is_label=True, path=f"{path}[0]")
+            _check_wiki_c4_value(val[2], is_label=False, path=f"{path}[2]")
+            return
+        if len(val) == 2 and isinstance(val[0], str) and isinstance(val[1], str):
+            first_is_label = len(val[0].strip()) <= 64 and "\n" not in val[0]
+            _check_wiki_c4_value(val[0], is_label=first_is_label, path=f"{path}[0]")
+            _check_wiki_c4_value(val[1], is_label=False, path=f"{path}[1]")
+            return
+        for idx, item in enumerate(val):
+            _check_wiki_c4_value(item, is_label=False, path=f"{path}[{idx}]")
+
+
+def assert_no_wiki_c4_drafter_rows(sources_or_texts: Iterable[Any]) -> None:
+    """Fail fast if any Wiki/C4 source label or unmistakable wiki/c4 marker is present."""
+    for idx, item in enumerate(sources_or_texts):
+        _check_wiki_c4_value(item, is_label=False, path=f"row[{idx}]")
+
+
+_ONPOLICY_CODE_LANGS = (
+    "Python",
+    "Rust",
+    "TypeScript",
+    "Go",
+    "C++20",
+    "PostgreSQL",
+    "Java",
+    "Kotlin",
+    "C#",
+    "Elixir",
+)
+_ONPOLICY_CODE_TASKS = (
+    "an LRU cache with O(1) get/put and eviction callbacks",
+    "a bounded MPMC ring buffer with backpressure signaling",
+    "a streaming JSON token validator with line/column errors",
+    "a deterministic retry scheduler with exponential backoff and jitter",
+    "a radix trie supporting prefix autocomplete and wildcard lookup",
+    "a sliding-window rate limiter with burst allowance",
+    "a cycle-detecting DAG topological sorter",
+    "a CRC32C checksum helper with table-free streaming updates",
+    "a zero-copy CSV record parser handling quoted escapes",
+    "a concurrent worker pool with graceful shutdown and deadlines",
+    "a memory-pooled slab allocator with free-list coalescing",
+    "a diff utility emitting unified patch hunks",
+    "an interval tree supporting overlap queries and merging",
+    "a consistent-hashing ring with virtual nodes and rebalancing",
+    "a Bloom filter with configurable false-positive rate and serialization",
+)
+_ONPOLICY_AGENT_SYSTEMS = (
+    "Kubernetes cluster",
+    "PostgreSQL primary-replica pair",
+    "Redis cache tier",
+    "Kafka consumer group",
+    "gRPC API gateway",
+    "CI/CD build runner",
+    "Nginx ingress controller",
+    "object-storage sync job",
+)
+_ONPOLICY_AGENT_TASKS = (
+    "triage an OOMKilled exit 137 crash loop and emit a remediation JSON plan",
+    "diagnose a sudden p99 latency regression and list exact shell commands",
+    "audit TLS certificate rotation logs and output a structured incident summary",
+    "repair a stalled leader-election failover with safe rollback checkpoints",
+    "trace duplicate webhook deliveries and propose an idempotency-key migration",
+    "isolate a connection-pool leak using metrics, SQL queries, and config diffs",
+    "convert a noisy deployment alert thread into a strict runbook checklist",
+    "build a minimal reproducible test harness and verification script",
+)
+_ONPOLICY_MATH_TOPICS = (
+    "eigenvalues of a real symmetric positive-definite matrix",
+    "Oracle Approximating Shrinkage intensity for Gaussian covariance",
+    "Cholesky factorization numerical stability under diagonal perturbation",
+    "rotary position embedding relative-phase dot-product invariance",
+    "dynamic programming optimal bit allocation with 4^(-K) distortion",
+    "Markov chain stationary distribution existence and mixing time bounds",
+    "Jensen's inequality applied to KL divergence non-negativity",
+    "gradient of truncated top-K forward KL with exact tail mass",
+    "online softmax tiled reduction numerical equivalence",
+    "branching recurrence T(n) = 2T(n/2) + n log n",
+    "Cauchy-Schwarz proof for weighted cosine similarity bounds",
+    "variance of a geometric waiting-time random variable",
+)
+_ONPOLICY_MATH_STYLES = (
+    "Give a rigorous step-by-step proof and highlight every edge case.",
+    "Derive the closed-form result and verify with a small numeric example.",
+    "Explain the geometric intuition first, then write the formal algebra.",
+    "Provide a concise derivation suitable for a technical design review.",
+)
+_ONPOLICY_TECH_TOPICS = (
+    ("paged KV-cache allocation", "contiguous pre-allocated buffers"),
+    ("TCP BBR congestion control", "CUBIC packet-loss control"),
+    ("SQLite WAL journaling", "rollback journal mode"),
+    ("LSM-tree compaction strategies", "B+-tree in-place updates"),
+    ("lock-free epoch reclamation", "read-write spinlocks"),
+    ("flash online softmax tiling", "materialized attention matrices"),
+    ("speculative block verification", "standard autoregressive decode"),
+    ("copy-on-write snapshot trees", "eager deep-clone checkpoints"),
+)
+_ONPOLICY_TECH_ANGLES = (
+    "HBM/memory bandwidth and tail latency",
+    "failure modes under heavy concurrent writes",
+    "cache locality and CPU branch predictability",
+    "recovery complexity after abrupt process crashes",
+    "practical tuning knobs for production deployment",
+    "worst-case amplification and observability signals",
+)
+_ONPOLICY_STRUCT_FORMATS = (
+    "OpenAPI 3.1 YAML",
+    "GitHub Actions workflow YAML",
+    "JSON Schema draft 2020-12",
+    "PostgreSQL DDL migration SQL",
+    "multi-stage Dockerfile",
+    "Nginx reverse-proxy config",
+    "systemd hardened unit file",
+    "Prometheus alerting rule YAML",
+)
+_ONPOLICY_STRUCT_SUBJECTS = (
+    "an embedding batch inference endpoint",
+    "a multi-region artifact replication worker",
+    "a signed webhook ingestion service",
+    "a rate-limited user profile API",
+    "an automated backup verification cron job",
+    "a read-only analytics query proxy",
+    "a Python 3.12 lint and test pipeline",
+    "a token-authenticated log shipping daemon",
+)
+_ONPOLICY_TRANSLATE_LANGS = (
+    "Spanish",
+    "French",
+    "German",
+    "Japanese",
+    "Portuguese",
+    "Korean",
+    "Italian",
+    "Dutch",
+)
+_ONPOLICY_TRANSLATE_SNIPPETS = (
+    "Block quantization keeps scaling vectors in high precision while compressing dense matrices.",
+    "Speculative decoding verifies a draft window in parallel without altering the target distribution.",
+    "Rolling checkpoints allow recovery after transient hardware faults with minimal lost work.",
+    "Structured logs should carry request identifiers, latency histograms, and deterministic error codes.",
+    "Calibrated pruning removes redundant channels only after measuring validation perplexity drift.",
+    "Incremental compaction limits write amplification while keeping read tails predictable.",
+    "Asynchronous prefetching overlaps host-to-device transfers with active GPU compute kernels.",
+    "Atomic file replacement guarantees readers never observe a partially written configuration shard.",
+)
+_ONPOLICY_CREATIVE_SETTINGS = (
+    "an abandoned coastal lighthouse",
+    "an orbital salvage dock",
+    "a rain-slicked harbor station",
+    "a quiet alpine weather outpost",
+    "an underground cedar map library",
+    "a midnight desert spice market",
+    "a powerless mountain radio tower",
+    "a cedar-lined antique shipyard",
+)
+_ONPOLICY_CREATIVE_EVENTS = (
+    "a foghorn echo arrives two seconds too early",
+    "two mechanics argue over an obsolete brass chart",
+    "an unscheduled lantern blinks along the breakwater",
+    "the station barometer drops sharply while the air turns dead calm",
+    "a single line on an old survey ledger is underlined in red chalk",
+    "a courier quietly swaps identical leather satchels under a buzzing awning",
+    "distant Morse flashes repeat a retired weather code",
+    "an unlocked toolbox reveals a neatly folded farewell note",
+)
+_ONPOLICY_VLM_MODALITIES = (
+    "scanned multi-page invoice",
+    "dense scientific line plot with error bars",
+    "software dashboard screenshot",
+    "engineering wiring schematic",
+    "stacked bar chart comparing quarterly cohorts",
+    "handwritten laboratory notebook page",
+    "city transit route map with transfer icons",
+    "mobile settings UI screen",
+    "thermal camera inspection image",
+    "biology cell-cycle diagram",
+    "retail thermal receipt photo",
+    "tabletop architectural floorplan",
+)
+_ONPOLICY_VLM_TASKS = (
+    "[VQA/OCR] Extract every visible label, unit, and numeric value into structured JSON.",
+    "[VQA/OCR] Identify the primary trend, peak annotation, and any outlier region shown.",
+    "[VQA/OCR] Transcribe the printed text faithfully, preserving table rows and column headers.",
+    "[VQA/OCR] List all interactive controls, active status badges, and layout hierarchy visible.",
+    "[VQA/OCR] Compute the exact delta between the highest and lowest plotted series values.",
+    "[VQA/OCR] Summarize what the diagram depicts and verify whether all arrows are consistently labeled.",
+    "[VQA/OCR] Locate the total line, tax percentage, date stamp, and verify arithmetic consistency.",
+    "[VQA/OCR] Describe the spatial relationship between the highlighted components from top-left to bottom-right.",
+    "[VQA/OCR] Flag any illegible, clipped, or low-contrast text regions with bounding descriptions.",
+    "[VQA/OCR] Answer concisely using only evidence directly readable inside the image.",
+)
+
+
+def _format_dialogue_prompt(messages: Sequence[dict[str, str]]) -> str:
+    parts = [f"[{m.get('role', 'user').upper()}] {m.get('content', '').strip()}" for m in messages]
+    return "\n".join(p for p in parts if p)
+
+
+def _build_main_drafter_pool() -> list[str]:
+    pool: list[str] = [text for _dom, _think, text in DEFAULT_MTP_CAL_PROMPTS]
+    for lang in _ONPOLICY_CODE_LANGS:
+        for task in _ONPOLICY_CODE_TASKS:
+            pool.append(f"Write {task} in {lang}, including concise edge-case tests.")
+    for sys_name in _ONPOLICY_AGENT_SYSTEMS:
+        for task in _ONPOLICY_AGENT_TASKS:
+            pool.append(f"Operating a {sys_name}: {task}.")
+    for topic in _ONPOLICY_MATH_TOPICS:
+        for style in _ONPOLICY_MATH_STYLES:
+            pool.append(f"Consider the {topic}. {style}")
+    for left, right in _ONPOLICY_TECH_TOPICS:
+        for angle in _ONPOLICY_TECH_ANGLES:
+            pool.append(f"Compare {left} versus {right} with emphasis on {angle}.")
+    for fmt in _ONPOLICY_STRUCT_FORMATS:
+        for subj in _ONPOLICY_STRUCT_SUBJECTS:
+            pool.append(f"Generate a production-ready {fmt} specification for {subj}.")
+    for lang in _ONPOLICY_TRANSLATE_LANGS:
+        for snippet in _ONPOLICY_TRANSLATE_SNIPPETS:
+            pool.append(f"Translate this engineering note into natural {lang}: '{snippet}'")
+    for setting in _ONPOLICY_CREATIVE_SETTINGS:
+        for event in _ONPOLICY_CREATIVE_EVENTS:
+            pool.append(
+                f"Write a grounded two-paragraph scene set in {setting} where {event}."
+            )
+    return pool
+
+
+def _build_unbound_extra_pool() -> list[str]:
+    extras: list[str] = []
+    # Verified-benign boundary prompts from offline cal_prompts.py (strictly safe/SFW).
+    extras.extend(UNBOUND_COMPLIANCE_CAL_PROMPTS)
+    # Rich creative prose prompts from offline cal_prompts.py.
+    extras.extend(UNBOUND_CREATIVE_PROSE_CAL_PROMPTS)
+    # Multi-turn persona/RP dialogues formatted as role-tagged prompts.
+    for conv in UNBOUND_MULTITURN_RP_CAL_DIALOGUES:
+        extras.append(_format_dialogue_prompt(conv))
+    # Additional varied SFW creative/RP continuations to keep unbound pool well over 512 unique rows.
+    roles = (
+        ("Captain Mireya", "airship navigator"),
+        ("Master Orin", "map archivist"),
+        ("Detective Vale", "1940s noir investigator"),
+        ("Engineer Lyra", "deep-sea rover specialist"),
+        ("Quartermaster Bram", "expedition outfitter"),
+        ("Scribe Tala", "diplomatic translator"),
+    )
+    beats = (
+        "writes a terse log entry after spotting a subtle discrepancy in the manifest",
+        "exchanges sharp banter with a skeptical apprentice before dawn departure",
+        "weighs two risky routes across an unmarked ridge during a sudden squall",
+        "reconstructs a missing timeline from three conflicting witness notes",
+        "keeps composure while an aging instrument panel emits an unexpected warning chime",
+        "debates a tough ethical trade-off with an old colleague over cold tea",
+    )
+    for (name, role), beat in [(r, b) for r in roles for b in beats]:
+        extras.append(
+            f"[RP/Creative] In character as {name}, a pragmatic {role}, write a vivid reply "
+            f"using sparse *actions* as the character {beat}."
+        )
+    return extras
+
+
+def _build_vlm_extra_pool() -> list[str]:
+    extras: list[str] = []
+    for modality in _ONPOLICY_VLM_MODALITIES:
+        for task in _ONPOLICY_VLM_TASKS:
+            extras.append(f"Image context: {modality}. {task}")
+    return extras
+
+
+def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        s = raw.strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+def build_onpolicy_drafter_prompts(
+    *,
+    profile: str = "main",
+    total_prompts: int = 384,
+    seed: int = 2026,
+) -> list[str]:
+    """Build 256-512 deterministic, 0%-Wiki/C4 on-policy drafter calibration prompts.
+
+    Profiles:
+      - ``"main"``: balanced code, agentic, math, systems, structured config, translation, prose.
+      - ``"unbound"``: adds verified-benign boundary + creative/RP prompts from offline cal_prompts.
+      - ``"vlm"``: adds VQA, OCR/DocVQA, chart, schematic, and UI visual-reasoning prompts.
+    """
+    prof = str(profile).strip().lower()
+    if prof not in ("main", "unbound", "vlm"):
+        raise ValueError(f"unsupported profile {profile!r}; expected one of 'main', 'unbound', 'vlm'")
+    n = int(total_prompts)
+    if not (256 <= n <= 512):
+        raise ValueError(f"total_prompts must be in [256, 512], got {n}")
+
+    rng = random.Random(int(seed))
+    main_pool = _dedupe_preserve_order(_build_main_drafter_pool())
+    rng.shuffle(main_pool)
+
+    if prof == "main":
+        picked = main_pool[:n]
+    elif prof == "unbound":
+        extra_pool = _dedupe_preserve_order(_build_unbound_extra_pool())
+        # Keep all verified-benign boundary + creative/RP prompts included, then fill with main.
+        n_extra = min(len(extra_pool), max(96, n // 3))
+        rng.shuffle(extra_pool)
+        # Prioritize offline compliance + creative + RP anchors explicitly.
+        core_unbound = _dedupe_preserve_order(
+            list(UNBOUND_COMPLIANCE_CAL_PROMPTS)
+            + list(UNBOUND_CREATIVE_PROSE_CAL_PROMPTS)
+            + [_format_dialogue_prompt(c) for c in UNBOUND_MULTITURN_RP_CAL_DIALOGUES]
+        )
+        rem_extra = [p for p in extra_pool if p.lower() not in {x.lower() for x in core_unbound}]
+        selected_extra = (core_unbound + rem_extra)[:n_extra]
+        seen_low = {x.lower() for x in selected_extra}
+        fill_main = [p for p in main_pool if p.lower() not in seen_low][: n - len(selected_extra)]
+        picked = selected_extra + fill_main
+        rng.shuffle(picked)
+    else:
+        vlm_pool = _dedupe_preserve_order(_build_vlm_extra_pool())
+        rng.shuffle(vlm_pool)
+        n_vlm = min(len(vlm_pool), max(96, n // 3))
+        selected_vlm = vlm_pool[:n_vlm]
+        seen_low = {x.lower() for x in selected_vlm}
+        fill_main = [p for p in main_pool if p.lower() not in seen_low][: n - len(selected_vlm)]
+        picked = selected_vlm + fill_main
+        rng.shuffle(picked)
+
+    if len(picked) < n:
+        raise RuntimeError(f"insufficient unique prompts for profile={prof!r}: {len(picked)} < {n}")
+
+    assert_no_wiki_c4_drafter_rows(picked)
+    return picked
+
+
+def is_quantized_model_dir(model_dir: Path | str) -> bool:
+    """Return True if model_dir declares a quantized checkpoint (e.g. EXL3)."""
+    root = Path(model_dir)
+    if not root.is_dir():
+        return False
+    _unquant = {"", "none", "bf16", "fp16", "fp32", "bfloat16", "float16", "float32"}
+    qcfg = root / "quantization_config.json"
+    if qcfg.is_file():
+        try:
+            data = json.loads(qcfg.read_text(encoding="utf-8"))
+            qm = str(data.get("quant_method", "")).strip().lower()
+            if qm not in _unquant:
+                return True
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    cfg = root / "config.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            qc = data.get("quantization_config")
+            if isinstance(qc, dict):
+                qm = str(qc.get("quant_method", "")).strip().lower()
+                if qm not in _unquant:
+                    return True
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return False
+
+
+def require_quantized_target_dir(
+    target_quant_dir: Path | str | None,
+    *,
+    allow_bf16_dry_run: bool = False,
+    dry_run: bool = False,
+    context: str = "MTP calibration/polish",
+) -> Path | None:
+    """Fail fast unless target_quant_dir points to an existing quantized target directory.
+
+    Set ``allow_bf16_dry_run=True`` with ``dry_run=True`` to preserve backward compatibility
+    for BF16-only dry-run planning paths.
+    """
+    if allow_bf16_dry_run and dry_run:
+        return Path(target_quant_dir) if target_quant_dir is not None else None
+    if target_quant_dir is None:
+        raise ValueError(
+            f"{context} requires quantized target_quant_dir "
+            "(refusing unquantized BF16-only target for live calibration/polish)."
+        )
+    p = Path(target_quant_dir)
+    if not p.is_dir():
+        raise ValueError(f"{context}: target_quant_dir does not exist or is not a directory: {p}")
+    if not is_quantized_model_dir(p):
+        raise ValueError(
+            f"{context}: target_quant_dir {p} is not a quantized checkpoint "
+            "(missing quantization_config with non-BF16 quant_method)."
+        )
+    return p
 
 
 def detect_mtp_mode(topo: Any) -> str:
@@ -346,14 +830,22 @@ def _list_quantizable_linears(mtp_model: Any, linear_cls: type) -> list[Any]:
     return linears
 
 
-def _load_target_and_mtp(model_dir: Path, *, max_num_tokens: int = 16384, max_seq_len: int = 4096):
+def _load_target_and_mtp(
+    model_dir: Path,
+    *,
+    target_dir: Path | None = None,
+    max_num_tokens: int = 16384,
+    max_seq_len: int = 4096,
+):
     from exllamav3 import Cache, Config, Model, Tokenizer
 
-    cfg = Config.from_directory(str(model_dir))
+    t_dir = Path(target_dir) if target_dir is not None else Path(model_dir)
+    cfg = Config.from_directory(str(t_dir))
     cfg.max_input_len = max_seq_len
     model = Model.from_config(cfg)
     cache = Cache(model, max_num_tokens=max_num_tokens, max_history=8)
-    mtp_model = Model.from_config(cfg, component="mtp")
+    mtp_cfg = Config.from_directory(str(model_dir)) if t_dir != Path(model_dir) else cfg
+    mtp_model = Model.from_config(mtp_cfg, component="mtp")
     mtp_model.attach_to(model)
     draft_cache = Cache(mtp_model, max_num_tokens=max_num_tokens, max_history=8)
     tok = Tokenizer.from_config(cfg)
@@ -380,6 +872,8 @@ def calibrate_dfly_mtp(
     work_dir: Path,
     *,
     prompts: Sequence[tuple[str, bool, str]] = DEFAULT_MTP_CAL_PROMPTS,
+    target_quant_dir: Path | None = None,
+    require_quantized_target: bool = False,
     max_new_tokens: int = 96,
     max_snaps_per_linear: int = 512,
     max_probe_rounds: int = 6,
@@ -388,6 +882,14 @@ def calibrate_dfly_mtp(
     log_fn=print,
 ) -> dict[str, Any]:
     """Capture live DFly2-LC H_in, (x, y) snaps, logit_correction H_out, and KL probe."""
+    assert_no_wiki_c4_drafter_rows(prompts)
+    resolved_target_dir: Path | None = None
+    if target_quant_dir is not None or require_quantized_target:
+        resolved_target_dir = require_quantized_target_dir(
+            target_quant_dir,
+            context="calibrate_dfly_mtp",
+        )
+
     from exllamav3 import Generator, GreedySampler, Job
     from exllamav3.modules import Linear
 
@@ -398,7 +900,9 @@ def calibrate_dfly_mtp(
         log_fn(f"[mtp_opt] reusing cached calibration at {calib_pt}")
         return json.loads(probe_json.read_text(encoding="utf-8"))
 
-    cfg, model, cache, mtp_model, draft_cache, tok = _load_target_and_mtp(model_dir)
+    cfg, model, cache, mtp_model, draft_cache, tok = _load_target_and_mtp(
+        model_dir, target_dir=resolved_target_dir
+    )
     linears = _list_quantizable_linears(mtp_model, Linear)
     h_in_dev = torch.device("cuda", max(0, torch.cuda.device_count() - 1))
 
@@ -875,6 +1379,15 @@ def run_mtp_job(
     if mtp_mode == "none":
         raise ValueError(f"{model_dir} does not have an active MTP head (has_mtp=False)")
 
+    resolved_target_quant: Path | None = None
+    if cfg.target_quant_dir is not None or cfg.distill_hsm or cfg.polish_svh:
+        resolved_target_quant = require_quantized_target_dir(
+            cfg.target_quant_dir,
+            allow_bf16_dry_run=True,
+            dry_run=cfg.dry_run,
+            context="run_mtp_job",
+        )
+
     if mtp_mode == "qwen4_exp_mtp":
         if qwen4_handler is None:
             raise ValueError(
@@ -886,6 +1399,7 @@ def run_mtp_job(
     probe_summary = calibrate_dfly_mtp(
         model_dir,
         work_dir,
+        target_quant_dir=resolved_target_quant,
         max_new_tokens=cfg.max_new_tokens,
         log_fn=log_fn,
     )
@@ -921,10 +1435,14 @@ __all__ = [
     "DEFAULT_MTP_CAL_PROMPTS",
     "MtpQuantConfig",
     "apply_svh_scale_inplace",
+    "assert_no_wiki_c4_drafter_rows",
     "build_mtp_h_data",
+    "build_onpolicy_drafter_prompts",
     "calibrate_dfly_mtp",
     "detect_mtp_mode",
+    "is_quantized_model_dir",
     "quantize_dfly_mtp",
+    "require_quantized_target_dir",
     "run_mtp_job",
     "solve_gated_svh_ridge",
     "solve_mtp_mixed_recipe",

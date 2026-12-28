@@ -71,7 +71,7 @@ ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
 )
 
 ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "cal": frozenset({"rows", "cols", "data", "polish_val_data", "stock_cal"}),
+    "cal": frozenset({"rows", "cols", "data", "polish_val_data", "stock_cal", "feed_cold_experts"}),
     "alloc": frozenset(
         {
             "recipe",
@@ -100,7 +100,18 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "sigma_reg_out_floor",
         }
     ),
-    "polish": frozenset({"mode", "norms", "ulp_snap", "huber_delta", "conf_gamma"}),
+    "polish": frozenset(
+        {
+            "mode",
+            "norms",
+            "ulp_snap",
+            "huber_delta",
+            "conf_gamma",
+            "auto_polish_mix",
+            "onpolicy_frac",
+            "disable_onq",
+        }
+    ),
     "eptp": frozenset({"enabled", "max_tensors"}),
     "runtime": frozenset({"no_swap", "resume", "checkpoint_interval"}),
 }
@@ -125,6 +136,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "cal_data": None,
     "polish_val_data": None,
     "stock_cal": False,
+    "feed_cold_experts": True,
     "recipe": None,
     "hessians_dir": None,
     "one_sided_hout": False,
@@ -150,6 +162,9 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "polish_ulp_snap": True,
     "polish_huber_delta": -1.0,
     "polish_conf_gamma": 0.5,
+    "auto_polish_mix": True,
+    "polish_onpolicy_frac": None,
+    "disable_onq": False,
     "eptp_enabled": False,
     "eptp_max_tensors": 48,
     "no_swap": False,
@@ -164,6 +179,7 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("cal", "data"): "cal_data",
     ("cal", "polish_val_data"): "polish_val_data",
     ("cal", "stock_cal"): "stock_cal",
+    ("cal", "feed_cold_experts"): "feed_cold_experts",
     ("alloc", "recipe"): "recipe",
     ("alloc", "hessians_dir"): "hessians_dir",
     ("alloc", "one_sided_hout"): "one_sided_hout",
@@ -189,6 +205,9 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("polish", "ulp_snap"): "polish_ulp_snap",
     ("polish", "huber_delta"): "polish_huber_delta",
     ("polish", "conf_gamma"): "polish_conf_gamma",
+    ("polish", "auto_polish_mix"): "auto_polish_mix",
+    ("polish", "onpolicy_frac"): "polish_onpolicy_frac",
+    ("polish", "disable_onq"): "disable_onq",
     ("eptp", "enabled"): "eptp_enabled",
     ("eptp", "max_tensors"): "eptp_max_tensors",
     ("runtime", "no_swap"): "no_swap",
@@ -267,6 +286,14 @@ def validate_and_flatten_config(raw: Any, *, source: str = "<config>") -> dict[s
             raise ValueError(f"{source}: invalid alloc.out_scales={flat['out_scales']!r}")
         flat["out_scales"] = os_mode
 
+    if "polish_onpolicy_frac" in flat and flat["polish_onpolicy_frac"] is not None:
+        frac = float(flat["polish_onpolicy_frac"])
+        if not (0.0 <= frac <= 1.0):
+            raise ValueError(
+                f"{source}: invalid polish.onpolicy_frac={flat['polish_onpolicy_frac']!r} (expected 0.0..1.0)"
+            )
+        flat["polish_onpolicy_frac"] = frac
+
     return flat
 
 
@@ -338,6 +365,7 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "cols": int(resolved.get("cal_cols", 2048)),
             "data": str(resolved["cal_data"]) if resolved.get("cal_data") is not None else None,
             "stock_cal": bool(resolved.get("stock_cal", False)),
+            "feed_cold_experts": bool(resolved.get("feed_cold_experts", True)),
         },
         "alloc": {
             "recipe": str(resolved["recipe"]) if resolved.get("recipe") is not None else None,
@@ -375,6 +403,13 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "ulp_snap": bool(resolved.get("polish_ulp_snap", True)),
             "huber_delta": float(resolved.get("polish_huber_delta", -1.0)),
             "conf_gamma": float(resolved.get("polish_conf_gamma", 0.5)),
+            "auto_polish_mix": bool(resolved.get("auto_polish_mix", True)),
+            **(
+                {"onpolicy_frac": float(resolved["polish_onpolicy_frac"])}
+                if resolved.get("polish_onpolicy_frac") is not None
+                else {}
+            ),
+            "disable_onq": bool(resolved.get("disable_onq", False)),
         },
         "eptp": {
             "enabled": bool(resolved.get("eptp_enabled", False)),
@@ -435,6 +470,14 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.extend(["--alloc-mode", str(resolved["alloc_mode"])])
     if resolved.get("polish_mode") and resolved["polish_mode"] != "auto":
         parts.extend(["--polish", str(resolved["polish_mode"])])
+    if not resolved.get("auto_polish_mix", True):
+        parts.append("--no-auto-polish-mix")
+    if not resolved.get("feed_cold_experts", True):
+        parts.append("--no-feed-cold-experts")
+    if resolved.get("polish_onpolicy_frac") is not None:
+        parts.extend(["--polish-onpolicy-frac", f"{float(resolved['polish_onpolicy_frac']):g}"])
+    if resolved.get("disable_onq", False):
+        parts.append("--no-onq")
     if resolved.get("auto_hout", False):
         parts.append("--adjoint-alloc")
     parts.extend(["-d", str(resolved.get("devices", "0"))])

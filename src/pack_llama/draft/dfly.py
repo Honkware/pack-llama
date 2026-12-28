@@ -22,7 +22,99 @@ from ..draft_opt import (
     paired_bootstrap_gate,
     recommend_hreg,
 )
-from .recipe import resolve_drafter_profile
+from ..mtp_opt import assert_no_wiki_c4_drafter_rows
+from .recipe import is_protected_drafter_tensor, resolve_drafter_profile
+
+
+def extract_strided_assistant_anchors(
+    token_ids: Sequence[int],
+    assistant_mask: Sequence[bool] | None = None,
+    *,
+    num_anchors: int = 16,
+    block_len: int = 64,
+) -> list[tuple[int, int]]:
+    """Extract up to ``num_anchors`` evenly strided ``(start, end)`` spans inside assistant regions.
+
+    When ``assistant_mask`` is provided, every returned span satisfies:
+      - ``0 <= start < end <= len(token_ids)``
+      - ``end - start <= block_len``
+      - ``all(assistant_mask[t] for t in range(start, end))``
+    Prefers full ``block_len`` spans inside contiguous assistant regions when at least
+    ``num_anchors`` such starts exist; otherwise strides across all assistant positions.
+    """
+    n_tok = len(token_ids)
+    n_want = int(num_anchors)
+    b_len = int(block_len)
+    if n_want <= 0:
+        raise ValueError(f"num_anchors must be > 0, got {num_anchors}")
+    if b_len <= 0:
+        raise ValueError(f"block_len must be > 0, got {block_len}")
+    if assistant_mask is not None and len(assistant_mask) != n_tok:
+        raise ValueError(
+            f"assistant_mask length ({len(assistant_mask)}) must match token_ids length ({n_tok})"
+        )
+    if n_tok == 0:
+        return []
+
+    regions: list[tuple[int, int]] = []
+    if assistant_mask is None:
+        regions.append((0, n_tok))
+    else:
+        start_idx: int | None = None
+        for idx, is_asst in enumerate(assistant_mask):
+            if bool(is_asst):
+                if start_idx is None:
+                    start_idx = idx
+            elif start_idx is not None:
+                regions.append((start_idx, idx))
+                start_idx = None
+        if start_idx is not None:
+            regions.append((start_idx, n_tok))
+
+    if not regions:
+        return []
+
+    full_candidates: list[tuple[int, int]] = []
+    all_candidates: list[tuple[int, int]] = []
+    for r_start, r_end in regions:
+        for pos in range(r_start, r_end):
+            all_candidates.append((pos, r_end))
+            if pos + b_len <= r_end:
+                full_candidates.append((pos, r_end))
+
+    pool = full_candidates if len(full_candidates) >= n_want else all_candidates
+    if len(pool) <= n_want:
+        return [(pos, min(r_end, pos + b_len)) for pos, r_end in pool]
+
+    if n_want == 1:
+        pos, r_end = pool[0]
+        return [(pos, min(r_end, pos + b_len))]
+
+    anchors: list[tuple[int, int]] = []
+    last_idx = len(pool) - 1
+    for i in range(n_want):
+        p_idx = int(round(i * last_idx / float(n_want - 1)))
+        pos, r_end = pool[p_idx]
+        anchors.append((pos, min(r_end, pos + b_len)))
+    return anchors
+
+
+def enforce_drafter_protected_precision(
+    bits_map: dict[str, float],
+    *,
+    min_bpw: float = 8.0,
+    pin_fp16: bool = True,
+) -> dict[str, float]:
+    """Ensure candidate_selector and dynamic conv tensors stay at FP16 (>= 8.0 bpw)."""
+    floor_val = max(8.0, float(min_bpw))
+    target_val = 16.0 if pin_fp16 else floor_val
+    out: dict[str, float] = {}
+    for k, v in bits_map.items():
+        if is_protected_drafter_tensor(k) and float(v) < target_val:
+            out[k] = target_val
+        else:
+            out[k] = float(v)
+    return out
 
 
 def shrink_hessian_toward_diag(
@@ -805,6 +897,7 @@ def capture_draft_hessians_prefill(
     shrink_method: str = "oas",
     token_weights: Sequence[torch.Tensor] | None = None,
     target_logits_by_row: Sequence[torch.Tensor] | None = None,
+    row_sources: Sequence[Any] | None = None,
     compute_hout: bool = False,
     selector_eta: float = 0.25,
     top_k: int = 16,
@@ -813,6 +906,7 @@ def capture_draft_hessians_prefill(
     """Batched prefill target-coupled H_in (and optional hout_diag) capture for DFlash-2.
 
     Fixes vs naive draft capture:
+    - Enforces 0% Wiki/C4 rows when ``row_sources`` metadata/texts are supplied.
     - Resolves ``tap_shift`` directly from the drafter config (0 for DFlash-2, 1 for DFlash-1).
     - Extracts target hidden taps via ``d_model.verifier_params_for(t_model)``
       (``export_state_layers``) when supported, falling back strictly to
@@ -826,6 +920,9 @@ def capture_draft_hessians_prefill(
       exact per-tensor ``hout_diag`` via survival-weighted top-K KL against target logits plus
       real ``CandidateSelector`` transition CE for stock ``exllamav3 -hess <dir> -h1 --out_scales yaqa``.
     """
+    if row_sources is not None:
+        assert_no_wiki_c4_drafter_rows(row_sources)
+
     import gc
 
     from exllamav3 import Cache, Config, Model
@@ -997,6 +1094,7 @@ def capture_draft_hessians_prefill(
     d_model.load()
     all_linears: dict[str, Any] = {}
     linears: dict[str, Any] = {}
+    protected_tensors: list[str] = []
     stack = list(d_model.modules)
     while stack:
         m = stack.pop()
@@ -1004,12 +1102,9 @@ def capture_draft_hessians_prefill(
             k = str(getattr(m, "key", ""))
             if k:
                 all_linears[k] = m
-            if (
-                k
-                and "kernel_projection" not in k
-                and "candidate_selector" not in k
-                and not (skip_fc_hin and k == "fc")
-            ):
+            if k and is_protected_drafter_tensor(k):
+                protected_tensors.append(k)
+            elif k and not (skip_fc_hin and k == "fc"):
                 linears[k] = m
         stack.extend(getattr(m, "modules", []))
 
@@ -1477,6 +1572,7 @@ def capture_draft_hessians_prefill(
         ),
         "recommended_hreg": recommend_hreg(meta),
         "num_tensors": len([k for k in meta if not k.startswith("_")]),
+        "protected_tensors": sorted(set(protected_tensors)),
     }
     (h_root / "_draft_hess_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"

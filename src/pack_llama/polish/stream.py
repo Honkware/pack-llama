@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import os
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 
 def resolve_teacher_cache_path(
@@ -443,3 +446,581 @@ def stream_active_moe_experts(
                     offloader.evict(eid)
 
     return out, {"active_experts": len(active_ids), "skipped_experts": skipped}
+
+
+def _sanitize_weight_row(row: torch.Tensor, max_len: int | None = None) -> torch.Tensor:
+    t = row.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    if max_len is not None and max_len >= 0:
+        t = t[: int(max_len)]
+    t = torch.nan_to_num(t, nan=1.0, posinf=1.0, neginf=0.0).clamp(min=0.0)
+    return t.contiguous()
+
+
+def load_cal_token_weights(
+    cal_path: Path | str | None,
+    num_rows: int,
+    max_cols: int | None = None,
+) -> list[torch.Tensor] | None:
+    """Load optional per-token float32 weights from a calibration .safetensors or .pt file.
+
+    Returns None if ``cal_path`` is missing, unreadable, contains no ``token_weights`` entry,
+    or yields no rows. When a ``lengths`` tensor is present, each row is trimmed to its
+    recorded length (and further truncated to ``max_cols`` when specified).
+    """
+    if cal_path is None or int(num_rows) <= 0:
+        return None
+    path = Path(cal_path)
+    if not path.is_file():
+        return None
+
+    limit_rows = int(num_rows)
+    col_cap = int(max_cols) if max_cols is not None else None
+    raw_w: Any = None
+    raw_lengths: Any = None
+
+    try:
+        suffix = path.suffix.lower()
+        if suffix == ".safetensors":
+            from safetensors import SafetensorError, safe_open
+
+            try:
+                with safe_open(str(path), framework="pt", device="cpu") as sf:
+                    keys = set(sf.keys())
+                    if "token_weights" not in keys:
+                        return None
+                    raw_w = sf.get_tensor("token_weights")
+                    if "lengths" in keys:
+                        raw_lengths = sf.get_tensor("lengths")
+            except (OSError, RuntimeError, ValueError, SafetensorError):
+                return None
+        elif suffix in {".pt", ".pth"}:
+            payload = torch.load(str(path), map_location="cpu", weights_only=False)
+            if not isinstance(payload, dict) or "token_weights" not in payload:
+                return None
+            raw_w = payload["token_weights"]
+            raw_lengths = payload.get("lengths")
+        else:
+            return None
+    except (OSError, RuntimeError, ValueError, EOFError):
+        return None
+
+    lengths_list: list[int] | None = None
+    if isinstance(raw_lengths, torch.Tensor):
+        lengths_list = [int(v) for v in raw_lengths.detach().cpu().reshape(-1).tolist()]
+    elif isinstance(raw_lengths, Sequence) and not isinstance(raw_lengths, (str, bytes)):
+        lengths_list = [int(v) for v in raw_lengths]
+
+    rows: list[torch.Tensor] = []
+    if isinstance(raw_w, torch.Tensor):
+        if raw_w.ndim == 1:
+            n_take = min(limit_rows, 1)
+            for i in range(n_take):
+                r_cap = col_cap
+                if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
+                    r_cap = (
+                        min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
+                    )
+                rows.append(_sanitize_weight_row(raw_w, r_cap))
+        elif raw_w.ndim >= 2:
+            n_take = min(limit_rows, int(raw_w.shape[0]))
+            for i in range(n_take):
+                r_cap = col_cap
+                if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
+                    r_cap = (
+                        min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
+                    )
+                rows.append(_sanitize_weight_row(raw_w[i], r_cap))
+        else:
+            return None
+    elif isinstance(raw_w, Sequence) and not isinstance(raw_w, (str, bytes)):
+        n_take = min(limit_rows, len(raw_w))
+        for i in range(n_take):
+            item = raw_w[i]
+            t_item = item if isinstance(item, torch.Tensor) else torch.tensor(item)
+            r_cap = col_cap
+            if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
+                r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
+            rows.append(_sanitize_weight_row(t_item, r_cap))
+    else:
+        return None
+
+    return rows if rows else None
+
+
+def resolve_auto_polish_row_weights(
+    pool_kl_gaps: dict[str, float],
+    row_pool_labels: Sequence[str],
+    *,
+    prior_weights: dict[str, float] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute per-row Stage-5 weights via Tier-0 ``calibrate.solve_polish_cal_mix``.
+
+    Returns ``(row_weights, pool_mix_weights)`` where ``row_weights`` is a float32 1D tensor
+    of length ``len(row_pool_labels)`` normalized to mean 1.0 so loss magnitude is preserved.
+    """
+    from ..calibrate import solve_polish_cal_mix
+
+    labels = [str(lbl) for lbl in row_pool_labels]
+    if not labels:
+        return torch.empty((0,), dtype=torch.float32), {}
+
+    counts: dict[str, int] = {}
+    for lbl in labels:
+        counts[lbl] = counts.get(lbl, 0) + 1
+    n_rows = float(len(labels))
+
+    if prior_weights is None:
+        eff_prior = {k: float(c) / n_rows for k, c in sorted(counts.items())}
+    else:
+        eff_prior = dict(prior_weights)
+
+    mix_weights = solve_polish_cal_mix(pool_kl_gaps, eff_prior)
+    raw = [max(0.0, float(mix_weights.get(lbl, 0.0))) / float(counts[lbl]) for lbl in labels]
+    weights = torch.tensor(raw, dtype=torch.float32)
+    mean_w = float(weights.mean().item())
+    if not math.isfinite(mean_w) or mean_w <= 1e-12:
+        weights = torch.ones((len(labels),), dtype=torch.float32)
+    else:
+        weights = weights / mean_w
+    return weights, mix_weights
+
+
+def resolve_onq_fraction(
+    target_bpw: float,
+    polish_onpolicy_frac: float | None = None,
+    *,
+    disable_onq: bool = False,
+) -> float:
+    """Resolve OnQ student-rollout fraction: 0.30 at <=3.0 bpw, 0.0 above unless set."""
+    if disable_onq:
+        return 0.0
+    if polish_onpolicy_frac is not None:
+        val = float(polish_onpolicy_frac)
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            raise ValueError(
+                f"polish_onpolicy_frac must be finite and within [0.0, 1.0], got {polish_onpolicy_frac}"
+            )
+        return val
+    return 0.30 if float(target_bpw) <= 3.0 else 0.0
+
+
+def compute_onq_dynamic_kl(
+    teacher_logits: torch.Tensor,
+    student_logits: torch.Tensor,
+    *,
+    skew_alpha: float = 0.1,
+) -> torch.Tensor:
+    """Compute finite, non-negative skewed forward KL on dynamic student-rollout logits.
+
+    Teacher logits are detached; gradients flow cleanly through ``student_logits``.
+    """
+    if teacher_logits.shape != student_logits.shape:
+        raise ValueError(
+            f"teacher_logits shape {tuple(teacher_logits.shape)} != "
+            f"student_logits shape {tuple(student_logits.shape)}"
+        )
+    alpha = max(0.0, min(1.0, float(skew_alpha)))
+    t_f = teacher_logits.detach().to(torch.float32)
+    s_f = student_logits.to(torch.float32)
+    log_p = F.log_softmax(t_f, dim=-1)
+    log_q = F.log_softmax(s_f, dim=-1)
+    p = log_p.exp()
+    if alpha > 0.0:
+        q = log_q.exp()
+        mix = (alpha * p + (1.0 - alpha) * q).clamp(min=1e-12)
+        kl_tok = (p * (log_p - torch.log(mix))).sum(dim=-1)
+    else:
+        kl_tok = (p * (log_p - log_q)).sum(dim=-1)
+    return kl_tok.clamp(min=0.0).mean()
+
+
+def onq_loss_from_hidden(
+    h_student: torch.Tensor,
+    h_teacher: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    onq_frac: float,
+    skew_alpha: float = 0.1,
+    chunk_size: int = 2048,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    max_dense_elements: int = 4_000_000,
+) -> torch.Tensor:
+    """Compute OnQ dynamic KL on a suffix/strided token slice using pre-head hidden states."""
+    d_model = int(h_student.shape[-1])
+    hs_flat = h_student.reshape(-1, d_model)
+    ht_flat = h_teacher.detach().reshape(-1, d_model)
+    n_tok = int(hs_flat.shape[0])
+    if n_tok <= 0 or float(onq_frac) <= 0.0:
+        return h_student.new_zeros(())
+    n_sel = max(1, min(n_tok, int(round(n_tok * float(onq_frac)))))
+    if n_sel < n_tok:
+        step = max(1, n_tok // n_sel)
+        sel_idx = torch.arange(n_tok - 1, -1, -step, device=hs_flat.device)[:n_sel].flip(0)
+        hs_sel = hs_flat.index_select(0, sel_idx)
+        ht_sel = ht_flat.index_select(0, sel_idx)
+    else:
+        hs_sel = hs_flat
+        ht_sel = ht_flat
+
+    w = lm_head_weight.detach().to(device=hs_sel.device)
+    transposed = w.shape[1] != d_model
+    vocab = int(w.shape[1] if transposed else w.shape[0])
+    if n_sel * vocab <= int(max_dense_elements):
+        wf = w.to(torch.float32)
+        if transposed:
+            s_logits = (hs_sel.to(torch.float32) @ wf) * float(output_multiplier)
+            t_logits = (ht_sel.to(torch.float32) @ wf) * float(output_multiplier)
+        else:
+            s_logits = (hs_sel.to(torch.float32) @ wf.T) * float(output_multiplier)
+            t_logits = (ht_sel.to(torch.float32) @ wf.T) * float(output_multiplier)
+        sc = float(final_logit_softcapping)
+        if sc > 0.0:
+            s_logits = sc * torch.tanh(s_logits / sc)
+            t_logits = sc * torch.tanh(t_logits / sc)
+        return compute_onq_dynamic_kl(t_logits, s_logits, skew_alpha=skew_alpha)
+
+    ones = torch.ones((n_sel,), dtype=torch.float32, device=hs_sel.device)
+    return weighted_chunked_skewed_fkl(
+        hs_sel,
+        ht_sel,
+        w,
+        ones,
+        alpha=skew_alpha,
+        chunk_size=chunk_size,
+        output_multiplier=output_multiplier,
+        final_logit_softcapping=final_logit_softcapping,
+    )
+
+
+def has_16gram_loop(
+    token_ids: Sequence[int] | torch.Tensor,
+    *,
+    window: int = 16,
+    max_repeats: int = 4,
+) -> bool:
+    """Pure-Python/torch n-gram repetition loop detector (default: 16-gram, >=4 repeats)."""
+    if isinstance(token_ids, torch.Tensor):
+        seq = token_ids.detach().reshape(-1).cpu().tolist()
+    else:
+        seq = list(token_ids)
+    n = len(seq)
+    win = int(window)
+    lim = int(max_repeats)
+    if win <= 0 or lim <= 1 or n < win * lim:
+        return False
+    counts: dict[tuple[Any, ...], int] = {}
+    for i in range(n - win + 1):
+        span = tuple(seq[i : i + win])
+        c = counts.get(span, 0) + 1
+        if c >= lim:
+            return True
+        counts[span] = c
+    return False
+
+
+def compute_loop_rate_16gram(
+    sequences: Sequence[Sequence[int] | torch.Tensor],
+    *,
+    window: int = 16,
+    max_repeats: int = 4,
+) -> float:
+    """Return fraction of sequences triggering 16-gram repetition loop detection."""
+    if not sequences:
+        return 0.0
+    hits = sum(
+        1 for seq in sequences if has_16gram_loop(seq, window=window, max_repeats=max_repeats)
+    )
+    return float(hits) / float(len(sequences))
+
+
+@torch.no_grad()
+def greedy_loop_rate_from_hidden(
+    hiddens: Sequence[torch.Tensor],
+    lm_head_weight: torch.Tensor,
+    *,
+    chunk_size: int = 4096,
+    window: int = 16,
+    max_repeats: int = 4,
+) -> float:
+    """Compute 16-gram repetition loop rate from pre-head hidden states using chunked argmax."""
+    if not hiddens:
+        return 0.0
+    w = lm_head_weight.detach()
+    csize = max(1, int(chunk_size))
+    seqs: list[torch.Tensor] = []
+    for h in hiddens:
+        hf = h.detach().to(device=w.device, dtype=torch.float32)
+        if hf.ndim == 2:
+            hf = hf.unsqueeze(0)
+        d_model = hf.shape[-1]
+        transposed = w.shape[1] != d_model
+        vocab = w.shape[1] if transposed else w.shape[0]
+        for b in range(hf.shape[0]):
+            hb = hf[b]
+            best_val = torch.full(
+                (hb.shape[0],), float("-inf"), dtype=torch.float32, device=w.device
+            )
+            best_idx = torch.zeros((hb.shape[0],), dtype=torch.long, device=w.device)
+            for c0 in range(0, vocab, csize):
+                c1 = min(vocab, c0 + csize)
+                wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
+                val_c, idx_c = (hb @ wc.T).max(dim=-1)
+                mask = val_c > best_val
+                best_val = torch.where(mask, val_c, best_val)
+                best_idx = torch.where(mask, idx_c + c0, best_idx)
+            seqs.append(best_idx.cpu())
+    return compute_loop_rate_16gram(seqs, window=window, max_repeats=max_repeats)
+
+
+def check_onq_rollback_gate(
+    *,
+    val_kld_before: float,
+    val_kld_after: float,
+    loop_rate_before: float,
+    loop_rate_after: float,
+) -> tuple[bool, str]:
+    """Reject OnQ update on any non-finite metric, val KLD regression, or loop-rate increase."""
+    for name, val in (
+        ("val_kld_before", val_kld_before),
+        ("val_kld_after", val_kld_after),
+        ("loop_rate_before", loop_rate_before),
+        ("loop_rate_after", loop_rate_after),
+    ):
+        if not math.isfinite(float(val)):
+            return False, f"rejected: non-finite {name}={val}"
+    kb = float(val_kld_before)
+    ka = float(val_kld_after)
+    lb = float(loop_rate_before)
+    la = float(loop_rate_after)
+    if ka > kb:
+        return False, f"rejected: onq val KLD regressed ({kb:.6g} -> {ka:.6g})"
+    if la > lb:
+        return False, f"rejected: onq 16-gram loop rate increased ({lb:.6g} -> {la:.6g})"
+    return (
+        True,
+        f"accepted: onq val_kld {kb:.6g}->{ka:.6g}, loop_rate {lb:.6g}->{la:.6g}",
+    )
+
+
+def cap_batches_for_oom(
+    batches: Sequence[torch.Tensor],
+    *,
+    max_seq_len: int = 4096,
+    ratios: tuple[float, float, float] = (0.50, 0.40, 0.10),
+    token_weights: list[torch.Tensor] | None = None,
+    teacher_hiddens: list[torch.Tensor] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor] | None, list[torch.Tensor] | None, int]:
+    """Cap rows longer than ``max_seq_len`` (4096) on OOM using 50/40/10 target lengths."""
+    cap = max(1, int(max_seq_len))
+    long_indices = [i for i, b in enumerate(batches) if int(b.shape[-1]) > cap]
+    if not long_indices:
+        return list(batches), token_weights, teacher_hiddens, 0
+
+    emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
+    n_total = len(batches)
+    r0, r1, _r2 = ratios
+    n_2k = int(round(n_total * float(r0)))
+    n_4k = int(round(n_total * float(r0 + r1)))
+    short_cap = min(cap, 2048)
+
+    out_batches = list(batches)
+    out_weights = list(token_weights) if token_weights is not None else None
+    out_teacher = list(teacher_hiddens) if teacher_hiddens is not None else None
+
+    for rank, idx in enumerate(long_indices):
+        row_cap = short_cap if rank < n_2k else (cap if rank < n_4k else cap)
+        b = out_batches[idx]
+        if int(b.shape[-1]) > row_cap:
+            out_batches[idx] = b[..., :row_cap].contiguous()
+            if out_weights is not None and idx < len(out_weights):
+                out_weights[idx] = out_weights[idx][:row_cap].contiguous()
+            if out_teacher is not None and idx < len(out_teacher):
+                out_teacher[idx] = out_teacher[idx][:, :row_cap].contiguous()
+
+    emit(
+        f"[pack-llama] stage5 OOM row cap: capped {len(long_indices)}/{n_total} rows > {cap} "
+        f"(50/40/10 schedule, max_seq_len={cap})"
+    )
+    return out_batches, out_weights, out_teacher, len(long_indices)
+
+
+def align_token_weights_for_batch(
+    weights: torch.Tensor | None,
+    n_tokens: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Align a per-row 1D token weight tensor to ``n_tokens`` on ``device``."""
+    if weights is None or n_tokens <= 0:
+        return None
+    w = weights.detach().to(device=device, dtype=torch.float32).reshape(-1)
+    w = torch.nan_to_num(w, nan=1.0, posinf=1.0, neginf=0.0).clamp(min=0.0)
+    if w.numel() == n_tokens:
+        return w
+    if w.numel() > n_tokens:
+        return w[:n_tokens].contiguous()
+    if w.numel() == 0:
+        return torch.ones((n_tokens,), dtype=torch.float32, device=device)
+    pad = torch.ones((n_tokens - w.numel(),), dtype=torch.float32, device=device)
+    return torch.cat((w, pad), dim=0)
+
+
+class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
+    """Exact 2-pass vocab-chunked skewed forward KL with per-token weighting."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h_student: torch.Tensor,
+        h_teacher: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        token_weights: torch.Tensor,
+        alpha: float = 0.1,
+        temperature: float = 1.0,
+        chunk_size: int = 2048,
+        output_multiplier: float = 1.0,
+        final_logit_softcapping: float = 0.0,
+        huber_delta: float = 0.0,
+        conf_gamma: float = 0.0,
+    ) -> torch.Tensor:
+        orig_shape = h_student.shape
+        d_model = orig_shape[-1]
+        hs = h_student.detach().reshape(-1, d_model).to(torch.float32)
+        ht = h_teacher.detach().reshape(-1, d_model).to(torch.float32)
+        w = lm_head_weight.detach().to(device=hs.device)
+        transposed = w.shape[1] != d_model
+        n_tok = hs.shape[0]
+        vocab = w.shape[1] if transposed else w.shape[0]
+        csize = max(1, int(chunk_size))
+        a = max(0.0, min(1.0, float(alpha)))
+        inv_t = 1.0 / max(1e-6, float(temperature))
+        out_mult = float(output_multiplier)
+        softcap = float(final_logit_softcapping)
+        h_delta = float(huber_delta)
+        c_gamma = max(0.0, float(conf_gamma))
+        eps = 1e-12
+
+        wt = align_token_weights_for_batch(token_weights, n_tok, hs.device)
+        if wt is None:
+            wt = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
+
+        def _chunk_logits(h_mat: torch.Tensor, wc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            z_raw = (h_mat @ wc.T) * out_mult
+            if softcap > 0.0:
+                th = torch.tanh(z_raw / softcap)
+                return (softcap * th) * inv_t, (1.0 - th * th) * (out_mult * inv_t)
+            return z_raw * inv_t, None
+
+        lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+        lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+        max_lt = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+        for c0 in range(0, vocab, csize):
+            c1 = min(vocab, c0 + csize)
+            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
+            ls_c, _ = _chunk_logits(hs, wc)
+            lt_c, _ = _chunk_logits(ht, wc)
+            lse_s = torch.logaddexp(lse_s, torch.logsumexp(ls_c, dim=-1))
+            lse_t = torch.logaddexp(lse_t, torch.logsumexp(lt_c, dim=-1))
+            if c_gamma > 0.0:
+                max_lt = torch.maximum(max_lt, lt_c.amax(dim=-1))
+
+        if c_gamma > 0.0:
+            max_p = torch.exp((max_lt - lse_t).clamp(max=0.0))
+            c_tok = 1.0 + c_gamma * max_p
+        else:
+            c_tok = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
+
+        d_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
+        w_dot_q = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
+        qw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
+        qrw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
+        base_jac = out_mult * inv_t
+
+        for c0 in range(0, vocab, csize):
+            c1 = min(vocab, c0 + csize)
+            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
+            ls_c, jac_s = _chunk_logits(hs, wc)
+            lt_c, _ = _chunk_logits(ht, wc)
+            log_q = ls_c - lse_s.unsqueeze(-1)
+            log_p = lt_c - lse_t.unsqueeze(-1)
+            q = torch.exp(log_q)
+            p = torch.exp(log_p)
+            qj = q * jac_s if jac_s is not None else q * base_jac
+            if a > 0.0:
+                mix = (a * p + (1.0 - a) * q).clamp(min=eps)
+                d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
+                r = (1.0 - a) * (p / mix)
+                w_dot_q = w_dot_q + (r * q).sum(dim=-1)
+                qw_acc = qw_acc + qj @ wc
+                qrw_acc = qrw_acc + (qj * r) @ wc
+            else:
+                d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
+                w_dot_q = w_dot_q + p.sum(dim=-1)
+                qw_acc = qw_acc + qj @ wc
+                pj = p * jac_s if jac_s is not None else p * base_jac
+                qrw_acc = qrw_acc + pj @ wc
+
+        d_tok_pos = d_tok.clamp(min=0.0)
+        if h_delta > 0.0:
+            loss_tok = wt * c_tok * h_delta * torch.log1p(d_tok_pos / h_delta)
+            tok_mult = wt * c_tok / (1.0 + d_tok_pos / h_delta)
+        else:
+            loss_tok = wt * c_tok * d_tok_pos
+            tok_mult = wt * c_tok
+
+        denom = float(wt.sum().item())
+        if denom <= 1e-12:
+            ctx.save_for_backward(torch.zeros(orig_shape, dtype=h_student.dtype, device=hs.device))
+            return hs.new_zeros(())
+        grad_h = (tok_mult.unsqueeze(-1) * (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc)) / denom
+        ctx.save_for_backward(grad_h.reshape(orig_shape).to(h_student.dtype))
+        return loss_tok.sum() / denom
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        (grad_h,) = ctx.saved_tensors
+        return (
+            grad_h * grad_out.to(grad_h.dtype),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def weighted_chunked_skewed_fkl(
+    h_student: torch.Tensor,
+    h_teacher: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    token_weights: torch.Tensor,
+    alpha: float = 0.1,
+    temperature: float = 1.0,
+    chunk_size: int = 2048,
+    *,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    huber_delta: float = 0.0,
+    conf_gamma: float = 0.0,
+) -> torch.Tensor:
+    """Exact 2-pass vocab-chunked skewed FKL weighted by per-token non-negative weights."""
+    return _WeightedChunkedSkewedFKLFn.apply(
+        h_student,
+        h_teacher,
+        lm_head_weight,
+        token_weights,
+        alpha,
+        temperature,
+        chunk_size,
+        output_multiplier,
+        final_logit_softcapping,
+        huber_delta,
+        conf_gamma,
+    )
+

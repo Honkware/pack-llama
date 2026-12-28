@@ -14,6 +14,8 @@ import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
+from pack_llama.cal_pools import DEFAULT_STAGE1_LENGTHS, DEFAULT_STAGE5_LENGTHS
+
 DEFAULT_MULTI_DOMAIN_PROMPTS: tuple[list[dict[str, str]], ...] = (
     # 1. Diverse chat & analytical instruction following
     [
@@ -379,6 +381,9 @@ def select_dopt_cover(
     lam: float = 1e-2,
     beta: float = 0.5,
     gamma: float = 0.25,
+    vis_expert_counts: Sequence[np.ndarray] | None = None,
+    text_vis_token_ratio: float = 1.0,
+    alpha_vis: float = 0.10,
 ) -> list[int]:
     """Minoux lazy-greedy maximization of logdet(D-opt) + COVERCAL outliers + RTAQ MoE coverage."""
     n = len(candidates)
@@ -387,9 +392,28 @@ def select_dopt_cover(
     if k >= n:
         return [c.row_id for c in candidates]
 
+    if vis_expert_counts is not None:
+        if len(vis_expert_counts) != n:
+            raise ValueError(
+                f"vis_expert_counts length ({len(vis_expert_counts)}) must match candidates ({n})"
+            )
+        ratio = float(text_vis_token_ratio)
+        a_vis = float(alpha_vis)
+        eff_counts: list[np.ndarray] = []
+        for idx, c in enumerate(candidates):
+            n_text = np.asarray(c.expert_counts, dtype=np.float64)
+            n_vis = np.asarray(vis_expert_counts[idx], dtype=np.float64)
+            if n_vis.shape != n_text.shape:
+                raise ValueError(
+                    f"vis_expert_counts[{idx}] shape {n_vis.shape} != expert_counts shape {n_text.shape}"
+                )
+            eff_counts.append(n_text + ratio * a_vis * n_vis)
+    else:
+        eff_counts = [np.asarray(c.expert_counts, dtype=np.float64) for c in candidates]
+
     r = candidates[0].cov_sketch.shape[0]
     n_out = candidates[0].outlier_peaks.shape[0]
-    n_exp = candidates[0].expert_counts.shape[0]
+    n_exp = eff_counts[0].shape[0]
 
     all_peaks = np.stack([c.outlier_peaks for c in candidates], axis=0)
     outlier_weights = np.max(all_peaks, axis=0)
@@ -410,7 +434,7 @@ def select_dopt_cover(
         sc = _submodular_score(
             cov_sum + c.cov_sketch,
             np.maximum(peak_max, c.outlier_peaks),
-            expert_sum + c.expert_counts,
+            expert_sum + eff_counts[idx],
             outlier_weights,
             outlier_thresh,
             beta,
@@ -426,7 +450,7 @@ def select_dopt_cover(
                 c = candidates[idx]
                 cov_sum = cov_sum + c.cov_sketch
                 peak_max = np.maximum(peak_max, c.outlier_peaks)
-                expert_sum = expert_sum + c.expert_counts
+                expert_sum = expert_sum + eff_counts[idx]
                 base_score += -neg_gain
                 selected.append(c.row_id)
                 break
@@ -434,7 +458,7 @@ def select_dopt_cover(
             new_sc = _submodular_score(
                 cov_sum + c.cov_sketch,
                 np.maximum(peak_max, c.outlier_peaks),
-                expert_sum + c.expert_counts,
+                expert_sum + eff_counts[idx],
                 outlier_weights,
                 outlier_thresh,
                 beta,
@@ -444,7 +468,7 @@ def select_dopt_cover(
             if gain >= -heap[0][0] - 1e-12:
                 cov_sum = cov_sum + c.cov_sketch
                 peak_max = np.maximum(peak_max, c.outlier_peaks)
-                expert_sum = expert_sum + c.expert_counts
+                expert_sum = expert_sum + eff_counts[idx]
                 base_score = new_sc
                 selected.append(c.row_id)
                 break
@@ -452,16 +476,108 @@ def select_dopt_cover(
     return selected
 
 
+def build_boundary_token_weights(
+    rows: Sequence[Sequence[int]],
+    *,
+    response_starts: Sequence[int | None] | None = None,
+    post_think_starts: Sequence[int | None] | None = None,
+    weight: float = 4.0,
+    window: int = 32,
+) -> list[list[float]]:
+    """Build per-token weights upweighting first ``window`` assistant response and post-</think> tokens."""
+    n = len(rows)
+    w_val = float(weight)
+    win = int(window)
+    if w_val < 0.0:
+        raise ValueError(f"weight must be >= 0, got {w_val}")
+    if win < 0:
+        raise ValueError(f"window must be >= 0, got {win}")
+    if response_starts is not None and len(response_starts) != n:
+        raise ValueError(
+            f"response_starts length ({len(response_starts)}) must match rows ({n})"
+        )
+    if post_think_starts is not None and len(post_think_starts) != n:
+        raise ValueError(
+            f"post_think_starts length ({len(post_think_starts)}) must match rows ({n})"
+        )
+
+    out: list[list[float]] = []
+    for i, row in enumerate(rows):
+        row_len = len(row)
+        weights = [1.0] * row_len
+        if win > 0 and row_len > 0:
+            if response_starts is not None:
+                start = response_starts[i]
+                if start is not None and start >= 0:
+                    end = min(row_len, int(start) + win)
+                    for j in range(int(start), end):
+                        if w_val > weights[j]:
+                            weights[j] = w_val
+            if post_think_starts is not None:
+                p_start = post_think_starts[i]
+                if p_start is not None and p_start >= 0:
+                    end = min(row_len, int(p_start) + win)
+                    for j in range(int(p_start), end):
+                        if w_val > weights[j]:
+                            weights[j] = w_val
+        out.append(weights)
+    return out
+
+
+def build_vlm_token_weights(
+    rows: Sequence[Sequence[int]],
+    *,
+    image_token_id: int | None = None,
+    visual_masks: Sequence[Sequence[bool | int]] | None = None,
+    alpha_vis: float = 0.10,
+) -> list[list[float]]:
+    """Build per-token weights downweighting visual patch tokens by ``alpha_vis``."""
+    n = len(rows)
+    a_vis = float(alpha_vis)
+    if a_vis < 0.0:
+        raise ValueError(f"alpha_vis must be >= 0, got {a_vis}")
+    if visual_masks is not None and len(visual_masks) != n:
+        raise ValueError(
+            f"visual_masks length ({len(visual_masks)}) must match rows ({n})"
+        )
+
+    img_tok = int(image_token_id) if image_token_id is not None else None
+    out: list[list[float]] = []
+    for i, row in enumerate(rows):
+        row_len = len(row)
+        weights = [1.0] * row_len
+        if img_tok is not None:
+            for j, tok in enumerate(row):
+                if int(tok) == img_tok:
+                    weights[j] = a_vis
+        if visual_masks is not None:
+            mask = visual_masks[i]
+            if len(mask) != row_len:
+                raise ValueError(
+                    f"visual_masks[{i}] length ({len(mask)}) must match row length ({row_len})"
+                )
+            for j, flag in enumerate(mask):
+                if bool(flag):
+                    weights[j] = a_vis
+        out.append(weights)
+    return out
+
+
 def write_multiscale_cal(
     out_path: Path | str,
-    rows: list[list[int] | tuple[int, ...]],
+    rows: Sequence[Sequence[int]],
     *,
     pad_token_id: int = 0,
     max_cols: int = 8192,
+    token_weights: Sequence[Sequence[float]] | None = None,
 ) -> Path:
-    """Write stock exllamav3 cal.safetensors with native variable-length 'lengths' tensor."""
+    """Write stock exllamav3 cal.safetensors with native variable-length 'lengths' and optional 'token_weights'."""
     if not rows:
         raise ValueError("rows must be non-empty")
+    if token_weights is not None and len(token_weights) != len(rows):
+        raise ValueError(
+            f"token_weights length ({len(token_weights)}) must match rows ({len(rows)})"
+        )
     trimmed = [list(r[:max_cols]) for r in rows]
     cols = max(len(r) for r in trimmed)
     ids = torch.full((len(trimmed), cols), pad_token_id, dtype=torch.int32)
@@ -470,9 +586,21 @@ def write_multiscale_cal(
         lengths[i] = len(r)
         if r:
             ids[i, : len(r)] = torch.tensor(r, dtype=torch.int32)
+    tensors: dict[str, torch.Tensor] = {"input_ids": ids, "lengths": lengths}
+    if token_weights is not None:
+        weights_t = torch.zeros((len(trimmed), cols), dtype=torch.float32)
+        for i, r in enumerate(trimmed):
+            w_row = list(token_weights[i][: len(r)])
+            if len(w_row) != len(r):
+                raise ValueError(
+                    f"token_weights[{i}] length ({len(w_row)}) must match trimmed row length ({len(r)})"
+                )
+            if w_row:
+                weights_t[i, : len(w_row)] = torch.tensor(w_row, dtype=torch.float32)
+        tensors["token_weights"] = weights_t
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_file({"input_ids": ids, "lengths": lengths}, str(path))
+    save_file(tensors, str(path))
     return path
 
 
@@ -908,6 +1036,110 @@ def verify_cal_disjointness(
     return audit
 
 
+def _assign_multiscale_lengths_aligned(
+    rows: list[list[int]],
+    weights: list[list[float]] | None,
+    labels: list[str],
+    length_distribution: Sequence[tuple[int, float]],
+) -> tuple[list[list[int]], list[list[float]] | None, list[str]]:
+    """Slice rows (and aligned token weights) to match length_distribution while preserving order."""
+    n = len(rows)
+    if n == 0:
+        return [], ([] if weights is not None else None), []
+    total_w = sum(max(float(w), 0.0) for _, w in length_distribution)
+    if total_w <= 0.0:
+        raise ValueError("length_distribution weights must sum to > 0")
+    norm_dist = [(int(length), max(float(w), 0.0) / total_w) for length, w in length_distribution]
+
+    quotas: list[tuple[int, int]] = []
+    assigned = 0
+    for idx, (length, frac) in enumerate(norm_dist):
+        if idx == len(norm_dist) - 1:
+            q = max(0, n - assigned)
+        else:
+            q = min(max(0, n - assigned), int(round(n * frac)))
+            assigned += q
+        quotas.append((length, q))
+
+    target_lens: list[int] = [len(r) for r in rows]
+    used = [False] * n
+    for t_len, q in sorted(quotas, key=lambda x: x[0], reverse=True):
+        if q <= 0:
+            continue
+        picked = 0
+        # First pass: rows long enough to fill t_len cleanly from position 0.
+        for i in range(n):
+            if picked >= q:
+                break
+            if not used[i] and len(rows[i]) >= t_len:
+                target_lens[i] = t_len
+                used[i] = True
+                picked += 1
+        # Second pass: assign longest remaining unused rows, truncated to t_len.
+        if picked < q:
+            rem = sorted((i for i in range(n) if not used[i]), key=lambda i: len(rows[i]), reverse=True)
+            for i in rem:
+                if picked >= q:
+                    break
+                target_lens[i] = min(len(rows[i]), t_len)
+                used[i] = True
+                picked += 1
+
+    out_rows = [rows[i][: target_lens[i]] for i in range(n)]
+    out_weights: list[list[float]] | None = None
+    if weights is not None:
+        out_weights = [weights[i][: len(out_rows[i])] for i in range(n)]
+    return out_rows, out_weights, list(labels)
+
+
+def _interleave_stratified_with_weights(
+    named_buckets: Sequence[tuple[str, Sequence[Sequence[int]]]],
+    *,
+    row_weights: dict[tuple[int, ...], list[float]] | None = None,
+    seed: int = 2026,
+) -> tuple[list[list[int]], list[list[float]] | None, list[str]]:
+    """Stratified interleave preserving aligned per-token weight vectors when provided."""
+    rows, labels = interleave_stratified_rows(named_buckets, seed=seed)
+    if row_weights is None:
+        return rows, None, labels
+    w_out: list[list[float]] = []
+    for r in rows:
+        w = row_weights.get(tuple(r))
+        if w is not None and len(w) >= len(r):
+            w_out.append(list(w[: len(r)]))
+        else:
+            w_out.append([1.0] * len(r))
+    return rows, w_out, labels
+
+
+def _alloc_proportional(
+    total: int,
+    norm_weights: dict[str, float],
+    avail: dict[str, int],
+) -> dict[str, int]:
+    """Allocate integer quotas summing up to ``total`` respecting per-pool availability."""
+    keys = sorted(avail.keys())
+    if total <= 0 or not keys:
+        return {k: 0 for k in keys}
+    want = {k: min(int(round(total * norm_weights.get(k, 0.0))), avail[k]) for k in keys}
+    assigned = sum(want.values())
+    while assigned > total:
+        k_big = max(keys, key=lambda k: want[k])
+        want[k_big] -= 1
+        assigned -= 1
+    while assigned < total:
+        spare = [k for k in keys if want[k] < avail[k]]
+        if not spare:
+            break
+        k_pick = max(
+            spare,
+            key=lambda k: (norm_weights.get(k, 0.0) * total - want[k], avail[k] - want[k]),
+        )
+        want[k_pick] += 1
+        assigned += 1
+    return want
+
+
 def build_model_adapted_cal_pack(
     out_train_path: Path | str,
     out_val_path: Path | str,
@@ -915,6 +1147,9 @@ def build_model_adapted_cal_pack(
     anchor_buckets: Sequence[tuple[str, Sequence[Sequence[int]]]],
     on_policy_rows: Sequence[Sequence[int]],
     specialized_rows: Sequence[Sequence[int]] = (),
+    specialized_buckets: Sequence[tuple[str, Sequence[Sequence[int]]]] = (),
+    length_distribution: Sequence[tuple[int, float]] | None = None,
+    token_weights_map: dict[Any, Any] | None = None,
     n_train: int = 256,
     n_val: int = 32,
     max_cols: int = 4096,
@@ -929,13 +1164,44 @@ def build_model_adapted_cal_pack(
     import random
     from collections import Counter
 
+    eff_max_cols = int(max_cols)
+    if length_distribution:
+        eff_max_cols = max(eff_max_cols, max(int(ln) for ln, _ in length_distribution))
+
     rng = random.Random(int(seed))
-    ev_rows_t = [tuple(int(x) for x in r[:max_cols]) for r in eval_rows if len(r) > 0]
+    ev_rows_t = [tuple(int(x) for x in r[:eff_max_cols]) for r in eval_rows if len(r) > 0]
     ev_set = set(ev_rows_t)
     ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
 
-    def _prep_pool(raw_rows: Sequence[Sequence[int]]) -> list[list[int]]:
-        trimmed = [list(int(x) for x in r[:max_cols]) for r in raw_rows if len(r) >= 2]
+    row_weights: dict[tuple[int, ...], list[float]] | None = {} if token_weights_map is not None else None
+
+    def _register_weights(bucket_name: str, raw_rows: Sequence[Sequence[int]]) -> None:
+        if row_weights is None or token_weights_map is None:
+            return
+        by_name = token_weights_map.get(bucket_name)
+        use_seq = (
+            isinstance(by_name, Sequence)
+            and not isinstance(by_name, (str, bytes))
+            and len(by_name) == len(raw_rows)
+        )
+        for idx, raw in enumerate(raw_rows):
+            trimmed = [int(x) for x in raw[:eff_max_cols]]
+            if len(trimmed) < 2:
+                continue
+            t_key = tuple(trimmed)
+            if use_seq:
+                w_src = by_name[idx]
+                row_weights[t_key] = [float(x) for x in w_src[: len(trimmed)]]
+            elif t_key in token_weights_map:
+                w_src = token_weights_map[t_key]
+                row_weights[t_key] = [float(x) for x in w_src[: len(trimmed)]]
+            elif tuple(int(x) for x in raw) in token_weights_map:
+                w_src = token_weights_map[tuple(int(x) for x in raw)]
+                row_weights[t_key] = [float(x) for x in w_src[: len(trimmed)]]
+
+    def _prep_pool(bucket_name: str, raw_rows: Sequence[Sequence[int]]) -> list[list[int]]:
+        _register_weights(bucket_name, raw_rows)
+        trimmed = [list(int(x) for x in r[:eff_max_cols]) for r in raw_rows if len(r) >= 2]
         dedup = _dedup_row_lists(trimmed)
         if ev_set or ev_grams:
             dedup = _filter_disjoint_rows(dedup, ev_grams, ev_set, ngram_n)
@@ -943,42 +1209,31 @@ def build_model_adapted_cal_pack(
         return dedup
 
     anchor_pool: list[list[int]] = []
-    for _name, bucket in anchor_buckets:
-        anchor_pool.extend(_prep_pool(bucket))
+    for b_name, bucket in anchor_buckets:
+        anchor_pool.extend(_prep_pool(b_name, bucket))
+    if token_weights_map is not None and "anchor" in token_weights_map:
+        _register_weights("anchor", anchor_pool)
     anchor_pool = _dedup_row_lists(anchor_pool)
     rng.shuffle(anchor_pool)
-    on_policy_pool = _prep_pool(on_policy_rows)
-    specialized_pool = _prep_pool(specialized_rows)
+    on_policy_pool = _prep_pool("on_policy", on_policy_rows)
+
+    specialized_pool: list[list[int]] = []
+    if specialized_rows:
+        specialized_pool.extend(_prep_pool("specialized", specialized_rows))
+    for s_name, s_bucket in specialized_buckets:
+        specialized_pool.extend(_prep_pool(s_name, s_bucket))
+    specialized_pool = _dedup_row_lists(specialized_pool)
+    rng.shuffle(specialized_pool)
 
     r_anc = min(max(float(anchor_ratio), 0.0), 1.0)
     r_spc = min(max(float(specialized_ratio), 0.0), 1.0 - r_anc)
     r_onp = max(0.0, 1.0 - r_anc - r_spc)
-
-    def _alloc(total: int, avail: dict[str, int]) -> dict[str, int]:
-        want = {
-            "anchor": int(round(total * r_anc)),
-            "on_policy": int(round(total * r_onp)),
-            "specialized": int(round(total * r_spc)),
-        }
-        for k in want:
-            want[k] = min(want[k], avail[k])
-        assigned = sum(want.values())
-        while assigned > total:
-            k_big = max(want.keys(), key=lambda k: want[k])
-            want[k_big] -= 1
-            assigned -= 1
-        while assigned < total:
-            spare = [k for k in want if want[k] < avail[k]]
-            if not spare:
-                break
-            k_pick = max(spare, key=lambda k: avail[k] - want[k])
-            want[k_pick] += 1
-            assigned += 1
-        return want
+    ratio_map = {"anchor": r_anc, "on_policy": r_onp, "specialized": r_spc}
 
     # Reserve val slice first so val is strictly disjoint from train even under 16-gram checks.
-    val_q = _alloc(
+    val_q = _alloc_proportional(
         int(n_val),
+        ratio_map,
         {
             "anchor": len(anchor_pool) // 2 if n_train > 0 else len(anchor_pool),
             "on_policy": len(on_policy_pool) // 2 if n_train > 0 else len(on_policy_pool),
@@ -989,8 +1244,9 @@ def build_model_adapted_cal_pack(
     va_onp = on_policy_pool[: val_q["on_policy"]]
     va_spc = specialized_pool[: val_q["specialized"]]
 
-    val_rows, val_labels = interleave_stratified_rows(
+    val_rows, val_weights, val_labels = _interleave_stratified_with_weights(
         [("anchor", va_anchor), ("on_policy", va_onp), ("specialized", va_spc)],
+        row_weights=row_weights,
         seed=seed + 1,
     )
     val_set = {tuple(r) for r in val_rows}
@@ -1000,34 +1256,47 @@ def build_model_adapted_cal_pack(
     tr_onp_cand = _filter_disjoint_rows(on_policy_pool[val_q["on_policy"] :], val_grams, val_set, ngram_n)
     tr_spc_cand = _filter_disjoint_rows(specialized_pool[val_q["specialized"] :], val_grams, val_set, ngram_n)
 
-    tr_q = _alloc(
+    tr_q = _alloc_proportional(
         int(n_train),
+        ratio_map,
         {
             "anchor": len(tr_anchor_cand),
             "on_policy": len(tr_onp_cand),
             "specialized": len(tr_spc_cand),
         },
     )
-    train_rows, train_labels = interleave_stratified_rows(
+    train_rows, train_weights, train_labels = _interleave_stratified_with_weights(
         [
             ("anchor", tr_anchor_cand[: tr_q["anchor"]]),
             ("on_policy", tr_onp_cand[: tr_q["on_policy"]]),
             ("specialized", tr_spc_cand[: tr_q["specialized"]]),
         ],
+        row_weights=row_weights,
         seed=seed,
     )
 
-    # Filter out any rare cross-pool exact/16-gram overlap before final write.
+    # Filter out any rare cross-pool exact overlap before final write.
     seen_tr_rows: set[tuple[int, ...]] = set()
     final_tr_rows: list[list[int]] = []
+    final_tr_weights: list[list[float]] | None = [] if train_weights is not None else None
     final_tr_labels: list[str] = []
-    for row, lbl in zip(train_rows, train_labels, strict=True):
+    for idx, (row, lbl) in enumerate(zip(train_rows, train_labels, strict=True)):
         t = tuple(row)
         if t in seen_tr_rows:
             continue
         seen_tr_rows.add(t)
         final_tr_rows.append(row)
         final_tr_labels.append(lbl)
+        if final_tr_weights is not None and train_weights is not None:
+            final_tr_weights.append(train_weights[idx])
+
+    if length_distribution:
+        final_tr_rows, final_tr_weights, final_tr_labels = _assign_multiscale_lengths_aligned(
+            final_tr_rows, final_tr_weights, final_tr_labels, length_distribution
+        )
+        val_rows, val_weights, val_labels = _assign_multiscale_lengths_aligned(
+            val_rows, val_weights, val_labels, length_distribution
+        )
 
     audit = verify_cal_disjointness(
         final_tr_rows,
@@ -1037,10 +1306,18 @@ def build_model_adapted_cal_pack(
         raise_on_overlap=True,
     )
     write_multiscale_cal(
-        out_train_path, final_tr_rows, pad_token_id=pad_token_id, max_cols=max_cols
+        out_train_path,
+        final_tr_rows,
+        pad_token_id=pad_token_id,
+        max_cols=eff_max_cols,
+        token_weights=final_tr_weights,
     )
     write_multiscale_cal(
-        out_val_path, val_rows, pad_token_id=pad_token_id, max_cols=max_cols
+        out_val_path,
+        val_rows,
+        pad_token_id=pad_token_id,
+        max_cols=eff_max_cols,
+        token_weights=val_weights,
     )
     return {
         "out_train": str(out_train_path),
@@ -1050,8 +1327,219 @@ def build_model_adapted_cal_pack(
         "full_mix": dict(Counter(final_tr_labels)),
         "prefix_128_mix": dict(Counter(final_tr_labels[:128])),
         "val_mix": dict(Counter(val_labels)),
+        "train_length_counts": dict(Counter(len(r) for r in final_tr_rows)),
+        "has_token_weights": final_tr_weights is not None,
         "disjoint_audit": audit,
     }
+
+
+def build_from_solver_weights(
+    out_train_path: Path | str,
+    out_val_path: Path | str,
+    *,
+    pool_rows: dict[str, Sequence[Sequence[int]]],
+    weights: dict[str, float],
+    out_polish_train_path: Path | str | None = None,
+    polish_weights: dict[str, float] | None = None,
+    n_train: int = 256,
+    n_val: int = 32,
+    n_polish_train: int = 128,
+    stage1_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE1_LENGTHS,
+    stage5_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE5_LENGTHS,
+    token_weights_by_pool: dict[str, Sequence[Sequence[float]]] | None = None,
+    eval_rows: Sequence[Sequence[int]] = (),
+    pad_token_id: int = 0,
+    seed: int = 2026,
+    ngram_n: int = 16,
+) -> dict[str, Any]:
+    """Build Stage-1 train/val (and optional Stage-5 polish) multiscale cal packs from solver weights."""
+    import random
+    from collections import Counter
+
+    if not pool_rows:
+        raise ValueError("pool_rows must be non-empty")
+    if not stage1_lengths:
+        raise ValueError("stage1_lengths must be non-empty")
+
+    def _norm_w(raw_w: dict[str, float]) -> dict[str, float]:
+        pos = {k: float(v) for k, v in raw_w.items() if k in pool_rows and float(v) > 0.0}
+        total = sum(pos.values())
+        if not pos or total <= 0.0:
+            raise ValueError("weights must have positive sum over keys present in pool_rows")
+        return {k: v / total for k, v in pos.items()}
+
+    norm_w = _norm_w(weights)
+    max_cols_s1 = max(int(ln) for ln, _ in stage1_lengths)
+    max_cols_all = max_cols_s1
+    norm_pw: dict[str, float] | None = None
+    max_cols_s5 = max_cols_s1
+    if out_polish_train_path is not None:
+        norm_pw = _norm_w(polish_weights if polish_weights is not None else weights)
+        if not stage5_lengths:
+            raise ValueError("stage5_lengths must be non-empty when out_polish_train_path is set")
+        max_cols_s5 = max(int(ln) for ln, _ in stage5_lengths)
+        max_cols_all = max(max_cols_s1, max_cols_s5)
+
+    rng = random.Random(int(seed))
+    ev_rows_t = [tuple(int(x) for x in r[:max_cols_all]) for r in eval_rows if len(r) > 0]
+    ev_set = set(ev_rows_t)
+    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
+
+    row_weights: dict[tuple[int, ...], list[float]] | None = (
+        {} if token_weights_by_pool is not None else None
+    )
+    clean_pools: dict[str, list[list[int]]] = {}
+    for name in sorted(pool_rows.keys()):
+        raw_list = pool_rows[name]
+        w_list = token_weights_by_pool.get(name) if token_weights_by_pool is not None else None
+        if w_list is not None and len(w_list) != len(raw_list):
+            raise ValueError(
+                f"token_weights_by_pool[{name!r}] length ({len(w_list)}) != pool rows ({len(raw_list)})"
+            )
+        trimmed_rows: list[list[int]] = []
+        for idx, raw in enumerate(raw_list):
+            trimmed = [int(x) for x in raw[:max_cols_all]]
+            if len(trimmed) < 2:
+                continue
+            trimmed_rows.append(trimmed)
+            if row_weights is not None and w_list is not None:
+                row_weights[tuple(trimmed)] = [float(x) for x in w_list[idx][: len(trimmed)]]
+        dedup = _dedup_row_lists(trimmed_rows)
+        if ev_set or ev_grams:
+            dedup = _filter_disjoint_rows(dedup, ev_grams, ev_set, ngram_n)
+        rng.shuffle(dedup)
+        clean_pools[name] = dedup
+
+    # Reserve val slice first so Stage-1 train and Stage-5 polish stay strictly disjoint from val.
+    val_avail = {
+        k: (len(clean_pools[k]) // 2 if n_train > 0 else len(clean_pools[k]))
+        for k in sorted(norm_w.keys())
+    }
+    val_q = _alloc_proportional(int(n_val), norm_w, val_avail)
+    val_named = [(k, clean_pools[k][: val_q[k]]) for k in sorted(val_q.keys()) if val_q[k] > 0]
+    va_rows, va_weights, va_labels = _interleave_stratified_with_weights(
+        val_named, row_weights=row_weights, seed=seed + 1
+    )
+    va_rows, va_weights, va_labels = _assign_multiscale_lengths_aligned(
+        va_rows, va_weights, va_labels, stage1_lengths
+    )
+    val_set = {tuple(r) for r in va_rows}
+    val_grams = _collect_ngram_set(va_rows, ngram_n)
+
+    # Filter remaining pool rows strictly against val (exact + ngram_n).
+    rem_pools: dict[str, list[list[int]]] = {}
+    for k in sorted(clean_pools.keys()):
+        start = val_q.get(k, 0)
+        rem_pools[k] = _filter_disjoint_rows(clean_pools[k][start:], val_grams, val_set, ngram_n)
+
+    tr_avail = {k: len(rem_pools.get(k, ())) for k in sorted(norm_w.keys())}
+    tr_q = _alloc_proportional(int(n_train), norm_w, tr_avail)
+    tr_named = [(k, rem_pools[k][: tr_q[k]]) for k in sorted(tr_q.keys()) if tr_q[k] > 0]
+    tr_rows, tr_weights, tr_labels = _interleave_stratified_with_weights(
+        tr_named, row_weights=row_weights, seed=seed
+    )
+    # Remove any cross-pool exact duplicate before bucketing.
+    seen_tr: set[tuple[int, ...]] = set()
+    uniq_tr_rows: list[list[int]] = []
+    uniq_tr_weights: list[list[float]] | None = [] if tr_weights is not None else None
+    uniq_tr_labels: list[str] = []
+    for idx, (row, lbl) in enumerate(zip(tr_rows, tr_labels, strict=True)):
+        t = tuple(row)
+        if t in seen_tr:
+            continue
+        seen_tr.add(t)
+        uniq_tr_rows.append(row)
+        uniq_tr_labels.append(lbl)
+        if uniq_tr_weights is not None and tr_weights is not None:
+            uniq_tr_weights.append(tr_weights[idx])
+
+    uniq_tr_rows, uniq_tr_weights, uniq_tr_labels = _assign_multiscale_lengths_aligned(
+        uniq_tr_rows, uniq_tr_weights, uniq_tr_labels, stage1_lengths
+    )
+    audit_s1 = verify_cal_disjointness(
+        uniq_tr_rows, va_rows, ev_rows_t, ngram_n=ngram_n, raise_on_overlap=True
+    )
+    write_multiscale_cal(
+        out_train_path,
+        uniq_tr_rows,
+        pad_token_id=pad_token_id,
+        max_cols=max_cols_s1,
+        token_weights=uniq_tr_weights,
+    )
+    write_multiscale_cal(
+        out_val_path,
+        va_rows,
+        pad_token_id=pad_token_id,
+        max_cols=max_cols_s1,
+        token_weights=va_weights,
+    )
+
+    result: dict[str, Any] = {
+        "out_train": str(out_train_path),
+        "out_val": str(out_val_path),
+        "n_train": len(uniq_tr_rows),
+        "n_val": len(va_rows),
+        "train_pool_counts": dict(Counter(uniq_tr_labels)),
+        "val_pool_counts": dict(Counter(va_labels)),
+        "train_length_counts": dict(Counter(len(r) for r in uniq_tr_rows)),
+        "val_length_counts": dict(Counter(len(r) for r in va_rows)),
+        "weights_used": {k: round(v, 6) for k, v in norm_w.items()},
+        "has_token_weights": uniq_tr_weights is not None,
+        "disjoint_audit": audit_s1,
+    }
+
+    if out_polish_train_path is not None and norm_pw is not None:
+        # Prefer rows unused by Stage-1 first, then fall back to remaining val-disjoint rows.
+        pol_cands: dict[str, list[list[int]]] = {}
+        for k in sorted(norm_pw.keys()):
+            unused = rem_pools[k][tr_q.get(k, 0) :]
+            reused = rem_pools[k][: tr_q.get(k, 0)]
+            pol_cands[k] = unused + reused
+        pol_avail = {k: len(pol_cands[k]) for k in sorted(norm_pw.keys())}
+        pol_q = _alloc_proportional(int(n_polish_train), norm_pw, pol_avail)
+        pol_named = [(k, pol_cands[k][: pol_q[k]]) for k in sorted(pol_q.keys()) if pol_q[k] > 0]
+        pol_rows, pol_weights, pol_labels = _interleave_stratified_with_weights(
+            pol_named, row_weights=row_weights, seed=seed + 2
+        )
+        seen_pol: set[tuple[int, ...]] = set()
+        uniq_pol_rows: list[list[int]] = []
+        uniq_pol_weights: list[list[float]] | None = [] if pol_weights is not None else None
+        uniq_pol_labels: list[str] = []
+        for idx, (row, lbl) in enumerate(zip(pol_rows, pol_labels, strict=True)):
+            t = tuple(row)
+            if t in seen_pol:
+                continue
+            seen_pol.add(t)
+            uniq_pol_rows.append(row)
+            uniq_pol_labels.append(lbl)
+            if uniq_pol_weights is not None and pol_weights is not None:
+                uniq_pol_weights.append(pol_weights[idx])
+
+        uniq_pol_rows, uniq_pol_weights, uniq_pol_labels = _assign_multiscale_lengths_aligned(
+            uniq_pol_rows, uniq_pol_weights, uniq_pol_labels, stage5_lengths
+        )
+        audit_s5 = verify_cal_disjointness(
+            uniq_pol_rows, va_rows, ev_rows_t, ngram_n=ngram_n, raise_on_overlap=True
+        )
+        write_multiscale_cal(
+            out_polish_train_path,
+            uniq_pol_rows,
+            pad_token_id=pad_token_id,
+            max_cols=max_cols_s5,
+            token_weights=uniq_pol_weights,
+        )
+        result.update(
+            {
+                "out_polish_train": str(out_polish_train_path),
+                "n_polish_train": len(uniq_pol_rows),
+                "polish_pool_counts": dict(Counter(uniq_pol_labels)),
+                "polish_length_counts": dict(Counter(len(r) for r in uniq_pol_rows)),
+                "polish_weights_used": {k: round(v, 6) for k, v in norm_pw.items()},
+                "polish_disjoint_audit": audit_s5,
+            }
+        )
+
+    return result
 
 
 def solve_optimal_cal_mix(

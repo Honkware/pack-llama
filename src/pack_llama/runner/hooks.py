@@ -91,6 +91,10 @@ class QuantJobConfig:
     polish_huber_delta: float = -1.0
     polish_conf_gamma: float = 0.5
     polish_ulp_snap: bool = True
+    auto_polish_mix: bool = True
+    feed_cold_experts: bool = True
+    polish_onpolicy_frac: float | None = None
+    disable_onq: bool = False
     sigma_reg_out_floor: float = 0.05
     probe_bpw: float = 2.5
     alloc_mode: str = "auto"

@@ -20,11 +20,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from ..mtp_opt import assert_no_wiki_c4_drafter_rows, require_quantized_target_dir
 from ..traits import read_safetensors_header
 from .qwen4_mtp_model import Qwen4ExpMTPConfig, Qwen4ExpMTPModel
 
 # Balanced multi-domain prompt pools matching 40% code/agentic, 25% math/reasoning <think>,
-# 20% chat, 15% long-ctx/wiki/translation.
+# 20% chat, 15% long-ctx/translation.
 DOMAIN_PROMPT_POOLS: dict[str, tuple[tuple[bool, str], ...]] = {
     "code_agentic": (
         (
@@ -88,7 +89,7 @@ DOMAIN_PROMPT_POOLS: dict[str, tuple[tuple[bool, str], ...]] = {
             "Summarize how speculative decoding preserves the exact target token distribution while multiplying decode throughput.",
         ),
     ),
-    "long_ctx_wiki_translation": (
+    "long_ctx_translation": (
         (
             False,
             "Write an encyclopedic technical overview of cache-oblivious matrix transposition, tiled GEMM microkernels, and register blocking across GPU generations.",
@@ -108,7 +109,7 @@ DOMAIN_WEIGHTS: dict[str, float] = {
     "code_agentic": 0.40,
     "math_reasoning": 0.25,
     "chat": 0.20,
-    "long_ctx_wiki_translation": 0.15,
+    "long_ctx_translation": 0.15,
 }
 
 
@@ -615,6 +616,16 @@ def _target_producer_worker(
     t_model = None
     cache = None
     try:
+        validated_target = require_quantized_target_dir(
+            target_quant_dir,
+            context="_target_producer_worker",
+        )
+        assert validated_target is not None
+        assert_no_wiki_c4_drafter_rows(list(DOMAIN_PROMPT_POOLS.keys()))
+        for dom_key, pool_entries in DOMAIN_PROMPT_POOLS.items():
+            assert_no_wiki_c4_drafter_rows([(dom_key, text) for _think, text in pool_entries])
+        if cfg.cal_data_path is not None:
+            assert_no_wiki_c4_drafter_rows([Path(cfg.cal_data_path).name])
         if gpu0.type == "cuda":
             torch.cuda.set_device(gpu0)
         cal_matrix = (
@@ -622,7 +633,7 @@ def _target_producer_worker(
             if cfg.cal_data_path is not None
             else None
         )
-        t_cfg = Config.from_directory(str(target_quant_dir))
+        t_cfg = Config.from_directory(str(validated_target))
         t_cfg.max_input_len = max(cfg.seq_len_max, 2048)
         t_model = Model.from_config(t_cfg)
         cache = Cache(t_model, max_num_tokens=max(4096, cfg.seq_len_max * 2), max_history=8)
@@ -762,6 +773,18 @@ def distill_qwen4_mtp_hsm(
     log_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """Run decoupled 2-GPU D=3 HSM distillation and save distilled BF16 mtp.safetensors."""
+    dcfg = cfg or Qwen4HSMDistillConfig()
+    validated_target = require_quantized_target_dir(
+        target_quant_dir,
+        context="distill_qwen4_mtp_hsm",
+    )
+    assert validated_target is not None
+    assert_no_wiki_c4_drafter_rows(list(DOMAIN_PROMPT_POOLS.keys()))
+    for dom_key, pool_entries in DOMAIN_PROMPT_POOLS.items():
+        assert_no_wiki_c4_drafter_rows([(dom_key, text) for _think, text in pool_entries])
+    if dcfg.cal_data_path is not None:
+        assert_no_wiki_c4_drafter_rows([Path(dcfg.cal_data_path).name])
+
     from exllamav3 import Config, Model
     from safetensors.torch import save_file
 
@@ -771,9 +794,8 @@ def distill_qwen4_mtp_hsm(
             "(GPU 0 frozen EXL3 target, GPU 1 BF16/FP32 student)"
         )
 
-    dcfg = cfg or Qwen4HSMDistillConfig()
     bf16_root = Path(bf16_dir)
-    target_root = Path(target_quant_dir)
+    target_root = validated_target
     out_path = Path(out_file)
     gpu0 = torch.device("cuda:0")
     gpu1 = torch.device("cuda:1")

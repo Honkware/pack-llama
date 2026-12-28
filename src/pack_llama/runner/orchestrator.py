@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -968,32 +969,51 @@ def run_quant_job(
                 tr_b, va_b = _load_polish_split()
                 steps = 64 if mode_label == "fast" else (256 if mode_label == "deep" else 128)
                 want_stream = not bool(plan["gpu_only_fits"])
+                polish_kwargs: dict[str, Any] = {
+                    "bits": cfg.target_bpw,
+                    "train_batches": tr_b,
+                    "val_batches": va_b,
+                    "mode": mode_label,
+                    "polish_suh": True,
+                    "polish_norms": cfg.polish_norms,
+                    "polish_bias": True,
+                    "steps": steps,
+                    "warmup_steps": 8,
+                    "grad_accum": 8,
+                    "lr": 1.0e-3,
+                    "anchor_wd": 1.0e-3,
+                    "eval_every": max(8, steps // 8),
+                    "alpha": 0.1,
+                    "shuffle_seed": 42,
+                    "force": force,
+                    "bitrate_lr_scale": True,
+                    "huber_delta": cfg.polish_huber_delta,
+                    "conf_gamma": cfg.polish_conf_gamma,
+                    "ulp_snap": cfg.polish_ulp_snap,
+                    "use_compressed_exl3": True,
+                    "stream_layers": want_stream,
+                    "device": primary_dev,
+                }
+                phase4_kwargs: dict[str, Any] = {
+                    "cal_data_path": cfg.cal_data,
+                    "auto_polish_mix": bool(cfg.auto_polish_mix),
+                    "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
+                    "disable_onq": bool(cfg.disable_onq),
+                }
+                try:
+                    sig = inspect.signature(polish_mod.run_exl3_torch_polish)
+                    has_var_kw = any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                    for k, v in phase4_kwargs.items():
+                        if has_var_kw or k in sig.parameters:
+                            polish_kwargs[k] = v
+                except (TypeError, ValueError):
+                    polish_kwargs.update(phase4_kwargs)
                 res = polish_mod.run_exl3_torch_polish(
                     cfg.out_dir,
                     cfg.in_dir,
-                    bits=cfg.target_bpw,
-                    train_batches=tr_b,
-                    val_batches=va_b,
-                    mode=mode_label,
-                    polish_suh=True,
-                    polish_norms=cfg.polish_norms,
-                    polish_bias=True,
-                    steps=steps,
-                    warmup_steps=8,
-                    grad_accum=8,
-                    lr=1.0e-3,
-                    anchor_wd=1.0e-3,
-                    eval_every=max(8, steps // 8),
-                    alpha=0.1,
-                    shuffle_seed=42,
-                    force=force,
-                    bitrate_lr_scale=True,
-                    huber_delta=cfg.polish_huber_delta,
-                    conf_gamma=cfg.polish_conf_gamma,
-                    ulp_snap=cfg.polish_ulp_snap,
-                    use_compressed_exl3=True,
-                    stream_layers=want_stream,
-                    device=primary_dev,
+                    **polish_kwargs,
                 )
                 res.setdefault("mode", mode_label)
                 return res
@@ -1083,6 +1103,7 @@ def run_quant_job(
             "cal_cols": cfg.cal_cols,
             "cal_data": cfg.cal_data,
             "stock_cal": cfg.stock_cal,
+            "feed_cold_experts": cfg.feed_cold_experts,
             "recipe": cfg.recipe_path,
             "hessians_dir": eff_hessians_dir or cfg.hessians_dir,
             "one_sided_hout": cfg.hessians_one_sided,
@@ -1108,6 +1129,9 @@ def run_quant_job(
             "polish_ulp_snap": cfg.polish_ulp_snap,
             "polish_huber_delta": cfg.polish_huber_delta,
             "polish_conf_gamma": cfg.polish_conf_gamma,
+            "auto_polish_mix": cfg.auto_polish_mix,
+            "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
+            "disable_onq": cfg.disable_onq,
             "eptp_enabled": cfg.enable_eptp,
             "eptp_max_tensors": cfg.eptp_max_tensors,
             "no_swap": cfg.no_swap,
@@ -1139,6 +1163,10 @@ def run_quant_job(
             "pack_llama_run_config": str(run_yaml_path),
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
+            "pack_llama_auto_polish_mix": bool(cfg.auto_polish_mix),
+            "pack_llama_feed_cold_experts": bool(cfg.feed_cold_experts),
+            "pack_llama_polish_onpolicy_frac": cfg.polish_onpolicy_frac,
+            "pack_llama_disable_onq": bool(cfg.disable_onq),
             "pack_llama_sinkhorn_fisher": bool(encode_calls.get("sinkhorn_fisher", 0) > 0),
             "pack_llama_eptp_enabled": cfg.enable_eptp,
             "pack_llama_eptp_applied": bool(eptp_result.get("applied", False)),

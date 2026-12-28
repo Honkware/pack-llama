@@ -41,7 +41,18 @@ from .moe_grouped import (
     EXL3GroupedProjection,
     Qwen4GroupedMoEExperts,
 )
-from .stream import resolve_teacher_cache_path
+from .stream import (
+    align_token_weights_for_batch,
+    cap_batches_for_oom,
+    check_onq_rollback_gate,
+    greedy_loop_rate_from_hidden,
+    load_cal_token_weights,
+    onq_loss_from_hidden,
+    resolve_auto_polish_row_weights,
+    resolve_onq_fraction,
+    resolve_teacher_cache_path,
+    weighted_chunked_skewed_fkl,
+)
 
 # Check optional autograd-capable FLA package once (note: exllamav3.vendor.fla is forward-only).
 try:
@@ -2098,6 +2109,12 @@ def run_qwen4_exl3_polish(
     micro_batch_size: int | None = None,
     checkpoint_stride: int | None = None,
     use_grouped_moe: bool | None = None,
+    token_weights: list[torch.Tensor] | None = None,
+    cal_data_path: Path | str | None = None,
+    row_pool_labels: Sequence[str] | None = None,
+    auto_polish_mix: bool = True,
+    polish_onpolicy_frac: float | None = None,
+    disable_onq: bool = False,
 ) -> dict[str, Any]:
     """Native compressed-EXL3 differentiable polish for Qwen4 / Qwen4Exp checkpoints."""
     if mode == "off" or not should_run_polish(bits, force=force):
@@ -2129,6 +2146,10 @@ def run_qwen4_exl3_polish(
         if final_logit_softcapping is None
         else float(final_logit_softcapping)
     )
+    onq_frac = resolve_onq_fraction(bits, polish_onpolicy_frac, disable_onq=disable_onq)
+    eff_token_weights = token_weights
+    if eff_token_weights is None and cal_data_path is not None:
+        eff_token_weights = load_cal_token_weights(cal_data_path, len(train_batches))
 
     # 1. Load or compute teacher pre-head hidden states (<4 GB VRAM, PLE on CPU RAM).
     teacher_train: list[torch.Tensor] | None = None
@@ -2143,6 +2164,8 @@ def run_qwen4_exl3_polish(
             teacher_train, teacher_val, teacher_lm_head = loaded
             if len(teacher_train) < len(train_batches):
                 train_batches = list(train_batches[: len(teacher_train)])
+                if eff_token_weights is not None:
+                    eff_token_weights = list(eff_token_weights[: len(teacher_train)])
                 print(
                     f"[qwen4-polish] loaded budgeted teacher cache: "
                     f"train={len(teacher_train)}, val={len(teacher_val)}",
@@ -2328,6 +2351,12 @@ def run_qwen4_exl3_polish(
                 ).cpu()
             )
     before_engine_kld = _stats_from_kls(torch.cat(before_eng_kls, dim=0))
+    loop_rate_before = (
+        greedy_loop_rate_from_hidden(before_exl3_h, lm_head_w, chunk_size=chunk_size)
+        if onq_frac > 0.0
+        else 0.0
+    )
+    loop_rate_after = loop_rate_before
 
     eval_val_count = (
         min(len(val_batches), int(val_eval_limit)) if int(val_eval_limit) > 0 else len(val_batches)
@@ -2371,6 +2400,43 @@ def run_qwen4_exl3_polish(
     best_kld = dict(before_kld)
     originals = {k: p.detach().clone() for k, p, *_ in trainable}
     best_state = {k: p.detach().clone() for k, p, *_ in trainable}
+
+    # Optional automatic pool KL scan & Group-DRO row weighting via solve_polish_cal_mix.
+    auto_polish_mix_weights: dict[str, float] | None = None
+    row_weights: torch.Tensor | None = None
+    if auto_polish_mix and row_pool_labels is not None and len(row_pool_labels) > 0:
+        eff_labels = [str(lbl) for lbl in row_pool_labels[: len(train_batches)]]
+        if len(eff_labels) == len(train_batches):
+            scan_limit = min(len(train_batches), 64)
+            scan_step = max(1, len(train_batches) // scan_limit)
+            scan_indices = list(range(0, len(train_batches), scan_step))[:scan_limit]
+            pool_kl_sums: dict[str, float] = {}
+            pool_kl_cnts: dict[str, int] = {}
+            with torch.no_grad():
+                for s_idx in scan_indices:
+                    h_s = _forward_pre_head(train_batches[s_idx], use_ckpt=False)
+                    h_t = teacher_train[s_idx].to(head_dev)
+                    tok_kl = _chunked_kl_tokens(
+                        h_s,
+                        h_t,
+                        lm_head_w,
+                        chunk_size=chunk_size,
+                        output_multiplier=eff_out_mult,
+                        final_logit_softcapping=eff_softcap,
+                    )
+                    lbl = eff_labels[s_idx]
+                    pool_kl_sums[lbl] = pool_kl_sums.get(lbl, 0.0) + float(tok_kl.mean().item())
+                    pool_kl_cnts[lbl] = pool_kl_cnts.get(lbl, 0) + 1
+            pool_kl_gaps = {
+                lbl: pool_kl_sums[lbl] / float(pool_kl_cnts[lbl]) for lbl in pool_kl_sums
+            }
+            row_weights, auto_polish_mix_weights = resolve_auto_polish_row_weights(
+                pool_kl_gaps, eff_labels
+            )
+            print(
+                f"[qwen4-polish] auto_polish_mix weights={auto_polish_mix_weights}",
+                flush=True,
+            )
 
     # 4. Split AdamW param groups: dense svh, routed expert svh, norms (routers & HC projections frozen).
     dense_params = [p for _, p, _, _, is_rel, g in trainable if is_rel and g == "dense"]
@@ -2467,6 +2533,14 @@ def run_qwen4_exl3_polish(
                     if k == 1:
                         x_mb = train_batches[mb_ids[0]]
                         ht_mb = teacher_train[mb_ids[0]].to(head_dev)
+                        tw_mb = (
+                            eff_token_weights[mb_ids[0]]
+                            if (
+                                eff_token_weights is not None
+                                and mb_ids[0] < len(eff_token_weights)
+                            )
+                            else None
+                        )
                     else:
                         x_mb = torch.cat(
                             [
@@ -2482,29 +2556,75 @@ def run_qwen4_exl3_polish(
                             ],
                             dim=0,
                         ).to(head_dev)
+                        tw_parts: list[torch.Tensor] = []
+                        has_any_tw = False
+                        for i in mb_ids:
+                            row_len = int(train_batches[i].shape[-1])
+                            if eff_token_weights is not None and i < len(eff_token_weights):
+                                has_any_tw = True
+                                w_row = align_token_weights_for_batch(
+                                    eff_token_weights[i], row_len, torch.device("cpu")
+                                )
+                                assert w_row is not None
+                                tw_parts.append(w_row)
+                            else:
+                                tw_parts.append(torch.ones((row_len,), dtype=torch.float32))
+                        tw_mb = torch.cat(tw_parts, dim=0) if has_any_tw else None
                     h_s = _forward_pre_head(
                         x_mb,
                         use_ckpt=use_checkpoint,
                         ckpt_stride=cur_stride,
                     )
-                    kl_loss = chunked_skewed_fkl(
-                        h_s,
-                        ht_mb,
-                        lm_head_w,
-                        alpha=alpha,
-                        chunk_size=chunk_size,
-                        output_multiplier=eff_out_mult,
-                        final_logit_softcapping=eff_softcap,
+                    if tw_mb is not None:
+                        off_loss = weighted_chunked_skewed_fkl(
+                            h_s,
+                            ht_mb,
+                            lm_head_w,
+                            tw_mb,
+                            alpha=alpha,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                        )
+                    else:
+                        off_loss = chunked_skewed_fkl(
+                            h_s,
+                            ht_mb,
+                            lm_head_w,
+                            alpha=alpha,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                        )
+                    if onq_frac > 0.0:
+                        onq_loss = onq_loss_from_hidden(
+                            h_s,
+                            ht_mb,
+                            lm_head_w,
+                            onq_frac=onq_frac,
+                            skew_alpha=alpha,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                        )
+                        kl_loss = (1.0 - onq_frac) * off_loss + onq_frac * onq_loss
+                    else:
+                        kl_loss = off_loss
+                    row_w = (
+                        sum(float(row_weights[i].item()) for i in mb_ids) / float(max(1, k))
+                        if row_weights is not None
+                        else 1.0
                     )
-                    weight = float(k) / float(accum)
+                    weight = (float(k) / float(accum)) * row_w
                     (kl_loss * weight).backward()
                     step_loss += float(kl_loss.detach().item()) * weight
                 break
             except torch.cuda.OutOfMemoryError:
-                if cur_mbs > 1 or cur_stride > 1:
-                    opt.zero_grad(set_to_none=True)
-                    gc.collect()
+                opt.zero_grad(set_to_none=True)
+                gc.collect()
+                if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                if cur_mbs > 1 or cur_stride > 1:
                     if cur_mbs > 1:
                         cur_mbs = max(1, cur_mbs // 2)
                     else:
@@ -2514,6 +2634,18 @@ def run_qwen4_exl3_polish(
                         f"mbs={cur_mbs} ckpt_stride={cur_stride}",
                         flush=True,
                     )
+                    continue
+                capped_b, capped_tw, capped_th, n_cap = cap_batches_for_oom(
+                    train_batches,
+                    max_seq_len=4096,
+                    token_weights=eff_token_weights,
+                    teacher_hiddens=teacher_train,
+                )
+                if n_cap > 0:
+                    train_batches = capped_b
+                    eff_token_weights = capped_tw
+                    if capped_th is not None:
+                        teacher_train = capped_th
                     continue
                 raise
         cursor += accum
@@ -2652,6 +2784,21 @@ def run_qwen4_exl3_polish(
             min_improve_ratio=engine_min_improve_ratio,
             max_p99_ratio=engine_max_p99_ratio,
         )
+        onq_gate_ok = True
+        if onq_frac > 0.0:
+            loop_rate_after = greedy_loop_rate_from_hidden(
+                after_exl3_h, lm_head_w, chunk_size=chunk_size
+            )
+            if accepted:
+                onq_gate_ok, onq_reason = check_onq_rollback_gate(
+                    val_kld_before=before_engine_kld["mean"],
+                    val_kld_after=after_engine_kld["mean"],
+                    loop_rate_before=loop_rate_before,
+                    loop_rate_after=loop_rate_after,
+                )
+                if not onq_gate_ok:
+                    accepted = False
+                    reason = onq_reason
     except Exception as exc:
         ple_cleanup()
         _restore_shard_tensors(root, backup)
@@ -2692,4 +2839,10 @@ def run_qwen4_exl3_polish(
         "after_engine_kld": after_engine_kld,
         "patched_keys": len(export_updates) if accepted else 0,
         "rolled_back": not accepted,
+        "onq_frac": onq_frac,
+        "onq_gate_ok": onq_gate_ok,
+        "loop_rate_before": loop_rate_before,
+        "loop_rate_after": loop_rate_after,
+        "auto_polish_mix_weights": auto_polish_mix_weights,
+        "used_token_weights": eff_token_weights is not None,
     }

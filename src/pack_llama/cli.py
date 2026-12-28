@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -16,6 +17,17 @@ from .specs import POLISH_AUTO_MAX_BPW, DiagReport, resolve_polish_auto_action
 
 if TYPE_CHECKING:
     from .runner import QuantJobConfig
+
+
+def _filter_kwargs_for_callable(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    """Return subset of ``candidates`` accepted by ``fn`` (or all if ``**kwargs`` is present)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(candidates)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(candidates)
+    return {k: v for k, v in candidates.items() if k in sig.parameters}
 
 
 def _runner_attr(name: str) -> Any:
@@ -149,6 +161,18 @@ def _build_quant_config_from_args(
         cli_overrides["eptp_enabled"] = True
     if args.no_ulp_snap:
         cli_overrides["polish_ulp_snap"] = False
+    if getattr(args, "auto_polish_mix", None) is not None:
+        cli_overrides["auto_polish_mix"] = bool(args.auto_polish_mix)
+    if getattr(args, "feed_cold_experts", None) is not None:
+        cli_overrides["feed_cold_experts"] = bool(args.feed_cold_experts)
+    if getattr(args, "polish_onpolicy_frac", None) is not None:
+        frac = float(args.polish_onpolicy_frac)
+        if not (0.0 <= frac <= 1.0):
+            print("FAIL: --polish-onpolicy-frac must be in [0.0, 1.0]", file=sys.stderr)
+            return 2
+        cli_overrides["polish_onpolicy_frac"] = frac
+    if getattr(args, "no_onq", False):
+        cli_overrides["disable_onq"] = True
     if args.no_swap:
         cli_overrides["no_swap"] = True
     if getattr(args, "checkpoint_interval", None) is not None:
@@ -247,6 +271,14 @@ def _build_quant_config_from_args(
         polish_huber_delta=float(resolved["polish_huber_delta"]),
         polish_conf_gamma=float(resolved["polish_conf_gamma"]),
         polish_ulp_snap=bool(resolved["polish_ulp_snap"]),
+        auto_polish_mix=bool(resolved["auto_polish_mix"]),
+        feed_cold_experts=bool(resolved["feed_cold_experts"]),
+        polish_onpolicy_frac=(
+            float(resolved["polish_onpolicy_frac"])
+            if resolved.get("polish_onpolicy_frac") is not None
+            else None
+        ),
+        disable_onq=bool(resolved["disable_onq"]),
         sigma_reg_out_floor=float(resolved["sigma_reg_out_floor"]),
         probe_bpw=float(resolved["probe_bpw"]),
         alloc_mode=str(resolved["alloc_mode"]),
@@ -408,22 +440,31 @@ def _cmd_yaqa(args: argparse.Namespace) -> int:
         devs = [int(x) for x in str(args.devices).split(",")]
         rv_str = str(args.reserve_vram).strip().lower()
         rvs = None if rv_str in ("", "auto") else [float(x) for x in rv_str.split(",")]
+        yaqa_kwargs: dict[str, Any] = {
+            "devices": devs,
+            "reserve_vram": rvs,
+            "rows": args.rows,
+            "cols": args.cols,
+            "flush_rows": args.flush_rows,
+            "samples": args.samples,
+            "temperature": args.temperature,
+            "seed": args.seed,
+            "grad_ckpt": not bool(args.no_grad_ckpt),
+            "logit_chunk_tokens": int(args.logit_chunk_tokens),
+            "max_ram_gb": args.max_ram_gb,
+            "resume": not bool(args.no_resume),
+        }
+        yaqa_kwargs.update(
+            _filter_kwargs_for_callable(
+                collect_yaqa_1pass,
+                {"feed_cold_experts": bool(getattr(args, "feed_cold_experts", True))},
+            )
+        )
         count = collect_yaqa_1pass(
             args.model,
             args.cal_data,
             args.out_dir,
-            devices=devs,
-            reserve_vram=rvs,
-            rows=args.rows,
-            cols=args.cols,
-            flush_rows=args.flush_rows,
-            samples=args.samples,
-            temperature=args.temperature,
-            seed=args.seed,
-            grad_ckpt=not bool(args.no_grad_ckpt),
-            logit_chunk_tokens=int(args.logit_chunk_tokens),
-            max_ram_gb=args.max_ram_gb,
-            resume=not bool(args.no_resume),
+            **yaqa_kwargs,
         )
         print(
             json.dumps({"cmd": "collect", "out_dir": str(args.out_dir), "files": count}, indent=2)
@@ -440,6 +481,10 @@ def _cmd_yaqa(args: argparse.Namespace) -> int:
 def _cmd_polish(args: argparse.Namespace) -> int:
     mode = str(args.mode)
     bits = float(args.bits)
+    onq_frac = getattr(args, "polish_onpolicy_frac", None)
+    if onq_frac is not None and not (0.0 <= float(onq_frac) <= 1.0):
+        print("FAIL: --polish-onpolicy-frac must be in [0.0, 1.0]", file=sys.stderr)
+        return 2
     if mode == "auto":
         mode, auto_reason = resolve_polish_auto_action(bits, gpu_only_fits=True, stage5_mode="fast")
         if mode == "off":
@@ -484,8 +529,9 @@ def _cmd_polish(args: argparse.Namespace) -> int:
     dev = _runner_attr("parse_primary_device")(args.devices)
     out_path = Path(args.out_dir)
     ref_path = Path(args.base_model)
-    if args.cal_data and Path(args.cal_data).is_file():
-        tr_b, va_b = _runner_attr("_load_cal_split_rows")(Path(args.cal_data))
+    cal_path = Path(args.cal_data) if args.cal_data else None
+    if cal_path is not None and cal_path.is_file():
+        tr_b, va_b = _runner_attr("_load_cal_split_rows")(cal_path)
     else:
         from .runner import _load_auto_cal_rows
 
@@ -504,16 +550,30 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         )
     else:
         steps = 64 if mode == "fast" else (256 if mode == "deep" else 128)
+        polish_kwargs: dict[str, Any] = {
+            "bits": bits,
+            "train_batches": tr_b,
+            "val_batches": va_b,
+            "mode": mode,
+            "steps": steps,
+            "force": bits > POLISH_AUTO_MAX_BPW,
+            "device": dev,
+        }
+        polish_kwargs.update(
+            _filter_kwargs_for_callable(
+                polish_mod.run_exl3_torch_polish,
+                {
+                    "cal_data_path": cal_path,
+                    "auto_polish_mix": bool(getattr(args, "auto_polish_mix", True)),
+                    "polish_onpolicy_frac": float(onq_frac) if onq_frac is not None else None,
+                    "disable_onq": bool(getattr(args, "no_onq", False)),
+                },
+            )
+        )
         result = polish_mod.run_exl3_torch_polish(
             out_path,
             ref_path,
-            bits=bits,
-            train_batches=tr_b,
-            val_batches=va_b,
-            mode=mode,
-            steps=steps,
-            force=bits > POLISH_AUTO_MAX_BPW,
-            device=dev,
+            **polish_kwargs,
         )
     print(json.dumps(result, indent=2))
     return 0
@@ -554,6 +614,186 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         namespace=args.namespace,
         note=args.note,
         message=args.message,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_cal_build(args: argparse.Namespace) -> int:
+    from .cal_pools import (
+        CORE_POOL_NAMES,
+        DEFAULT_STAGE5_LENGTHS,
+        VLM_POOL_NAMES,
+        load_core_cal_pools,
+        load_vlm_cal_pools,
+        parse_length_distribution,
+    )
+    from .calibrate import (
+        build_boundary_token_weights,
+        build_from_solver_weights,
+        build_vlm_token_weights,
+    )
+    from .decontam import (
+        build_standard_decontam_index,
+        verify_decontam_manifest,
+        write_decontam_manifest,
+    )
+
+    stage1_lengths = parse_length_distribution(args.lengths)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+    alpha_vis = float(args.alpha_vis)
+    if not (0.0 <= alpha_vis <= 1.0):
+        print("FAIL: --alpha-vis must be in [0.0, 1.0]", file=sys.stderr)
+        return 2
+
+    decontam_ok = True
+    decontam_meta: dict[str, Any] = {}
+    decontam_path = Path(args.decontam_manifest) if args.decontam_manifest else None
+    if decontam_path is not None and decontam_path.is_file():
+        decontam_ok, decontam_meta = verify_decontam_manifest(decontam_path)
+        if not decontam_ok:
+            print(f"FAIL: invalid decontam manifest {decontam_path}: {decontam_meta}", file=sys.stderr)
+            return 2
+    else:
+        _idx, decontam_meta = build_standard_decontam_index()
+        if decontam_path is not None:
+            write_decontam_manifest(decontam_path, decontam_meta)
+
+    core_pools = load_core_cal_pools(
+        pool_names=CORE_POOL_NAMES,
+        max_samples_per_pool=max(32, int(args.n_train)),
+        cache_dir=cache_dir,
+        use_cache=True,
+    )
+    vlm_pools: dict[str, list[dict[str, Any]]] = {}
+    if args.profile == "vlm":
+        vlm_pools = load_vlm_cal_pools(
+            pool_names=VLM_POOL_NAMES,
+            max_samples_per_pool=max(8, int(args.n_train) // 4),
+            cache_dir=(cache_dir / "vlm") if cache_dir is not None else None,
+            use_cache=True,
+        )
+
+    if not args.model_dir:
+        print("FAIL: provide --model-dir to tokenize calibration pools", file=sys.stderr)
+        return 2
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(args.model_dir), trust_remote_code=True)
+    max_seq = max(length for length, _ in stage1_lengths)
+    pool_rows: dict[str, list[list[int]]] = {}
+    token_weights_by_pool: dict[str, list[list[float]]] = {}
+    for name, texts in core_pools.items():
+        toks = [tok.encode(t, add_special_tokens=False)[:max_seq] for t in texts]
+        pool_rows[name] = [r for r in toks if len(r) >= 32]
+
+    if args.profile == "unbound":
+        from .cal_prompts import (
+            load_creative_prose_prompts,
+            load_multiturn_rp_dialogues,
+            load_overrefusal_prompts,
+        )
+
+        boundary_prompts, _ = load_overrefusal_prompts(split="cal", n=64, seed=2027)
+        creative_prompts, _ = load_creative_prose_prompts(split="cal", n=24, seed=2027)
+        rp_dialogues, _ = load_multiturn_rp_dialogues(split="cal", n=8, seed=2027)
+        spec_texts = list(boundary_prompts) + list(creative_prompts) + [
+            "\n".join(f"{m['role']}: {m['content']}" for m in conv) for conv in rp_dialogues
+        ]
+        spec_rows = [
+            tok.encode(t, add_special_tokens=False)[:max_seq] for t in spec_texts
+        ]
+        spec_rows = [r for r in spec_rows if len(r) >= 16]
+        pool_rows["unbound_boundary"] = spec_rows
+        token_weights_by_pool["unbound_boundary"] = build_boundary_token_weights(
+            spec_rows, weight=4.0, window=32
+        )
+
+    if vlm_pools:
+        vlm_rows: list[list[int]] = []
+        for rows in vlm_pools.values():
+            for item in rows:
+                txt = str(item.get("text", ""))
+                ids = tok.encode(txt, add_special_tokens=False)[:max_seq]
+                if len(ids) >= 16:
+                    vlm_rows.append(ids)
+        if vlm_rows:
+            pool_rows["vlm_multimodal"] = vlm_rows
+            img_tok_id = getattr(tok, "image_token_id", None)
+            token_weights_by_pool["vlm_multimodal"] = build_vlm_token_weights(
+                vlm_rows, image_token_id=img_tok_id, alpha_vis=alpha_vis
+            )
+
+    weights: dict[str, float]
+    probe_report: dict[str, Any] = {}
+    if args.solve_mix:
+        from .cal_probe import run_activation_vjp_probe
+
+        probe_batches = {k: v[:4] for k, v in pool_rows.items() if v}
+        weights, probe_report = run_activation_vjp_probe(
+            args.model_dir,
+            pool_rows,
+            probe_batches,
+            arch=args.arch,
+            alpha_vis=alpha_vis,
+        )
+    else:
+        n_p = max(1, len(pool_rows))
+        weights = {k: 1.0 / n_p for k in pool_rows}
+
+    out_train = Path(args.out_train)
+    out_val = Path(args.out_val)
+    out_polish = Path(args.out_polish_train) if args.out_polish_train else None
+    result = build_from_solver_weights(
+        out_train,
+        out_val,
+        pool_rows=pool_rows,
+        weights=weights,
+        out_polish_train_path=out_polish,
+        n_train=int(args.n_train),
+        n_val=int(args.n_val),
+        n_polish_train=int(args.n_polish_train),
+        stage1_lengths=stage1_lengths,
+        stage5_lengths=DEFAULT_STAGE5_LENGTHS,
+        token_weights_by_pool=token_weights_by_pool or None,
+        pad_token_id=int(getattr(tok, "eos_token_id", 0) or 0),
+    )
+    payload = {
+        "cmd": "cal-build",
+        "arch": args.arch,
+        "profile": args.profile,
+        "lengths": [[int(k), float(v)] for k, v in stage1_lengths],
+        "solve_mix": bool(args.solve_mix),
+        "alpha_vis": alpha_vis,
+        "weights": weights,
+        "probe_report": probe_report,
+        "decontam_ok": decontam_ok,
+        "decontam_manifest": str(decontam_path) if decontam_path else None,
+        "result": result,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from .bench import run_standard_bench
+
+    suites = tuple(s.strip() for s in str(args.suites).split(",") if s.strip())
+    kv_modes = tuple(m.strip() for m in str(args.kv_modes).split(",") if m.strip())
+    result = run_standard_bench(
+        args.model_dir,
+        args.ref_dir,
+        baseline_dir=args.baseline_dir,
+        profile=args.profile,
+        suites=suites,
+        selfgen_trace=args.selfgen_trace,
+        kv_modes=kv_modes,
+        manifest_path=args.manifest_path,
+        manifest_repo=args.manifest_repo,
+        cal_path=args.cal_path,
+        target_bpw=args.target_bpw,
+        out_json=args.out_json,
+        out_md=args.out_md,
     )
     print(json.dumps(result, indent=2))
     return 0
@@ -741,6 +981,49 @@ def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) 
     )
     p.add_argument(
         "--no-ulp-snap", action="store_true", help="Disable FP16 ULP snapping after gradient polish"
+    )
+    apm_grp = p.add_mutually_exclusive_group()
+    apm_grp.add_argument(
+        "--auto-polish-mix",
+        dest="auto_polish_mix",
+        action="store_true",
+        default=None,
+        help="Enable automatic Stage-5 calibration pool reweighting (default: on)",
+    )
+    apm_grp.add_argument(
+        "--no-auto-polish-mix",
+        dest="auto_polish_mix",
+        action="store_false",
+        default=None,
+        help="Disable automatic Stage-5 calibration pool reweighting",
+    )
+    fce_grp = p.add_mutually_exclusive_group()
+    fce_grp.add_argument(
+        "--feed-cold-experts",
+        dest="feed_cold_experts",
+        action="store_true",
+        default=None,
+        help="Synthesize boundary-normal inputs for cold MoE experts (default: on)",
+    )
+    fce_grp.add_argument(
+        "--no-feed-cold-experts",
+        dest="feed_cold_experts",
+        action="store_false",
+        default=None,
+        help="Disable synthetic cold-expert boundary feeding",
+    )
+    p.add_argument(
+        "--polish-onpolicy-frac",
+        dest="polish_onpolicy_frac",
+        type=float,
+        default=None,
+        help="Override OnQ student-rollout fraction during Stage-5 polish (0.0..1.0)",
+    )
+    p.add_argument(
+        "--no-onq",
+        dest="no_onq",
+        action="store_true",
+        help="Disable OnQ student-rollout dynamic KL during Stage-5 polish",
     )
     if include_recipe:
         p.add_argument(
@@ -1235,6 +1518,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=256,
         help="Token chunk width for softmax/grad (default: 256)",
     )
+    yfce_grp = ycol.add_mutually_exclusive_group()
+    yfce_grp.add_argument(
+        "--feed-cold-experts",
+        dest="feed_cold_experts",
+        action="store_true",
+        default=True,
+        help="Synthesize boundary-normal inputs for cold MoE experts (default: on)",
+    )
+    yfce_grp.add_argument(
+        "--no-feed-cold-experts",
+        dest="feed_cold_experts",
+        action="store_false",
+        help="Disable synthetic cold-expert boundary feeding",
+    )
     ycol.set_defaults(fn=_cmd_yaqa)
 
     ymix = yqa_sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
@@ -1284,7 +1581,176 @@ def build_parser() -> argparse.ArgumentParser:
     pol.add_argument(
         "-d", "--devices", dest="devices", default="0", help="CUDA device index (default: 0)"
     )
+    papm_grp = pol.add_mutually_exclusive_group()
+    papm_grp.add_argument(
+        "--auto-polish-mix",
+        dest="auto_polish_mix",
+        action="store_true",
+        default=True,
+        help="Enable automatic Stage-5 calibration pool reweighting (default: on)",
+    )
+    papm_grp.add_argument(
+        "--no-auto-polish-mix",
+        dest="auto_polish_mix",
+        action="store_false",
+        help="Disable automatic Stage-5 calibration pool reweighting",
+    )
+    pol.add_argument(
+        "--polish-onpolicy-frac",
+        dest="polish_onpolicy_frac",
+        type=float,
+        default=None,
+        help="Override OnQ student-rollout fraction during Stage-5 polish (0.0..1.0)",
+    )
+    pol.add_argument(
+        "--no-onq",
+        dest="no_onq",
+        action="store_true",
+        default=False,
+        help="Disable OnQ student-rollout dynamic KL during Stage-5 polish",
+    )
     pol.set_defaults(fn=_cmd_polish)
+
+    cb = sub.add_parser(
+        "cal-build",
+        help="Build decontaminated multi-scale calibration packs with optional VJP mix solving",
+    )
+    cb.add_argument(
+        "--arch",
+        choices=("moe_hybrid", "dense"),
+        default="dense",
+        help="Target architecture family for VJP probe layer selection (default: dense)",
+    )
+    cb.add_argument(
+        "--profile",
+        choices=("main", "unbound", "vlm"),
+        default="main",
+        help="Calibration profile: main, unbound (verified-benign + creative/RP), or vlm",
+    )
+    cb.add_argument(
+        "--lengths",
+        default="2048:0.4,4096:0.4,8192:0.2",
+        help="Comma-separated seq_len:fraction distribution (default: 2048:0.4,4096:0.4,8192:0.2)",
+    )
+    cb.add_argument(
+        "--solve-mix",
+        dest="solve_mix",
+        action="store_true",
+        help="Run activation-only VJP probe to solve optimal pool weights",
+    )
+    cb.add_argument(
+        "-i",
+        "--model-dir",
+        "--model",
+        dest="model_dir",
+        default=None,
+        help="Model directory for tokenizer and optional VJP probe",
+    )
+    cb.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=None,
+        help="Optional local cache directory for calibration pools",
+    )
+    cb.add_argument(
+        "--decontam-manifest",
+        dest="decontam_manifest",
+        default=None,
+        help="Path to signed decontamination audit manifest JSON",
+    )
+    cb.add_argument(
+        "--out-train",
+        dest="out_train",
+        required=True,
+        help="Output Stage-1 training calibration safetensors path",
+    )
+    cb.add_argument(
+        "--out-val",
+        dest="out_val",
+        required=True,
+        help="Output disjoint validation calibration safetensors path",
+    )
+    cb.add_argument(
+        "--out-polish-train",
+        dest="out_polish_train",
+        default=None,
+        help="Optional output Stage-5 polish training safetensors path",
+    )
+    cb.add_argument("--n-train", dest="n_train", type=int, default=256)
+    cb.add_argument("--n-val", dest="n_val", type=int, default=32)
+    cb.add_argument("--n-polish-train", dest="n_polish_train", type=int, default=128)
+    cb.add_argument(
+        "--alpha-vis",
+        dest="alpha_vis",
+        type=float,
+        default=0.10,
+        help="Visual patch token loss/Hessian downweight factor (default: 0.10)",
+    )
+    cb.set_defaults(fn=_cmd_cal_build)
+
+    bn = sub.add_parser(
+        "bench",
+        help="Run streamlined standard quantization benchmark suite (Wiki2, OWT, Self-Gen)",
+    )
+    bn.add_argument("--model-dir", dest="model_dir", required=True, help="Quantized model dir")
+    bn.add_argument("--ref-dir", dest="ref_dir", required=True, help="BF16 reference model dir")
+    bn.add_argument(
+        "--baseline-dir",
+        dest="baseline_dir",
+        default=None,
+        help="Optional paired stock-EXL3 baseline checkpoint dir (+-0.02 bpw parity)",
+    )
+    bn.add_argument(
+        "--profile",
+        choices=("main", "unbound"),
+        default="main",
+        help="Benchmark profile: main or unbound (adds 5-tier M_unbound gates)",
+    )
+    bn.add_argument(
+        "--suites",
+        default="wiki2,owt,selfgen",
+        help="Comma-separated suites (default: wiki2,owt,selfgen)",
+    )
+    bn.add_argument(
+        "--selfgen-trace",
+        dest="selfgen_trace",
+        default=None,
+        help="Optional held-out self-gen trace JSON path",
+    )
+    bn.add_argument(
+        "--kv-modes",
+        dest="kv_modes",
+        default="fp16",
+        help="Comma-separated KV cache modes (default: fp16)",
+    )
+    bn.add_argument(
+        "--manifest-path",
+        dest="manifest_path",
+        default=None,
+        help="External M_final SHA-256 manifest JSON path (outside pack-llama)",
+    )
+    bn.add_argument(
+        "--manifest-repo",
+        dest="manifest_repo",
+        default=None,
+        help="Optional private HF dataset repo for external M_final manifest",
+    )
+    bn.add_argument(
+        "--cal-path",
+        dest="cal_path",
+        default=None,
+        help="Optional calibration safetensors path for disjointness verification",
+    )
+    bn.add_argument(
+        "--target-bpw",
+        dest="target_bpw",
+        type=float,
+        default=None,
+        help="Target bitrate in bpw for M_unbound ship-gate thresholds",
+    )
+    bn.add_argument("--out-json", dest="out_json", default=None, help="Output JSON report path")
+    bn.add_argument("--out-md", dest="out_md", default=None, help="Output Markdown report path")
+    bn.set_defaults(fn=_cmd_bench)
 
     evl = sub.add_parser(
         "eval", help="Verify stock exllamav3 export contract and optional diagnostic gates"

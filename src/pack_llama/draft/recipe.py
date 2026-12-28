@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,6 +52,18 @@ _ROLE_SENS_PRIORS: dict[str, float] = {
     "ffn_down": 1.1,
     "ffn_gate": 1.0,
 }
+
+_PROTECTED_DRAFT_TENSOR_RE = re.compile(
+    r"(?:candidate_selector|dynamic_?conv|dyn_?conv|kernel_projection|"
+    r"attention_conv|attn_conv|mlp_conv|conv_proj|conv1d|(?:^|[._])conv(?:[._]|$))",
+    flags=re.IGNORECASE,
+)
+
+
+def is_protected_drafter_tensor(name: str) -> bool:
+    """Return True for selector and dynamic conv tensors pinned at FP16 (>= 8.0 bpw)."""
+    return bool(_PROTECTED_DRAFT_TENSOR_RE.search(str(name)))
+
 
 # Fixed 8-prompt suite (2 code, 2 math, 2 reasoning, 2 chat) for calibration and tau benchmarking.
 DRAFT_PROMPT_SUITE: tuple[dict[str, str], ...] = (
@@ -589,7 +602,7 @@ def build_draft_recipe(
     quant_items: list[tuple[str, str, int]] = []
     for name, n in sorted(numels.items()):
         role, _ = classify_tensor_role(f"{name}.weight")
-        if role in profile.pinned_16bit_roles:
+        if is_protected_drafter_tensor(name) or role in profile.pinned_16bit_roles:
             pinned_16.append(name)
         elif role in profile.quantizable_roles:
             quant_items.append((name, role, n))
@@ -696,5 +709,11 @@ def build_draft_recipe(
         b = _snap_draft_rate(sol.bits_by_group[name])
         bits_map[name] = float(b)
         lines.append(f'  "{name}": {b:g}')
+
+    for name, b_val in bits_map.items():
+        if is_protected_drafter_tensor(name) and float(b_val) < 8.0:
+            raise ValueError(
+                f"protected drafter tensor {name!r} received {b_val} bpw (< 8.0 floor)"
+            )
 
     return "\n".join(lines) + "\n", bits_map
