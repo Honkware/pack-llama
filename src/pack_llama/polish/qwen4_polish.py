@@ -1251,6 +1251,8 @@ def _load_teacher_cache_any(
     cache_path: Path,
     n_train: int,
     n_val: int,
+    *,
+    allow_prefix: bool = False,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor | None] | None:
     """Load cached pre-head teacher hidden states from .safetensors or .pt."""
     if not cache_path.is_file():
@@ -1261,7 +1263,8 @@ def _load_teacher_cache_any(
         data = load_file(str(cache_path), device="cpu")
         tr = [data[f"tr_{i}"] for i in range(n_train) if f"tr_{i}" in data]
         va = [data[f"va_{i}"] for i in range(n_val) if f"va_{i}" in data]
-        if len(tr) != n_train or len(va) != n_val:
+        tr_ok = (0 < len(tr) <= n_train) if allow_prefix else (len(tr) == n_train)
+        if not tr_ok or len(va) != n_val:
             return None
         return tr, va, data.get("lm_head")
     payload = torch.load(str(cache_path), map_location="cpu", weights_only=False)
@@ -1285,7 +1288,8 @@ def _load_teacher_cache_any(
         va_list = list(va_raw[:n_val])
     else:
         va_list = []
-    if len(tr_list) != n_train or len(va_list) != n_val:
+    tr_ok = (0 < len(tr_list) <= n_train) if allow_prefix else (len(tr_list) == n_train)
+    if not tr_ok or len(va_list) != n_val:
         return None
     lm_head = payload.get("lm_head")
     return tr_list, va_list, lm_head if isinstance(lm_head, torch.Tensor) else None
@@ -2132,9 +2136,18 @@ def run_qwen4_exl3_polish(
     teacher_lm_head: torch.Tensor | None = None
     resolved_cache = resolve_teacher_cache_path(root, teacher_cache_path)
     if resolved_cache is not None and resolved_cache.is_file():
-        loaded = _load_teacher_cache_any(resolved_cache, len(train_batches), len(val_batches))
+        loaded = _load_teacher_cache_any(
+            resolved_cache, len(train_batches), len(val_batches), allow_prefix=True
+        )
         if loaded is not None:
             teacher_train, teacher_val, teacher_lm_head = loaded
+            if len(teacher_train) < len(train_batches):
+                train_batches = list(train_batches[: len(teacher_train)])
+                print(
+                    f"[qwen4-polish] loaded budgeted teacher cache: "
+                    f"train={len(teacher_train)}, val={len(teacher_val)}",
+                    flush=True,
+                )
 
     if teacher_train is None or teacher_val is None:
         if collect_teacher_fn is None:

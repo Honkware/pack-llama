@@ -561,6 +561,19 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     loaded_pt = _load_teacher_cache_any(pt_cache, 2, 1)
     assert loaded_pt is not None and len(loaded_pt[0]) == 2 and len(loaded_pt[1]) == 1
 
+    # Budgeted prefix-cache loading: 4-train/2-val cache rejected when exact, accepted when allow_prefix=True.
+    prefix_cache = tmp_path / "teacher_prefix.safetensors"
+    _save_teacher_cache(
+        prefix_cache,
+        torch.randn((32, 16), dtype=torch.float16),
+        [torch.randn((1, 6, 16), dtype=torch.float16) for _ in range(4)],
+        [torch.randn((1, 6, 16), dtype=torch.float16) for _ in range(2)],
+    )
+    assert _load_teacher_cache_any(prefix_cache, 8, 2, allow_prefix=False) is None
+    loaded_pref = _load_teacher_cache_any(prefix_cache, 8, 2, allow_prefix=True)
+    assert loaded_pref is not None and len(loaded_pref[0]) == 4 and len(loaded_pref[1]) == 2
+    assert _load_teacher_cache_any(prefix_cache, 8, 3, allow_prefix=True) is None
+
     # 1. Step-0 parity failure aborts cleanly without touching shard bytes.
     res_abort = run_qwen4_exl3_polish(
         ckpt,
