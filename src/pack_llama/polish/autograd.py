@@ -505,15 +505,20 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             return (None, None, None, None, dbias, None, None, None)
 
         x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
-        suh32 = suh_f16.to(torch.float32) if (need_svh or need_dx) else None
+        fuse_suh_bwd = bool(ctx.use_ext and not need_suh)
+        suh32 = suh_f16.to(torch.float32) if (not fuse_suh_bwd and (need_svh or need_dx)) else None
         svh32 = svh_f16.to(torch.float32) if need_gx else None
-        x_s = (x_flat * suh32) if (need_svh and suh32 is not None) else None
+        if fuse_suh_bwd:
+            x_s = x_flat if need_svh else None
+        else:
+            x_s = (x_flat * suh32) if (need_svh and suh32 is not None) else None
         gx_s = torch.zeros_like(x_flat) if need_gx else None
         dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device) if need_svh else None
 
         if ctx.use_ext:
             max_slice = min(slice_cols, n_dim)
             ones_k, ones_buf, w_buf = _get_bwd_scratch(x.device, k_dim, max_slice)
+            k_scale_bwd = suh_f16 if fuse_suh_bwd else ones_k
             use_bf16 = _cuda_bf16_supported()
             x_s_bf = x_s.to(torch.bfloat16) if (use_bf16 and x_s is not None) else None
             if use_bf16:
@@ -525,7 +530,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                 exllamav3_ext.reconstruct_had_slice(
                     w_had,
                     w_or_trellis,
-                    ones_k,
+                    k_scale_bwd,
                     ones_n,
                     float(ctx.k_bits),
                     bool(ctx.mcg),
@@ -578,11 +583,15 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             if (need_suh and gx_s is not None)
             else None
         )
-        dx_out = (
-            (gx_s * suh32).reshape(orig_x_shape).to(x.dtype)
-            if (need_dx and gx_s is not None and suh32 is not None)
-            else None
-        )
+        if need_dx and gx_s is not None:
+            if fuse_suh_bwd:
+                dx_out = gx_s.reshape(orig_x_shape).to(x.dtype)
+            elif suh32 is not None:
+                dx_out = (gx_s * suh32).reshape(orig_x_shape).to(x.dtype)
+            else:
+                dx_out = None
+        else:
+            dx_out = None
         dsvh_out = dsvh.to(ctx.svh_dtype) if (need_svh and dsvh is not None) else None
         return (dx_out, dsuh_out, dsvh_out, None, dbias, None, None, None)
 

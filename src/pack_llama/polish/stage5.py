@@ -855,6 +855,7 @@ def run_exl3_torch_polish(
             final_logit_softcapping=final_logit_softcapping,
             compressed_linear_cls=_CompressedEXL3Linear,
             collect_teacher_fn=_collect_streamed_teacher_pre_head,
+            micro_batch_size=int(micro_batch_size) if int(micro_batch_size) > 1 else None,
         )
 
     dev = (

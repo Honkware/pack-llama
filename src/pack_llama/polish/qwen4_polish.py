@@ -312,7 +312,7 @@ def _chunk_gated_delta_rule_pytorch(
     scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
-    chunk_size: int = 32,
+    chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable chunked WY gated delta rule matching exllamav3 torch_recurrent_gated_delta_rule.
 
@@ -425,7 +425,7 @@ def chunk_gated_delta_rule_differentiable(
     scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
-    chunk_size: int = 32,
+    chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run autograd-capable GDN chunk kernel if installed on CUDA, else pure-PyTorch WY chunking."""
     if _HAS_FLA_AUTOGRAD and _fla_autograd_gdn is not None and q.is_cuda:
@@ -764,7 +764,7 @@ class Qwen4GDNLayer(nn.Module):
         conv1d_bias: torch.Tensor | None = None,
         gate_activation: str = "silu",
         beta_scale: float = 1.0,
-        chunk_size: int = 32,
+        chunk_size: int = 64,
     ) -> None:
         super().__init__()
         self.num_k_heads = int(num_k_heads)
@@ -1846,6 +1846,50 @@ def _build_qwen4_runner_from_shards(
     return embed, blocks, final_mixer, lm_head_w, trainable, layer_devs, head_dev, used_compressed
 
 
+def _resolve_qwen4_runtime_batching(
+    dev: torch.device,
+    grad_accum: int,
+    micro_batch_size: int | None,
+    checkpoint_stride: int | None,
+    use_checkpoint: bool,
+    *,
+    free_vram_gib: float | None = None,
+) -> tuple[int, int]:
+    """Choose lossless microbatch size and checkpoint stride from available VRAM."""
+    accum = max(1, int(grad_accum))
+    free_gib = 0.0
+    if free_vram_gib is not None:
+        free_gib = float(free_vram_gib)
+    elif dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            free_gib = float(free_bytes) / float(1024**3)
+        except RuntimeError:
+            free_gib = 0.0
+
+    if micro_batch_size is not None:
+        mbs = max(1, min(accum, int(micro_batch_size)))
+    elif dev.type == "cuda" or free_vram_gib is not None:
+        if free_gib >= 38.0:
+            mbs = min(accum, 4)
+        elif free_gib >= 20.0:
+            mbs = min(accum, 2)
+        else:
+            mbs = 1
+    else:
+        mbs = 1
+
+    if not use_checkpoint:
+        stride = 0
+    elif checkpoint_stride is not None:
+        stride = max(1, int(checkpoint_stride))
+    elif mbs == 1 and free_gib >= 24.0:
+        stride = 2
+    else:
+        stride = 1
+    return mbs, stride
+
+
 def run_qwen4_exl3_polish(
     out_dir: Any,
     ref_dir: Any,
@@ -1890,6 +1934,8 @@ def run_qwen4_exl3_polish(
     | None = None,
     ple_embeddings: dict[int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
     use_checkpoint: bool = True,
+    micro_batch_size: int | None = None,
+    checkpoint_stride: int | None = None,
 ) -> dict[str, Any]:
     """Native compressed-EXL3 differentiable polish for Qwen4 / Qwen4Exp checkpoints."""
     if mode == "off" or not should_run_polish(bits, force=force):
@@ -1990,7 +2036,18 @@ def run_qwen4_exl3_polish(
             rope_cache[key] = _build_rope_tables(seq_len, cfg.rotary_dim, cfg.rope_theta, r_dev)
         return rope_cache[key]
 
-    def _forward_pre_head(batch: torch.Tensor, *, use_ckpt: bool) -> torch.Tensor:
+    def _build_ple_hist(ids_cpu: torch.Tensor) -> torch.Tensor:
+        ctx = max(0, cfg.ngram_size - 1)
+        pad = torch.full((ids_cpu.shape[0], ctx), cfg.eos_token_id, dtype=torch.long, device="cpu")
+        return torch.cat((pad, ids_cpu), dim=1)
+
+    def _forward_pre_head(
+        batch: torch.Tensor,
+        *,
+        use_ckpt: bool,
+        ckpt_stride: int = 1,
+        precomputed_ple: dict[int, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(
             device=layer_devs[0], dtype=torch.long
         )
@@ -1999,30 +2056,48 @@ def run_qwen4_exl3_polish(
         seq_len = int(ids.shape[1])
 
         ple_hist: torch.Tensor | None = None
-        if cfg.ple_layer_ids:
-            ctx = max(0, cfg.ngram_size - 1)
-            pad = torch.full((ids.shape[0], ctx), cfg.eos_token_id, dtype=torch.long, device="cpu")
-            ple_hist = torch.cat((pad, ids.detach().cpu()), dim=1)
+        if cfg.ple_layer_ids and precomputed_ple is None:
+            ple_hist = _build_ple_hist(ids.detach().cpu())
 
         for li, blk in enumerate(blocks):
             l_dev = layer_devs[li]
             if streams.device != l_dev:
                 streams = streams.to(l_dev)
             cos, sin = _get_rope(seq_len, l_dev)
-            if use_ckpt and torch.is_grad_enabled() and streams.requires_grad:
+            ple_emb_li: torch.Tensor | None = None
+            if blk.ple is not None:
+                if precomputed_ple is not None and li in precomputed_ple:
+                    ple_emb_li = precomputed_ple[li]
+                elif ple_hist is not None and blk.ple._ple_embedding_fn is not None:
+                    with torch.no_grad():
+                        ple_emb_li = blk.ple._ple_embedding_fn(ple_hist)
+            do_ckpt = bool(
+                use_ckpt
+                and ckpt_stride >= 1
+                and (li % ckpt_stride == 0)
+                and torch.is_grad_enabled()
+                and streams.requires_grad
+            )
+            if do_ckpt:
 
                 def _run_blk(
                     s_in: torch.Tensor,
                     _blk: nn.Module = blk,
                     _cos: torch.Tensor = cos,
                     _sin: torch.Tensor = sin,
-                    _hist: torch.Tensor | None = ple_hist,
+                    _ple_emb: torch.Tensor | None = ple_emb_li,
                 ) -> torch.Tensor:
-                    return _blk(s_in, cos=_cos, sin=_sin, token_history=_hist)
+                    return _blk(s_in, cos=_cos, sin=_sin, token_history=None, ple_emb=_ple_emb)
 
                 streams = torch_checkpoint(_run_blk, streams, use_reentrant=False)
             else:
-                streams = blk(streams, cos=cos, sin=sin, token_history=ple_hist)
+                streams = blk(
+                    streams,
+                    cos=cos,
+                    sin=sin,
+                    token_history=None if ple_emb_li is not None else ple_hist,
+                    ple_emb=ple_emb_li,
+                )
 
         if streams.device != head_dev:
             streams = streams.to(head_dev)
@@ -2087,11 +2162,26 @@ def run_qwen4_exl3_polish(
     )
     eval_val_batches = val_batches[:eval_val_count]
 
+    val_ple_cache: list[dict[int, torch.Tensor]] = []
+    if cfg.ple_layer_ids:
+        with torch.no_grad():
+            for batch in eval_val_batches:
+                ids_cpu = (batch if batch.ndim == 2 else batch.unsqueeze(0)).detach().to(
+                    device="cpu", dtype=torch.long
+                )
+                ple_hist = _build_ple_hist(ids_cpu)
+                entry: dict[int, torch.Tensor] = {}
+                for li, blk in enumerate(blocks):
+                    if blk.ple is not None and blk.ple._ple_embedding_fn is not None:
+                        entry[li] = blk.ple._ple_embedding_fn(ple_hist).detach().cpu()
+                val_ple_cache.append(entry)
+
     def _eval_runner_kld() -> dict[str, float]:
         kls: list[torch.Tensor] = []
         with torch.no_grad():
             for idx, batch in enumerate(eval_val_batches):
-                h_s = _forward_pre_head(batch, use_ckpt=False)
+                ple_entry = val_ple_cache[idx] if idx < len(val_ple_cache) else None
+                h_s = _forward_pre_head(batch, use_ckpt=False, precomputed_ple=ple_entry)
                 h_t = teacher_val[idx].to(head_dev)
                 kls.append(
                     _chunked_kl_tokens(
@@ -2123,6 +2213,7 @@ def run_qwen4_exl3_polish(
     if norm_params:
         param_groups.append({"params": norm_params, "lr": float(norm_lr)})
     if not param_groups:
+        val_ple_cache.clear()
         ple_cleanup()
         return {
             "applied": False,
@@ -2136,16 +2227,27 @@ def run_qwen4_exl3_polish(
     accum = max(1, int(grad_accum))
     ev_every = max(1, int(eval_every))
     log_every = max(1, min(8, total_steps))
+    cur_mbs, cur_stride = _resolve_qwen4_runtime_batching(
+        dev, accum, micro_batch_size, checkpoint_stride, use_checkpoint
+    )
     print(
         f"[qwen4-polish] start arch={cfg.arch} params={len(trainable)} "
         f"compressed={used_compressed} steps={total_steps} accum={accum} "
+        f"mbs={cur_mbs} ckpt_stride={cur_stride} fla={int(_HAS_FLA_AUTOGRAD)} "
         f"val={eval_val_count}/{len(val_batches)} step0_rel={parity_rel_err:.4f} step0_cos={parity_cos_sim:.5f} "
         f"before_eng={before_engine_kld['mean']:.5f} (p99={before_engine_kld['p99']:.5f}) "
         f"before_run={before_kld['mean']:.5f}",
         flush=True,
     )
 
-    opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0, foreach=None)
+    all_cuda = dev.type == "cuda" and all(p.is_cuda for _, p, *_ in trainable)
+    if all_cuda:
+        try:
+            opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0, fused=True)
+        except (RuntimeError, TypeError):
+            opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0, foreach=None)
+    else:
+        opt = torch.optim.AdamW(param_groups, eps=1e-6, weight_decay=0.0, foreach=None)
     wu = max(0, min(int(warmup_steps), total_steps - 1))
 
     def _lr_lambda(s: int) -> float:
@@ -2167,24 +2269,78 @@ def run_qwen4_exl3_polish(
     ema_decay = 0.8
 
     for step in range(total_steps):
-        opt.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        for _ in range(accum):
-            idx = train_order[cursor % n_train]
-            cursor += 1
-            h_s = _forward_pre_head(train_batches[idx], use_ckpt=use_checkpoint)
-            h_t = teacher_train[idx].to(head_dev)
-            kl_loss = chunked_skewed_fkl(
-                h_s,
-                h_t,
-                lm_head_w,
-                alpha=alpha,
-                chunk_size=chunk_size,
-                output_multiplier=eff_out_mult,
-                final_logit_softcapping=eff_softcap,
-            )
-            (kl_loss / float(accum)).backward()
-            step_loss += float(kl_loss.detach().item()) / float(accum)
+        step_indices = [train_order[(cursor + j) % n_train] for j in range(accum)]
+        while True:
+            opt.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            # Group equal-seqlen samples greedily into chunks of up to cur_mbs rows.
+            mb_groups: list[list[int]] = []
+            by_len: dict[int, list[int]] = {}
+            for i in step_indices:
+                slen = int(train_batches[i].shape[-1])
+                bucket = by_len.get(slen)
+                if bucket is None or len(bucket) >= cur_mbs:
+                    bucket = [i]
+                    by_len[slen] = bucket
+                    mb_groups.append(bucket)
+                else:
+                    bucket.append(i)
+            try:
+                for mb_ids in mb_groups:
+                    k = len(mb_ids)
+                    if k == 1:
+                        x_mb = train_batches[mb_ids[0]]
+                        ht_mb = teacher_train[mb_ids[0]].to(head_dev)
+                    else:
+                        x_mb = torch.cat(
+                            [
+                                b if b.ndim == 2 else b.unsqueeze(0)
+                                for b in (train_batches[i] for i in mb_ids)
+                            ],
+                            dim=0,
+                        )
+                        ht_mb = torch.cat(
+                            [
+                                t if t.ndim == 3 else t.unsqueeze(0)
+                                for t in (teacher_train[i] for i in mb_ids)
+                            ],
+                            dim=0,
+                        ).to(head_dev)
+                    h_s = _forward_pre_head(
+                        x_mb,
+                        use_ckpt=use_checkpoint,
+                        ckpt_stride=cur_stride,
+                    )
+                    kl_loss = chunked_skewed_fkl(
+                        h_s,
+                        ht_mb,
+                        lm_head_w,
+                        alpha=alpha,
+                        chunk_size=chunk_size,
+                        output_multiplier=eff_out_mult,
+                        final_logit_softcapping=eff_softcap,
+                    )
+                    weight = float(k) / float(accum)
+                    (kl_loss * weight).backward()
+                    step_loss += float(kl_loss.detach().item()) * weight
+                break
+            except torch.cuda.OutOfMemoryError:
+                if cur_mbs > 1 or cur_stride > 1:
+                    opt.zero_grad(set_to_none=True)
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    if cur_mbs > 1:
+                        cur_mbs = max(1, cur_mbs // 2)
+                    else:
+                        cur_stride = 1
+                    print(
+                        f"[qwen4-polish] OOM at step={step + 1}; retrying with "
+                        f"mbs={cur_mbs} ckpt_stride={cur_stride}",
+                        flush=True,
+                    )
+                    continue
+                raise
+        cursor += accum
 
         if anchor_wd > 0.0:
             with torch.no_grad():
@@ -2247,6 +2403,8 @@ def run_qwen4_exl3_polish(
                     f"{' *' if improved else ''}"
                 )
             print(msg, flush=True)
+
+    val_ple_cache.clear()
 
     with torch.no_grad():
         for key, p, *_ in trainable:

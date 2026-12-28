@@ -792,3 +792,186 @@ def test_qwen4_polish_gpu_parity() -> None:
         ).item()
     )
     assert parity_ok, f"Qwen4 Step-0 parity failed: rel_err={rel_err:.6g}, cos_sim={cos_sim:.8f}"
+
+
+def test_qwen4_resolve_runtime_batching() -> None:
+    from pack_llama.polish.qwen4_polish import _resolve_qwen4_runtime_batching
+
+    cuda0 = torch.device("cuda:0")
+    cpu = torch.device("cpu")
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=45.0) == (
+        4,
+        1,
+    )
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=24.0) == (
+        2,
+        1,
+    )
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=10.0) == (
+        1,
+        1,
+    )
+    assert _resolve_qwen4_runtime_batching(cpu, 4, None, None, True) == (1, 1)
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, 2, 2, True, free_vram_gib=45.0) == (2, 2)
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, 1, None, True, free_vram_gib=30.0) == (1, 2)
+    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, 2, False, free_vram_gib=45.0) == (
+        4,
+        0,
+    )
+
+
+def test_qwen4_gdn_chunk_size_64_vs_32_equivalence() -> None:
+    from pack_llama.polish.qwen4_polish import _chunk_gated_delta_rule_pytorch
+
+    torch.manual_seed(123)
+    bsz, seq_len, hk, hv, dk, dv = 2, 128, 2, 4, 8, 8
+    q0 = torch.randn((bsz, seq_len, hk, dk), dtype=torch.float32) * 0.2
+    k0 = torch.randn((bsz, seq_len, hk, dk), dtype=torch.float32) * 0.2
+    v0 = torch.randn((bsz, seq_len, hv, dv), dtype=torch.float32) * 0.2
+    g0 = -F.softplus(torch.randn((bsz, seq_len, hv), dtype=torch.float32))
+    b0 = torch.sigmoid(torch.randn((bsz, seq_len, hv), dtype=torch.float32))
+
+    outs: list[tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]] = []
+    for cs in (32, 64):
+        q = q0.clone().requires_grad_(True)
+        k = k0.clone().requires_grad_(True)
+        v = v0.clone().requires_grad_(True)
+        g = g0.clone().requires_grad_(True)
+        b = b0.clone().requires_grad_(True)
+        o, s = _chunk_gated_delta_rule_pytorch(q, k, v, g, b, chunk_size=cs)
+        (o.pow(2).mean() + s.pow(2).mean()).backward()
+        grads = [t.grad.detach().clone() for t in (q, k, v, g, b) if t.grad is not None]
+        outs.append((o.detach(), s.detach(), grads))
+
+    assert (outs[0][0] - outs[1][0]).abs().max().item() < 1e-5
+    assert (outs[0][1] - outs[1][1]).abs().max().item() < 1e-5
+    for g32, g64 in zip(outs[0][2], outs[1][2], strict=True):
+        assert (g32 - g64).abs().max().item() < 1e-5
+
+
+def test_qwen4_microbatch_and_checkpoint_stride_equivalence(tmp_path: Path) -> None:
+    import shutil
+
+    from safetensors.torch import load_file
+
+    base_ckpt = tmp_path / "base"
+    _write_tiny_qwen4_ckpt(base_ckpt, seed=19)
+    torch.manual_seed(23)
+    train_b = [torch.randint(0, 32, (1, 8)) for _ in range(4)]
+    val_b = [torch.randint(0, 32, (1, 8))]
+    t_train = [torch.randn((1, 8, 16), dtype=torch.float16) for _ in range(4)]
+    t_val = [torch.randn((1, 8, 16), dtype=torch.float16)]
+    lm_head = torch.randn((32, 16), dtype=torch.float16)
+    cache_path = tmp_path / "teacher.safetensors"
+    _save_teacher_cache(cache_path, lm_head, t_train, t_val)
+
+    def _run(tag: str, mbs: int, stride: int) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        ckpt = tmp_path / tag
+        shutil.copytree(base_ckpt, ckpt)
+        calls = {"n": 0}
+
+        def _mock_accept(_d: Path, _b: Any, _dev: torch.device) -> tuple[list[torch.Tensor], None]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [t_val[0] + 2.0], None
+            return [t_val[0].clone()], None
+
+        res = run_qwen4_exl3_polish(
+            ckpt,
+            ckpt,
+            bits=3.5,
+            train_batches=train_b,
+            val_batches=val_b,
+            steps=2,
+            grad_accum=4,
+            eval_every=2,
+            teacher_cache_path=cache_path,
+            device="cpu",
+            multi_gpu=False,
+            use_checkpoint=True,
+            micro_batch_size=mbs,
+            checkpoint_stride=stride,
+            parity_max_rel_err=100.0,
+            parity_min_cos_sim=-1.0,
+            exl3_hidden_fn=_mock_accept,
+        )
+        assert res["applied"] is True and res["accepted"] is True
+        return res, load_file(str(ckpt / "model.safetensors"))
+
+    res1, sd1 = _run("mbs1", mbs=1, stride=1)
+    res2, sd2 = _run("mbs2", mbs=2, stride=1)
+    res4, sd4 = _run("mbs4", mbs=4, stride=1)
+    res_s2, sd_s2 = _run("stride2", mbs=1, stride=2)
+
+    for res_cmp, sd_cmp in ((res2, sd2), (res4, sd4), (res_s2, sd_s2)):
+        assert abs(res_cmp["loss_start"] - res1["loss_start"]) < 1e-5
+        assert abs(res_cmp["loss_end"] - res1["loss_end"]) < 1e-5
+        assert set(sd_cmp.keys()) == set(sd1.keys())
+        max_diff = max((sd_cmp[k].float() - sd1[k].float()).abs().max().item() for k in sd1)
+        assert max_diff < 1e-5
+
+
+def test_qwen4_ple_hoisted_out_of_checkpoint_and_val_cached(tmp_path: Path) -> None:
+    from safetensors.torch import load_file
+
+    ckpt = tmp_path / "ple_ckpt"
+    _write_tiny_qwen4_ckpt(ckpt, seed=31)
+    cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    cfg["text_config"]["ple_layer_ids"] = [1]
+    cfg["text_config"]["ple_embed_dim"] = 16
+    cfg["text_config"]["ple_conv_kernel_size"] = 2
+    cfg["text_config"]["ngram_size"] = 2
+    cfg["text_config"]["heads_per_ngram"] = 1
+    (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    sd = load_file(str(ckpt / "model.safetensors"))
+    pk = "model.language_model.layers.0.ple"
+    d, hc = 16, 4
+    sd[f"{pk}.norm_key.weight"] = torch.zeros((hc, d), dtype=torch.bfloat16)
+    sd[f"{pk}.norm_query.weight"] = torch.zeros((hc, d), dtype=torch.bfloat16)
+    sd[f"{pk}.norm_conv.weight"] = torch.zeros((hc, d), dtype=torch.bfloat16)
+    sd[f"{pk}.conv1d.weight"] = torch.randn((hc * d, 1, 2), dtype=torch.float16) * 0.05
+    sd[f"{pk}.key_proj.weight"] = torch.randn((hc * d, d), dtype=torch.float16) * 0.05
+    sd[f"{pk}.value_proj.weight"] = torch.randn((d, d), dtype=torch.float16) * 0.05
+    save_file(sd, str(ckpt / "model.safetensors"))
+
+    torch.manual_seed(37)
+    train_b = [torch.randint(0, 32, (1, 6)) for _ in range(4)]
+    val_b = [torch.randint(0, 32, (1, 6)) for _ in range(2)]
+    t_train = [torch.randn((1, 6, 16), dtype=torch.float16) for _ in range(4)]
+    t_val = [torch.randn((1, 6, 16), dtype=torch.float16) for _ in range(2)]
+    cache_path = tmp_path / "teacher_ple.safetensors"
+    _save_teacher_cache(cache_path, torch.randn((32, 16), dtype=torch.float16), t_train, t_val)
+
+    call_rows = {"count": 0}
+
+    def _counting_ple(token_history: torch.Tensor) -> torch.Tensor:
+        call_rows["count"] += int(token_history.shape[0])
+        ids = token_history[:, -6:].float().unsqueeze(-1)
+        return ids.expand(-1, -1, d).contiguous() * 0.01
+
+    res = run_qwen4_exl3_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=train_b,
+        val_batches=val_b,
+        steps=2,
+        grad_accum=2,
+        eval_every=1,
+        val_eval_limit=2,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        multi_gpu=False,
+        use_checkpoint=True,
+        micro_batch_size=1,
+        ple_embeddings={0: _counting_ple},
+        parity_max_rel_err=100.0,
+        parity_min_cos_sim=-1.0,
+        exl3_hidden_fn=lambda _d, _b, _dev: ([t.clone() for t in t_val], None),
+    )
+    assert res["applied"] is True
+    # Expected rows: 1 (step-0 parity) + 2 (val_ple_cache, reused across before+step1+step2 evals)
+    # + 2 steps * 2 train microbatches (NO duplicate call during torch_checkpoint backward recompute) = 7.
+    assert call_rows["count"] == 7, f"expected 7 PLE row lookups, got {call_rows['count']}"
+
