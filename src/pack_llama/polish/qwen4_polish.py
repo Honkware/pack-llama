@@ -1542,8 +1542,13 @@ def _build_qwen4_runner_from_shards(
             return "model.language_model"
         return "model"
 
-    def _param_export(param: nn.Parameter) -> Callable[[], torch.Tensor]:
+    def _param_export(
+        param: nn.Parameter,
+        orig_shape: tuple[int, ...] | None = None,
+    ) -> Callable[[], torch.Tensor]:
         def _export() -> torch.Tensor:
+            if orig_shape is not None and tuple(param.shape) != orig_shape:
+                return param.reshape(orig_shape)
             return param
 
         return _export
@@ -1650,7 +1655,7 @@ def _build_qwen4_runner_from_shards(
                     t_orig = _get_tensor(nk_key)
                     orig_dt = t_orig.dtype if t_orig is not None else torch.bfloat16
                     trainable.append(
-                        (nk_key, p_norm, _param_export(p_norm), orig_dt, False, "norm")
+                        (nk_key, p_norm, _param_export(p_norm, tuple(t_orig.shape) if t_orig is not None else None), orig_dt, False, "norm")
                     )
 
         def _make_hc(
@@ -1676,7 +1681,7 @@ def _build_qwen4_runner_from_shards(
                 (
                     f"{site_key}.hc_norm.weight",
                     hc.norm_w,
-                    _param_export(hc.norm_w),
+                    _param_export(hc.norm_w, tuple(nw.shape)),
                     nw.dtype,
                     False,
                     "norm",
@@ -1718,7 +1723,7 @@ def _build_qwen4_runner_from_shards(
                 (
                     f"{ak}.norm.weight",
                     attn_mod.norm_w,
-                    _param_export(attn_mod.norm_w),
+                    _param_export(attn_mod.norm_w, tuple(nw_t.shape)),
                     nw_t.dtype,
                     False,
                     "norm",
@@ -1764,7 +1769,7 @@ def _build_qwen4_runner_from_shards(
                 (
                     f"{ak}.q_norm.weight",
                     attn_mod.q_norm_w,
-                    _param_export(attn_mod.q_norm_w),
+                    _param_export(attn_mod.q_norm_w, tuple(qn_t.shape)),
                     qn_t.dtype,
                     False,
                     "norm",
@@ -1774,7 +1779,7 @@ def _build_qwen4_runner_from_shards(
                 (
                     f"{ak}.k_norm.weight",
                     attn_mod.k_norm_w,
-                    _param_export(attn_mod.k_norm_w),
+                    _param_export(attn_mod.k_norm_w, tuple(kn_t.shape)),
                     kn_t.dtype,
                     False,
                     "norm",
@@ -1981,7 +1986,7 @@ def _build_qwen4_runner_from_shards(
         (
             f"{final_key}.hc_norm.weight",
             final_mixer.norm_w,
-            _param_export(final_mixer.norm_w),
+            _param_export(final_mixer.norm_w, tuple(fnw.shape)),
             fnw.dtype,
             False,
             "norm",

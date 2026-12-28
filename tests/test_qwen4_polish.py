@@ -975,3 +975,61 @@ def test_qwen4_ple_hoisted_out_of_checkpoint_and_val_cached(tmp_path: Path) -> N
     # + 2 steps * 2 train microbatches (NO duplicate call during torch_checkpoint backward recompute) = 7.
     assert call_rows["count"] == 7, f"expected 7 PLE row lookups, got {call_rows['count']}"
 
+
+def test_qwen4_norm_export_preserves_1d_disk_shape(tmp_path: Path) -> None:
+    from safetensors.torch import load_file
+
+    from pack_llama.polish.qwen4_polish import _build_qwen4_runner_from_shards
+
+    ckpt = tmp_path / "norm_1d_ckpt"
+    _write_tiny_qwen4_ckpt(ckpt, seed=41)
+    cfg_dict = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    cfg_dict["text_config"]["ple_layer_ids"] = [1]
+    cfg_dict["text_config"]["ple_embed_dim"] = 16
+    cfg_dict["text_config"]["ple_conv_kernel_size"] = 2
+    cfg_dict["text_config"]["ngram_size"] = 2
+    cfg_dict["text_config"]["heads_per_ngram"] = 1
+    (ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+
+    sd = load_file(str(ckpt / "model.safetensors"))
+    d, hc = 16, 4
+    pk = "model.language_model.layers.0.ple"
+    sd[f"{pk}.norm_key.weight"] = torch.zeros((hc * d,), dtype=torch.bfloat16)
+    sd[f"{pk}.norm_query.weight"] = torch.zeros((hc * d,), dtype=torch.bfloat16)
+    sd[f"{pk}.norm_conv.weight"] = torch.zeros((hc * d,), dtype=torch.bfloat16)
+    sd[f"{pk}.conv1d.weight"] = torch.randn((hc * d, 1, 2), dtype=torch.float16) * 0.05
+    sd[f"{pk}.key_proj.weight"] = torch.randn((hc * d, d), dtype=torch.float16) * 0.05
+    sd[f"{pk}.value_proj.weight"] = torch.randn((d, d), dtype=torch.float16) * 0.05
+    # Flatten all hc_norm weights to 1D [hc * d], matching real Qwen4 checkpoints on disk.
+    for k in list(sd.keys()):
+        if k.endswith(".hc_norm.weight"):
+            sd[k] = sd[k].reshape(-1).contiguous()
+    save_file(sd, str(ckpt / "model.safetensors"))
+
+    shard_map = {k: "model.safetensors" for k in sd}
+    cfg = parse_qwen4_config(cfg_dict)
+    _, _, _, _, trainable, _, _, _ = _build_qwen4_runner_from_shards(
+        ckpt,
+        cfg,
+        shard_map,
+        torch.device("cpu"),
+        multi_gpu=False,
+        compressed_linear_cls=_CompressedEXL3Linear,
+    )
+    norm_entries = [t for t in trainable if t[5] == "norm"]
+    assert norm_entries, "expected norm trainable entries"
+    seen_1d_hc = 0
+    seen_1d_ple = 0
+    for key, _param, export_fn, orig_dt, _is_rel, _tag in norm_entries:
+        exported = export_fn()
+        assert tuple(exported.shape) == tuple(sd[key].shape), (
+            f"shape mismatch on export for {key}: got {list(exported.shape)}, "
+            f"expected {list(sd[key].shape)}"
+        )
+        assert orig_dt == sd[key].dtype
+        if key.endswith(".hc_norm.weight"):
+            seen_1d_hc += 1
+        if ".ple.norm_" in key:
+            seen_1d_ple += 1
+    assert seen_1d_hc == 5  # 2 layers * 2 hc + final mixer
+    assert seen_1d_ple == 3  # norm_key, norm_query, norm_conv
