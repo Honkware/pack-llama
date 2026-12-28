@@ -12,6 +12,7 @@ MODULE_TIERS: dict[str, int] = {
     "specs": 0,
     "cuda_patch": 0,
     "calibrate": 0,
+    "cal_prompts": 0,
     "config": 0,
     "sym_ops": 0,
     "hooks": 0,

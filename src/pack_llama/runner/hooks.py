@@ -54,6 +54,7 @@ class QuantJobConfig:
     cal_rows: int = 250
     cal_cols: int = 2048
     cal_data: Path | None = None
+    polish_val_data: Path | None = None
     stock_cal: bool = False
     hessians_dir: Path | None = None
     hessians_one_sided: bool = False

@@ -71,7 +71,7 @@ ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
 )
 
 ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "cal": frozenset({"rows", "cols", "data", "stock_cal"}),
+    "cal": frozenset({"rows", "cols", "data", "polish_val_data", "stock_cal"}),
     "alloc": frozenset(
         {
             "recipe",
@@ -123,6 +123,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "cal_rows": 250,
     "cal_cols": 2048,
     "cal_data": None,
+    "polish_val_data": None,
     "stock_cal": False,
     "recipe": None,
     "hessians_dir": None,
@@ -161,6 +162,7 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("cal", "rows"): "cal_rows",
     ("cal", "cols"): "cal_cols",
     ("cal", "data"): "cal_data",
+    ("cal", "polish_val_data"): "polish_val_data",
     ("cal", "stock_cal"): "stock_cal",
     ("alloc", "recipe"): "recipe",
     ("alloc", "hessians_dir"): "hessians_dir",

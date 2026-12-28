@@ -51,6 +51,7 @@ from .prep import (
     _build_two_level_from_cached_prep,
     _cal_cache_key,
     _hout_cache_valid,
+    _load_cal_rows_only,
     _load_cal_split_rows,
     _measure_hout_diag_with_fallback,
     _resolve_polish_auto_action_compat,
@@ -844,6 +845,24 @@ def run_quant_job(
     def _load_polish_split(
         *, max_rows: int | None = None
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        if (
+            cfg.polish_val_data is not None
+            and Path(cfg.polish_val_data).is_file()
+            and cfg.cal_data
+            and Path(cfg.cal_data).is_file()
+        ):
+            tr_rows = _load_cal_rows_only(
+                Path(cfg.cal_data), max_len=cal_seqlen_eff, max_rows=max_rows, dedup=True
+            )
+            va_rows = _load_cal_rows_only(
+                Path(cfg.polish_val_data), max_len=cal_seqlen_eff, max_rows=None, dedup=True
+            )
+            print(
+                f"[pack-llama] stage5 split: train={len(tr_rows)} "
+                f"disjoint_val={len(va_rows)} ({cfg.polish_val_data})",
+                flush=True,
+            )
+            return tr_rows, va_rows
         if cfg.cal_data and Path(cfg.cal_data).is_file():
             return _load_cal_split_rows(
                 Path(cfg.cal_data), max_len=cal_seqlen_eff, max_rows=max_rows

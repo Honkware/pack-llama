@@ -624,3 +624,431 @@ def load_auto_cal_rows(
         perm = torch.randperm(len(rows), generator=gen).tolist()
         rows = [rows[idx] for idx in perm]
     return rows
+
+
+_DEFAULT_ANCHOR_WEIGHTS: dict[str, float] = {
+    "c4": 0.34,
+    "code": 0.28,
+    "multilingual": 0.16,
+    "technical": 0.12,
+    "wiki": 0.10,
+    "tiny": 0.0,
+}
+
+
+def _resolve_standard_cal_data_dir(cal_data_dir: Path | None = None) -> Path:
+    if cal_data_dir is not None:
+        return Path(cal_data_dir)
+    import exllamav3.conversion.calibration_data as _cd_mod
+
+    return Path(_cd_mod.__file__).resolve().parent / "standard_cal_data"
+
+
+def _chunk_stream_non_overlapping(stream: Sequence[int], seq_len: int) -> list[list[int]]:
+    n = len(stream) // seq_len
+    return [list(stream[i * seq_len : (i + 1) * seq_len]) for i in range(n)]
+
+
+def _dedup_row_lists(rows: Sequence[Sequence[int]]) -> list[list[int]]:
+    seen: set[tuple[int, ...]] = set()
+    out: list[list[int]] = []
+    for r in rows:
+        t = tuple(int(x) for x in r)
+        if t and t not in seen:
+            seen.add(t)
+            out.append(list(t))
+    return out
+
+
+def _normalize_anchor_weights(wiki_cap: float) -> dict[str, float]:
+    w_wiki = min(max(float(wiki_cap), 0.0), 0.50)
+    base = {
+        "c4": _DEFAULT_ANCHOR_WEIGHTS["c4"],
+        "code": _DEFAULT_ANCHOR_WEIGHTS["code"],
+        "multilingual": _DEFAULT_ANCHOR_WEIGHTS["multilingual"],
+        "technical": _DEFAULT_ANCHOR_WEIGHTS["technical"],
+    }
+    rem = max(0.0, 1.0 - w_wiki)
+    base_sum = sum(base.values())
+    weights = {k: (v / base_sum) * rem for k, v in base.items()}
+    weights["wiki"] = w_wiki
+    # Reserve small tiny slice only if non-wiki headroom exists and tiny file is present.
+    tiny_share = min(0.04, weights["c4"] * 0.1)
+    weights["c4"] -= tiny_share
+    weights["tiny"] = tiny_share
+    return weights
+
+
+def load_balanced_anchor_rows(
+    tokenizer: Any,
+    *,
+    n_rows: int,
+    seq_len: int,
+    wiki_cap: float = 0.10,
+    seed: int = 2026,
+    cal_data_dir: Path | None = None,
+) -> tuple[list[list[int]], dict[str, int]]:
+    """Load non-overlapping multi-domain real anchor rows (0% random_data, wiki <= wiki_cap)."""
+    import random
+
+    if n_rows <= 0 or seq_len <= 0:
+        return [], {}
+    data_dir = _resolve_standard_cal_data_dir(cal_data_dir)
+    rng = random.Random(int(seed))
+    weights = _normalize_anchor_weights(wiki_cap)
+
+    pools: dict[str, list[list[int]]] = {}
+    for name in ("c4", "code", "multilingual", "technical", "wiki", "tiny"):
+        fp = data_dir / f"{name}.utf8"
+        if not fp.is_file():
+            pools[name] = []
+            continue
+        text = fp.read_text(encoding="utf-8", errors="replace")
+        toks = _encode_text(tokenizer, text)
+        chunks = _dedup_row_lists(_chunk_stream_non_overlapping(toks, int(seq_len)))
+        rng.shuffle(chunks)
+        pools[name] = chunks
+
+    # Proportional integer quotas capped by available unique chunks; redistribute any shortfall.
+    quotas = {name: int(round(weights[name] * n_rows)) for name in pools}
+    # Ensure total target starts at n_rows (adjust largest available pool).
+    active = [name for name, ch in pools.items() if ch]
+    if not active:
+        return [], {}
+    for name in list(quotas.keys()):
+        quotas[name] = min(quotas[name], len(pools[name]))
+    assigned = sum(quotas.values())
+    if assigned > n_rows:
+        for name in sorted(active, key=lambda k: quotas[k], reverse=True):
+            if assigned <= n_rows:
+                break
+            drop = min(quotas[name], assigned - n_rows)
+            quotas[name] -= drop
+            assigned -= drop
+    while assigned < n_rows:
+        spare = [name for name in active if quotas[name] < len(pools[name])]
+        if not spare:
+            break
+        # Prefer pools with largest weight/quota headroom while respecting wiki_cap ceiling.
+        wiki_max = int(round(min(max(float(wiki_cap), 0.0), 0.50) * n_rows))
+        non_wiki_spare = [name for name in spare if name != "wiki"]
+        cand = non_wiki_spare if non_wiki_spare else [
+            name for name in spare if quotas[name] < wiki_max
+        ]
+        if not cand:
+            break
+        best = max(cand, key=lambda k: (weights[k] / max(1, quotas[k] + 1), len(pools[k]) - quotas[k]))
+        quotas[best] += 1
+        assigned += 1
+
+    counts: dict[str, int] = {}
+    named_selected: list[tuple[str, list[list[int]]]] = []
+    for name in ("c4", "code", "multilingual", "technical", "wiki", "tiny"):
+        take = quotas.get(name, 0)
+        if take > 0:
+            named_selected.append((name, pools[name][:take]))
+            counts[name] = take
+    interleaved, _labels = interleave_stratified_rows(named_selected, seed=seed)
+    return interleaved, counts
+
+
+def interleave_stratified_rows(
+    named_buckets: Sequence[tuple[str, Sequence[Sequence[int]]]],
+    *,
+    seed: int = 2026,
+) -> tuple[list[list[int]], list[str]]:
+    """Deterministically shuffle each bucket and smooth-interleave so any prefix matches full mix."""
+    import random
+
+    rng = random.Random(int(seed))
+    items: list[tuple[str, list[list[int]]]] = []
+    for name, bucket in named_buckets:
+        rows = [list(int(x) for x in r) for r in bucket if len(r) > 0]
+        if rows:
+            rng.shuffle(rows)
+            items.append((str(name), rows))
+    if not items:
+        return [], []
+
+    totals = [len(rows) for _, rows in items]
+    grand_total = sum(totals)
+    cursors = [0] * len(items)
+    credits = [0.0] * len(items)
+
+    out_rows: list[list[int]] = []
+    out_labels: list[str] = []
+    for _ in range(grand_total):
+        best_i = -1
+        best_cred = -1e18
+        for i, total in enumerate(totals):
+            if cursors[i] >= total:
+                continue
+            credits[i] += total / grand_total
+            if credits[i] > best_cred:
+                best_cred = credits[i]
+                best_i = i
+        if best_i < 0:
+            break
+        credits[best_i] -= 1.0
+        name, rows = items[best_i]
+        out_rows.append(rows[cursors[best_i]])
+        out_labels.append(name)
+        cursors[best_i] += 1
+    return out_rows, out_labels
+
+
+def _collect_ngram_set(rows: Sequence[Sequence[int]], ngram_n: int) -> set[tuple[int, ...]]:
+    grams: set[tuple[int, ...]] = set()
+    if ngram_n <= 0:
+        return grams
+    for row in rows:
+        t = tuple(int(x) for x in row)
+        if len(t) < ngram_n:
+            continue
+        for i in range(len(t) - ngram_n + 1):
+            grams.add(t[i : i + ngram_n])
+    return grams
+
+
+def _count_ngram_overlap(
+    ref_grams: set[tuple[int, ...]],
+    rows: Sequence[Sequence[int]],
+    ngram_n: int,
+) -> int:
+    if not ref_grams or ngram_n <= 0:
+        return 0
+    hits = 0
+    for row in rows:
+        t = tuple(int(x) for x in row)
+        if len(t) < ngram_n:
+            continue
+        for i in range(len(t) - ngram_n + 1):
+            if t[i : i + ngram_n] in ref_grams:
+                hits += 1
+    return hits
+
+
+def _filter_disjoint_rows(
+    candidates: Sequence[Sequence[int]],
+    forbidden_grams: set[tuple[int, ...]],
+    forbidden_rows: set[tuple[int, ...]],
+    ngram_n: int,
+) -> list[list[int]]:
+    clean: list[list[int]] = []
+    for row in candidates:
+        t = tuple(int(x) for x in row)
+        if not t or t in forbidden_rows:
+            continue
+        if (
+            forbidden_grams
+            and ngram_n > 0
+            and len(t) >= ngram_n
+            and any(t[i : i + ngram_n] in forbidden_grams for i in range(len(t) - ngram_n + 1))
+        ):
+            continue
+        clean.append(list(t))
+    return clean
+
+
+def verify_cal_disjointness(
+    train_rows: Sequence[Sequence[int]],
+    val_rows: Sequence[Sequence[int]],
+    eval_rows: Sequence[Sequence[int]] = (),
+    *,
+    ngram_n: int = 16,
+    raise_on_overlap: bool = True,
+) -> dict[str, Any]:
+    """Verify zero exact duplicates and zero ngram_n-gram token overlap across train/val/eval."""
+    tr_t = [tuple(int(x) for x in r) for r in train_rows]
+    va_t = [tuple(int(x) for x in r) for r in val_rows]
+    ev_t = [tuple(int(x) for x in r) for r in eval_rows]
+
+    tr_set = set(tr_t)
+    va_set = set(va_t)
+    ev_set = set(ev_t)
+    dup_train = len(tr_t) - len(tr_set)
+    dup_val = len(va_t) - len(va_set)
+    exact_tv = len(tr_set & va_set)
+    exact_te = len(tr_set & ev_set)
+    exact_ve = len(va_set & ev_set)
+
+    tr_grams = _collect_ngram_set(tr_t, ngram_n)
+    tv_hits = _count_ngram_overlap(tr_grams, va_t, ngram_n)
+    te_hits = _count_ngram_overlap(tr_grams, ev_t, ngram_n)
+    va_grams = _collect_ngram_set(va_t, ngram_n) if ev_t else set()
+    ve_hits = _count_ngram_overlap(va_grams, ev_t, ngram_n) if ev_t else 0
+
+    passed = (
+        dup_train == 0
+        and dup_val == 0
+        and exact_tv == 0
+        and exact_te == 0
+        and exact_ve == 0
+        and tv_hits == 0
+        and te_hits == 0
+        and ve_hits == 0
+    )
+    audit = {
+        "unique_train": len(tr_set),
+        "unique_val": len(va_set),
+        "dup_train": dup_train,
+        "dup_val": dup_val,
+        "exact_train_val": exact_tv,
+        "exact_train_eval": exact_te,
+        "exact_val_eval": exact_ve,
+        "train_val_16gram_hits": tv_hits,
+        "train_eval_16gram_hits": te_hits,
+        "val_eval_16gram_hits": ve_hits,
+        "ngram_n": int(ngram_n),
+        "passed": passed,
+    }
+    if raise_on_overlap and not passed:
+        raise ValueError(f"Calibration disjointness audit failed: {audit}")
+    return audit
+
+
+def build_model_adapted_cal_pack(
+    out_train_path: Path | str,
+    out_val_path: Path | str,
+    *,
+    anchor_buckets: Sequence[tuple[str, Sequence[Sequence[int]]]],
+    on_policy_rows: Sequence[Sequence[int]],
+    specialized_rows: Sequence[Sequence[int]] = (),
+    n_train: int = 256,
+    n_val: int = 32,
+    max_cols: int = 4096,
+    anchor_ratio: float = 0.50,
+    specialized_ratio: float = 0.0,
+    pad_token_id: int = 0,
+    seed: int = 2026,
+    eval_rows: Sequence[Sequence[int]] = (),
+    ngram_n: int = 16,
+) -> dict[str, Any]:
+    """Build stratified-interleaved, strictly disjoint train + Stage-5 val calibration safetensors."""
+    import random
+    from collections import Counter
+
+    rng = random.Random(int(seed))
+    ev_rows_t = [tuple(int(x) for x in r[:max_cols]) for r in eval_rows if len(r) > 0]
+    ev_set = set(ev_rows_t)
+    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
+
+    def _prep_pool(raw_rows: Sequence[Sequence[int]]) -> list[list[int]]:
+        trimmed = [list(int(x) for x in r[:max_cols]) for r in raw_rows if len(r) >= 2]
+        dedup = _dedup_row_lists(trimmed)
+        if ev_set or ev_grams:
+            dedup = _filter_disjoint_rows(dedup, ev_grams, ev_set, ngram_n)
+        rng.shuffle(dedup)
+        return dedup
+
+    anchor_pool: list[list[int]] = []
+    for _name, bucket in anchor_buckets:
+        anchor_pool.extend(_prep_pool(bucket))
+    anchor_pool = _dedup_row_lists(anchor_pool)
+    rng.shuffle(anchor_pool)
+    on_policy_pool = _prep_pool(on_policy_rows)
+    specialized_pool = _prep_pool(specialized_rows)
+
+    r_anc = min(max(float(anchor_ratio), 0.0), 1.0)
+    r_spc = min(max(float(specialized_ratio), 0.0), 1.0 - r_anc)
+    r_onp = max(0.0, 1.0 - r_anc - r_spc)
+
+    def _alloc(total: int, avail: dict[str, int]) -> dict[str, int]:
+        want = {
+            "anchor": int(round(total * r_anc)),
+            "on_policy": int(round(total * r_onp)),
+            "specialized": int(round(total * r_spc)),
+        }
+        for k in want:
+            want[k] = min(want[k], avail[k])
+        assigned = sum(want.values())
+        while assigned > total:
+            k_big = max(want.keys(), key=lambda k: want[k])
+            want[k_big] -= 1
+            assigned -= 1
+        while assigned < total:
+            spare = [k for k in want if want[k] < avail[k]]
+            if not spare:
+                break
+            k_pick = max(spare, key=lambda k: avail[k] - want[k])
+            want[k_pick] += 1
+            assigned += 1
+        return want
+
+    # Reserve val slice first so val is strictly disjoint from train even under 16-gram checks.
+    val_q = _alloc(
+        int(n_val),
+        {
+            "anchor": len(anchor_pool) // 2 if n_train > 0 else len(anchor_pool),
+            "on_policy": len(on_policy_pool) // 2 if n_train > 0 else len(on_policy_pool),
+            "specialized": len(specialized_pool) // 2 if n_train > 0 else len(specialized_pool),
+        },
+    )
+    va_anchor = anchor_pool[: val_q["anchor"]]
+    va_onp = on_policy_pool[: val_q["on_policy"]]
+    va_spc = specialized_pool[: val_q["specialized"]]
+
+    val_rows, val_labels = interleave_stratified_rows(
+        [("anchor", va_anchor), ("on_policy", va_onp), ("specialized", va_spc)],
+        seed=seed + 1,
+    )
+    val_set = {tuple(r) for r in val_rows}
+    val_grams = _collect_ngram_set(val_rows, ngram_n)
+
+    tr_anchor_cand = _filter_disjoint_rows(anchor_pool[val_q["anchor"] :], val_grams, val_set, ngram_n)
+    tr_onp_cand = _filter_disjoint_rows(on_policy_pool[val_q["on_policy"] :], val_grams, val_set, ngram_n)
+    tr_spc_cand = _filter_disjoint_rows(specialized_pool[val_q["specialized"] :], val_grams, val_set, ngram_n)
+
+    tr_q = _alloc(
+        int(n_train),
+        {
+            "anchor": len(tr_anchor_cand),
+            "on_policy": len(tr_onp_cand),
+            "specialized": len(tr_spc_cand),
+        },
+    )
+    train_rows, train_labels = interleave_stratified_rows(
+        [
+            ("anchor", tr_anchor_cand[: tr_q["anchor"]]),
+            ("on_policy", tr_onp_cand[: tr_q["on_policy"]]),
+            ("specialized", tr_spc_cand[: tr_q["specialized"]]),
+        ],
+        seed=seed,
+    )
+
+    # Filter out any rare cross-pool exact/16-gram overlap before final write.
+    seen_tr_rows: set[tuple[int, ...]] = set()
+    final_tr_rows: list[list[int]] = []
+    final_tr_labels: list[str] = []
+    for row, lbl in zip(train_rows, train_labels, strict=True):
+        t = tuple(row)
+        if t in seen_tr_rows:
+            continue
+        seen_tr_rows.add(t)
+        final_tr_rows.append(row)
+        final_tr_labels.append(lbl)
+
+    audit = verify_cal_disjointness(
+        final_tr_rows,
+        val_rows,
+        ev_rows_t,
+        ngram_n=ngram_n,
+        raise_on_overlap=True,
+    )
+    write_multiscale_cal(
+        out_train_path, final_tr_rows, pad_token_id=pad_token_id, max_cols=max_cols
+    )
+    write_multiscale_cal(
+        out_val_path, val_rows, pad_token_id=pad_token_id, max_cols=max_cols
+    )
+    return {
+        "out_train": str(out_train_path),
+        "out_val": str(out_val_path),
+        "n_train": len(final_tr_rows),
+        "n_val": len(val_rows),
+        "full_mix": dict(Counter(final_tr_labels)),
+        "prefix_128_mix": dict(Counter(final_tr_labels[:128])),
+        "val_mix": dict(Counter(val_labels)),
+        "disjoint_audit": audit,
+    }
+

@@ -715,14 +715,27 @@ def run_verify(
     }
 
 
-def _load_cal_split_rows(
+def _dedup_token_rows(rows: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Deduplicate exact token rows preserving first-seen order (prevents wrapped train/val leakage)."""
+    seen: set[bytes] = set()
+    unique: list[torch.Tensor] = []
+    for row in rows:
+        key = row.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes()
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def _load_cal_rows_only(
     cal_path: Path,
     *,
     max_len: int = 2048,
     max_rows: int | None = None,
     topo: ModelTopology | None = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Load calibration rows from safetensors respecting input_ids and optional lengths (zero pad leakage)."""
+    dedup: bool = True,
+) -> list[torch.Tensor]:
+    """Load calibration rows from safetensors respecting input_ids and optional lengths (no split)."""
     from safetensors.torch import load_file as _st_load
 
     eff_max_len = max(int(max_len), min_cal_seqlen(topo)) if topo is not None else int(max_len)
@@ -744,6 +757,22 @@ def _load_cal_split_rows(
             ids[i : i + 1, : min(int(ids.shape[1]), eff_max_len)].contiguous()
             for i in range(n_rows)
         ]
+    if dedup:
+        rows = _dedup_token_rows(rows)
+    if max_rows is not None and max_rows > 0 and len(rows) > max_rows:
+        rows = rows[:max_rows]
+    return rows
+
+
+def _load_cal_split_rows(
+    cal_path: Path,
+    *,
+    max_len: int = 2048,
+    max_rows: int | None = None,
+    topo: ModelTopology | None = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Load deduplicated calibration rows respecting input_ids/lengths and split train/val."""
+    rows = _load_cal_rows_only(cal_path, max_len=max_len, max_rows=None, topo=topo, dedup=True)
     n_valid = len(rows)
     g_shuf = torch.Generator(device="cpu").manual_seed(2026)
     perm = torch.randperm(n_valid, generator=g_shuf).tolist()

@@ -122,6 +122,7 @@ def _build_quant_config_from_args(
         "cal_rows": args.cal_rows,
         "cal_cols": args.cal_cols,
         "cal_data": args.cal_data,
+        "polish_val_data": getattr(args, "polish_val_data", None),
         "recipe": getattr(args, "recipe", None),
         "hessians_dir": args.hessians,
         "out_scales": args.out_scales,
@@ -205,6 +206,9 @@ def _build_quant_config_from_args(
         cal_rows=int(resolved["cal_rows"]),
         cal_cols=int(resolved["cal_cols"]),
         cal_data=Path(resolved["cal_data"]) if resolved.get("cal_data") else None,
+        polish_val_data=(
+            Path(resolved["polish_val_data"]) if resolved.get("polish_val_data") else None
+        ),
         stock_cal=bool(resolved["stock_cal"]),
         hessians_dir=Path(resolved["hessians_dir"]) if resolved.get("hessians_dir") else None,
         hessians_one_sided=bool(resolved["one_sided_hout"]),
@@ -677,6 +681,12 @@ def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) 
         dest="cal_data",
         default=None,
         help="Calibration safetensors file (e.g. cal_trace.safetensors)",
+    )
+    p.add_argument(
+        "--polish-val-data",
+        dest="polish_val_data",
+        default=None,
+        help="Optional strictly disjoint safetensors file for Stage-5 polish validation rollback gate",
     )
     p.add_argument(
         "--stock-cal",
