@@ -66,6 +66,7 @@ class QuantJobConfig:
     moe_affinity_eps: float = 0.01
     moe_affinity_rows: int = 262144
     no_swap: bool = False
+    checkpoint_interval: int | None = None
     resume: bool = False
     effort: str = "standard"
     polish_mode: str = "auto"

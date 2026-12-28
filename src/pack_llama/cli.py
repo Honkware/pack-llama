@@ -150,6 +150,11 @@ def _build_quant_config_from_args(
         cli_overrides["polish_ulp_snap"] = False
     if args.no_swap:
         cli_overrides["no_swap"] = True
+    if getattr(args, "checkpoint_interval", None) is not None:
+        if int(args.checkpoint_interval) <= 0:
+            print("FAIL: --checkpoint-interval must be > 0 seconds", file=sys.stderr)
+            return 2
+        cli_overrides["checkpoint_interval"] = int(args.checkpoint_interval)
     if args.resume:
         cli_overrides["resume"] = True
 
@@ -213,6 +218,11 @@ def _build_quant_config_from_args(
         shard_size_mb=int(resolved["shard_size_mb"]),
         moe_affinity_eps=float(resolved["moe_affinity_eps"]),
         no_swap=bool(resolved["no_swap"]),
+        checkpoint_interval=(
+            int(resolved["checkpoint_interval"])
+            if resolved.get("checkpoint_interval") is not None
+            else None
+        ),
         resume=bool(resolved["resume"]),
         effort=str(resolved["effort"]),
         polish_mode=str(resolved["polish_mode"]),
@@ -759,6 +769,14 @@ def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) 
     )
     p.add_argument(
         "--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM"
+    )
+    p.add_argument(
+        "-cpi",
+        "--checkpoint-interval",
+        dest="checkpoint_interval",
+        type=int,
+        default=None,
+        help="Minimum convert.py checkpoint interval in seconds (passed as -cpi)",
     )
     p.add_argument(
         "-r",

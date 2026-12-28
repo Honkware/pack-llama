@@ -116,3 +116,54 @@ def test_topk_cakld_loss_matches_exact_fkl_and_backprops() -> None:
     assert loss_cakld.item() > 0.0
     loss_cakld.backward()
     assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
+
+
+def test_checkpoint_interval_passthrough(tmp_path: Path) -> None:
+    from pack_llama.cli import build_parser
+    from pack_llama.runner import build_convert_argv
+    from pack_llama.specs import ModelTopology
+
+    work = tmp_path / "convert_3.5bpw"
+    work.mkdir()
+    topo = ModelTopology(
+        arch="TestCausalLM",
+        num_layers=2,
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=256,
+        head_dim=16,
+        num_q_heads=4,
+        num_kv_heads=2,
+    )
+
+    cfg_default = QuantJobConfig(
+        in_dir=tmp_path / "in",
+        work_dir=work,
+        out_dir=tmp_path / "out",
+        target_bpw=3.5,
+        devices="0",
+        shard_size_mb=4096,
+    )
+    assert "-cpi" not in build_convert_argv(cfg_default, topo)
+    assert "-cpi" not in _build_resume_convert_argv(cfg_default)
+
+    cfg_cpi = QuantJobConfig(
+        in_dir=tmp_path / "in",
+        work_dir=work,
+        out_dir=tmp_path / "out",
+        target_bpw=3.5,
+        devices="0",
+        shard_size_mb=4096,
+        checkpoint_interval=1800,
+    )
+    conv_argv = build_convert_argv(cfg_cpi, topo)
+    res_argv = _build_resume_convert_argv(cfg_cpi)
+    assert conv_argv[conv_argv.index("-cpi") + 1] == "1800"
+    assert res_argv[res_argv.index("-cpi") + 1] == "1800"
+
+    parser = build_parser()
+    ns = parser.parse_args(
+        ["quant", "-i", str(tmp_path / "in"), "-w", str(work), "-o", str(tmp_path / "out"), "-b", "3.5", "-cpi", "1800"]
+    )
+    assert ns.checkpoint_interval == 1800
+

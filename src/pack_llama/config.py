@@ -102,7 +102,7 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
     ),
     "polish": frozenset({"mode", "norms", "ulp_snap", "huber_delta", "conf_gamma"}),
     "eptp": frozenset({"enabled", "max_tensors"}),
-    "runtime": frozenset({"no_swap", "resume"}),
+    "runtime": frozenset({"no_swap", "resume", "checkpoint_interval"}),
 }
 
 BUILT_IN_DEFAULTS: dict[str, Any] = {
@@ -152,6 +152,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "eptp_enabled": False,
     "eptp_max_tensors": 48,
     "no_swap": False,
+    "checkpoint_interval": None,
     "resume": False,
 }
 
@@ -189,6 +190,7 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("eptp", "enabled"): "eptp_enabled",
     ("eptp", "max_tensors"): "eptp_max_tensors",
     ("runtime", "no_swap"): "no_swap",
+    ("runtime", "checkpoint_interval"): "checkpoint_interval",
     ("runtime", "resume"): "resume",
 }
 
@@ -379,6 +381,11 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
         "runtime": {
             "no_swap": bool(resolved.get("no_swap", False)),
             "resume": bool(resolved.get("resume", False)),
+            **(
+                {"checkpoint_interval": int(resolved["checkpoint_interval"])}
+                if resolved.get("checkpoint_interval") is not None
+                else {}
+            ),
         },
     }
 

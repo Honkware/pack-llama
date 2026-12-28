@@ -653,6 +653,8 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     ]
     if cfg.no_swap:
         argv.append("--no_swap")
+    if cfg.checkpoint_interval is not None and int(cfg.checkpoint_interval) > 0:
+        argv.extend(["-cpi", str(int(cfg.checkpoint_interval))])
     if cfg.resume:
         argv.append("-r")
     if cfg.recipe_path is not None:
@@ -729,6 +731,8 @@ def _build_resume_convert_argv(cfg: QuantJobConfig) -> list[str]:
     ]
     if cfg.no_swap:
         argv.append("--no_swap")
+    if cfg.checkpoint_interval is not None and int(cfg.checkpoint_interval) > 0:
+        argv.extend(["-cpi", str(int(cfg.checkpoint_interval))])
     return argv
 
 
