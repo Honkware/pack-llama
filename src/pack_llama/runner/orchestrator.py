@@ -1092,6 +1092,7 @@ def run_quant_job(
             "eptp_enabled": cfg.enable_eptp,
             "eptp_max_tensors": cfg.eptp_max_tensors,
             "no_swap": cfg.no_swap,
+            "checkpoint_interval": cfg.checkpoint_interval,
             "resume": cfg.resume,
         },
         receipt={
@@ -1119,7 +1120,7 @@ def run_quant_job(
             "pack_llama_run_config": str(run_yaml_path),
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
-            "pack_llama_sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
+            "pack_llama_sinkhorn_fisher": bool(encode_calls.get("sinkhorn_fisher", 0) > 0),
             "pack_llama_eptp_enabled": cfg.enable_eptp,
             "pack_llama_eptp_applied": bool(eptp_result.get("applied", False)),
             "pack_llama_eptp_accepted": len(eptp_result.get("accepted_keys", [])),

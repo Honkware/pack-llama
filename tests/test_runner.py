@@ -2036,3 +2036,35 @@ def test_compile_recipe_routing_chaos_floor_subtraction_and_invariance(tmp_path:
     assert "med_alpha=2.000" in y_d
     # Layer 0 genuinely 5x higher clean quadratic sensitivity gets higher bits than layer 5.
     assert b_d["model.layers.0.mlp.down_proj"] > b_d["model.layers.5.mlp.down_proj"]
+
+
+def test_moe_affinity_hook_patches_convert_model_by_value_import() -> None:
+    from types import SimpleNamespace
+
+    from pack_llama.runner.hooks import install_pack_llama_hooks
+
+    def _orig_aff(*_a: object, **_kw: object) -> list[object]:
+        return []
+
+    def _orig_conv(*_a: object, **_kw: object) -> list[object]:
+        return []
+
+    mock_q = SimpleNamespace()
+    mock_lin = SimpleNamespace()
+    mock_aff = SimpleNamespace(quantize_gate_up=_orig_aff)
+    mock_conv = SimpleNamespace(quantize_affinity_gate_up=_orig_conv)
+
+    with install_pack_llama_hooks(
+        exl3_quant_mod=mock_q,
+        exl3_linear_mod=mock_lin,
+        exl3_moe_aff_mod=mock_aff,
+        exl3_convert_mod=mock_conv,
+        enable_ungated_moe_affinity=True,
+    ):
+        assert mock_aff.quantize_gate_up is not _orig_aff
+        assert mock_conv.quantize_affinity_gate_up is not _orig_conv
+        assert mock_conv.quantize_affinity_gate_up is mock_aff.quantize_gate_up
+
+    assert mock_aff.quantize_gate_up is _orig_aff
+    assert mock_conv.quantize_affinity_gate_up is _orig_conv
+

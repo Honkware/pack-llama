@@ -339,6 +339,7 @@ def install_pack_llama_hooks(
     exl3_quant_mod: Any | None = None,
     exl3_linear_mod: Any | None = None,
     exl3_moe_aff_mod: Any | None = None,
+    exl3_convert_mod: Any | None = None,
     *,
     enable_salience_suh: bool = True,
     enable_slab_out_scales: bool = True,
@@ -360,6 +361,11 @@ def install_pack_llama_hooks(
             from exllamav3.conversion import moe_affinity as exl3_moe_aff_mod  # type: ignore[no-redef]
         except Exception:
             exl3_moe_aff_mod = None
+    if exl3_convert_mod is None:
+        try:
+            from exllamav3.conversion import convert_model as exl3_convert_mod  # type: ignore[no-redef]
+        except Exception:
+            exl3_convert_mod = None
 
     hessian_mod = _optional_import("hessian")
     salience_fn = _fallback_salience_suh
@@ -785,6 +791,8 @@ def install_pack_llama_hooks(
             return [lin for lin in linears if id(lin) not in done]
 
         _patch(exl3_moe_aff_mod, "quantize_gate_up", _pl_quantize_gate_up)
+        if exl3_convert_mod is not None and hasattr(exl3_convert_mod, "quantize_affinity_gate_up"):
+            _patch(exl3_convert_mod, "quantize_affinity_gate_up", _pl_quantize_gate_up)
 
     if (
         enable_hot_first
