@@ -13,6 +13,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+try:
+    import exllamav3_ext as _exllamav3_ext
+except ImportError:
+    _exllamav3_ext = None
+
 
 def resolve_teacher_cache_path(
     out_dir: Path,
@@ -632,6 +637,57 @@ def compute_onq_dynamic_kl(
     return kl_tok.clamp(min=0.0).mean()
 
 
+def build_onq_weights(
+    n_tok: int,
+    onq_frac: float,
+    device: torch.device,
+    *,
+    per_row_len: int | None = None,
+    row_weights: Sequence[float] | None = None,
+) -> torch.Tensor:
+    """Build normalized per-token OnQ weights (onq_frac / |S|) * m_i matching onq_loss_from_hidden.
+
+    When ``per_row_len`` is provided (equal-length bucketed batch), selects the exact same
+    strided suffix subset per row and applies optional ``row_weights`` normalized by their sum.
+    """
+    n_total = max(0, int(n_tok))
+    frac = float(onq_frac)
+    weights = torch.zeros((n_total,), dtype=torch.float32, device=device)
+    if n_total <= 0 or frac <= 0.0:
+        return weights
+
+    if per_row_len is not None and int(per_row_len) > 0 and n_total % int(per_row_len) == 0:
+        row_t = int(per_row_len)
+        n_rows = n_total // row_t
+        n_sel = max(1, min(row_t, int(round(row_t * frac))))
+        if n_sel < row_t:
+            step = max(1, row_t // n_sel)
+            sel_local = torch.arange(row_t - 1, -1, -step, device=device)[:n_sel].flip(0)
+        else:
+            sel_local = torch.arange(row_t, device=device)
+        if row_weights is not None and len(row_weights) == n_rows:
+            rw_vals = [float(v) for v in row_weights]
+            rw_sum = sum(rw_vals)
+            if rw_sum <= 1e-12:
+                return weights
+            for r_i, rw in enumerate(rw_vals):
+                weights[r_i * row_t + sel_local] = (frac * (rw / rw_sum)) / float(sel_local.numel())
+        else:
+            inv_denom = frac / float(max(1, n_rows) * sel_local.numel())
+            for r_i in range(n_rows):
+                weights[r_i * row_t + sel_local] = inv_denom
+        return weights
+
+    n_sel = max(1, min(n_total, int(round(n_total * frac))))
+    if n_sel < n_total:
+        step = max(1, n_total // n_sel)
+        sel_idx = torch.arange(n_total - 1, -1, -step, device=device)[:n_sel].flip(0)
+    else:
+        sel_idx = torch.arange(n_total, device=device)
+    weights[sel_idx] = frac / float(sel_idx.numel())
+    return weights
+
+
 def onq_loss_from_hidden(
     h_student: torch.Tensor,
     h_teacher: torch.Tensor,
@@ -864,8 +920,398 @@ def align_token_weights_for_batch(
     return torch.cat((w, pad), dim=0)
 
 
+def _can_use_hgemm(device: torch.device, ext_mod: Any = None) -> bool:
+    ext = ext_mod if ext_mod is not None else _exllamav3_ext
+    return bool(device.type == "cuda" and ext is not None and hasattr(ext, "hgemm"))
+
+
+def prepare_fp16_with_pow2_scale(
+    x: torch.Tensor,
+    *,
+    threshold: float = 32768.0,
+) -> tuple[torch.Tensor, float]:
+    """Cast tensor to FP16 with exact power-of-2 scaling when absmax exceeds threshold."""
+    if x.numel() == 0:
+        return x.to(torch.float16), 1.0
+    absmax = float(x.detach().abs().max().item())
+    if not math.isfinite(absmax) or absmax <= float(threshold):
+        return (x if x.dtype == torch.float16 else x.to(torch.float16)), 1.0
+    scale = 2.0 ** math.ceil(math.log2(absmax / float(threshold)))
+    scaled = (x.detach().float() / scale).to(torch.float16)
+    return scaled, float(scale)
+
+
+def _tc_matmul_fp32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    b_transposed: bool = False,
+    a_f16_pre: torch.Tensor | None = None,
+    a_t_f16_pre: torch.Tensor | None = None,
+    a_scale: float = 1.0,
+    out_buf: torch.Tensor | None = None,
+    ext_mod: Any = None,
+) -> torch.Tensor:
+    """Compute a @ b (or a @ b.T) returning FP32 using hgemm FP16->FP32 TC with graceful fallback."""
+    ext = ext_mod if ext_mod is not None else _exllamav3_ext
+    if _can_use_hgemm(a.device, ext_mod=ext) and b.dtype == torch.float16:
+        if a_f16_pre is not None:
+            a_f16 = a_f16_pre
+            scale = float(a_scale)
+        else:
+            a_f16, scale = prepare_fp16_with_pow2_scale(a)
+        m_dim = int(a_f16.shape[0])
+        if b_transposed:
+            n_dim = int(b.shape[0])
+            if b.is_contiguous():
+                # Zero-copy wc: (a @ b.T)^T = b @ a.T -> [N, M] FP32.
+                a_t = (
+                    a_t_f16_pre
+                    if (a_t_f16_pre is not None and a_t_f16_pre.is_contiguous())
+                    else a_f16.T.contiguous()
+                )
+                out_nm = (
+                    out_buf[: n_dim * m_dim].view(n_dim, m_dim)
+                    if (out_buf is not None and out_buf.numel() >= n_dim * m_dim)
+                    else torch.empty((n_dim, m_dim), dtype=torch.float32, device=a.device)
+                )
+                ext.hgemm(b, a_t, out_nm)
+                out = out_nm.T
+            else:
+                b_c = b.T.contiguous()
+                out = (
+                    out_buf[: m_dim * n_dim].view(m_dim, n_dim)
+                    if (out_buf is not None and out_buf.numel() >= m_dim * n_dim)
+                    else torch.empty((m_dim, n_dim), dtype=torch.float32, device=a.device)
+                )
+                ext.hgemm(a_f16.contiguous(), b_c, out)
+        else:
+            n_dim = int(b.shape[1])
+            b_c = b if b.is_contiguous() else b.contiguous()
+            out = (
+                out_buf[: m_dim * n_dim].view(m_dim, n_dim)
+                if (out_buf is not None and out_buf.numel() >= m_dim * n_dim)
+                else torch.empty((m_dim, n_dim), dtype=torch.float32, device=a.device)
+            )
+            ext.hgemm(a_f16.contiguous(), b_c, out)
+        if scale != 1.0:
+            out = out * scale
+        return out
+
+    if a.is_cuda and b.dtype in (torch.bfloat16, torch.float16):
+        # Avoid per-chunk FP32 weight casts by running TC matmul directly in weight dtype.
+        if b.dtype == torch.float16:
+            if a_f16_pre is not None:
+                a_tc = a_f16_pre
+                scale = float(a_scale)
+            else:
+                a_tc, scale = prepare_fp16_with_pow2_scale(a)
+        else:
+            a_tc = a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16)
+            scale = 1.0
+        res = (a_tc @ (b.T if b_transposed else b)).to(torch.float32)
+        if scale != 1.0:
+            res = res * scale
+        return res
+
+    a32 = a if a.dtype == torch.float32 else a.to(torch.float32)
+    b32 = b if b.dtype == torch.float32 else b.to(torch.float32)
+    return a32 @ (b32.T if b_transposed else b32)
+
+
+def run_unified_chunked_skewed_fkl(
+    h_student: torch.Tensor,
+    h_teacher: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    token_weights: torch.Tensor | None = None,
+    alpha: float = 0.1,
+    temperature: float = 1.0,
+    chunk_size: int = 2048,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    huber_delta: float = 0.0,
+    conf_gamma: float = 0.0,
+    off_scale: float = 1.0,
+    onq_weights: torch.Tensor | None = None,
+    need_grad: bool = True,
+    return_per_token: bool = False,
+    triton_pass2_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+    | None = None,
+    ext_mod: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Unified 2-pass vocab-chunked skewed forward KL using hgemm TC, Triton Pass-2, and fused OnQ.
+
+    Supports both training (need_grad=True) and eval (return_per_token=True, need_grad=False)
+    with zero per-chunk FP32 weight casts when lm_head_weight is FP16/BF16 on CUDA.
+    """
+    d_model = int(h_student.shape[-1])
+    hs = h_student.detach().reshape(-1, d_model)
+    ht = h_teacher.detach().reshape(-1, d_model)
+    if hs.shape != ht.shape:
+        raise ValueError(f"h_student shape {tuple(hs.shape)} != h_teacher shape {tuple(ht.shape)}")
+
+    w = lm_head_weight.detach().to(device=hs.device)
+    if w.ndim != 2:
+        raise ValueError(f"lm_head_weight must be 2D, got shape {tuple(w.shape)}")
+    if w.shape[1] == d_model:
+        transposed = False
+    elif w.shape[0] == d_model:
+        transposed = True
+    else:
+        raise ValueError(
+            f"lm_head_weight shape {tuple(w.shape)} incompatible with hidden dim {d_model}"
+        )
+
+    n_tok = int(hs.shape[0])
+    vocab = int(w.shape[1] if transposed else w.shape[0])
+    if n_tok == 0:
+        empty_tok = torch.empty((0,), dtype=torch.float32, device=hs.device)
+        zero_loss = torch.zeros((), dtype=torch.float32, device=hs.device)
+        zero_grad = (
+            torch.zeros((0, d_model), dtype=torch.float32, device=hs.device) if need_grad else None
+        )
+        return (empty_tok if return_per_token else zero_loss), zero_grad
+
+    inv_t = 1.0 / max(float(temperature), 1e-6)
+    out_mult = float(output_multiplier)
+    softcap = float(final_logit_softcapping)
+    h_delta = float(huber_delta)
+    c_gamma = max(0.0, float(conf_gamma))
+    a = max(0.0, min(1.0 - 1e-7, float(alpha)))
+    csize = max(1, int(chunk_size))
+    eps = 1e-12
+    base_jac = out_mult * inv_t
+    eff_off_scale = float(off_scale)
+
+    use_hgemm = _can_use_hgemm(hs.device, ext_mod=ext_mod) and w.dtype == torch.float16
+    use_tc_w = bool(hs.is_cuda and w.dtype in (torch.bfloat16, torch.float16))
+    hs_f16: torch.Tensor | None = None
+    ht_f16: torch.Tensor | None = None
+    hs_t_f16: torch.Tensor | None = None
+    ht_t_f16: torch.Tensor | None = None
+    hs_scale = 1.0
+    ht_scale = 1.0
+    if use_hgemm or (use_tc_w and w.dtype == torch.float16):
+        hs_f16, hs_scale = prepare_fp16_with_pow2_scale(hs)
+        ht_f16, ht_scale = prepare_fp16_with_pow2_scale(ht)
+        if use_hgemm and not transposed:
+            hs_t_f16 = hs_f16.T.contiguous()
+            ht_t_f16 = ht_f16.T.contiguous()
+
+    logits_s_buf: torch.Tensor | None = None
+    logits_t_buf: torch.Tensor | None = None
+    if use_hgemm:
+        buf_numel = n_tok * min(csize, vocab)
+        logits_s_buf = torch.empty((buf_numel,), dtype=torch.float32, device=hs.device)
+        logits_t_buf = torch.empty((buf_numel,), dtype=torch.float32, device=hs.device)
+
+    def _chunk_logits(
+        h_mat: torch.Tensor,
+        wc: torch.Tensor,
+        *,
+        h_f16_pre: torch.Tensor | None,
+        h_t_f16_pre: torch.Tensor | None,
+        h_scale: float,
+        want_jac: bool,
+        out_buf: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        z_raw = (
+            _tc_matmul_fp32(
+                h_mat,
+                wc,
+                b_transposed=True,
+                a_f16_pre=h_f16_pre,
+                a_t_f16_pre=h_t_f16_pre,
+                a_scale=h_scale,
+                out_buf=out_buf,
+                ext_mod=ext_mod,
+            )
+            * out_mult
+        )
+        if softcap > 0.0:
+            t_val = torch.tanh(z_raw / softcap)
+            jac = (out_mult * inv_t) * (1.0 - t_val * t_val) if want_jac else None
+            return (softcap * t_val) * inv_t, jac
+        return z_raw * inv_t, None
+
+    # Pass 1: exact streaming log-sum-exp (and teacher max logit for confidence weighting).
+    lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+    lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+    max_lt = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+    for c0 in range(0, vocab, csize):
+        c1 = min(vocab, c0 + csize)
+        wc = w[:, c0:c1].T if transposed else w[c0:c1]
+        if transposed and use_hgemm and not wc.is_contiguous():
+            wc = wc.contiguous()
+        ls_c, _ = _chunk_logits(
+            hs,
+            wc,
+            h_f16_pre=hs_f16,
+            h_t_f16_pre=hs_t_f16,
+            h_scale=hs_scale,
+            want_jac=False,
+            out_buf=logits_s_buf,
+        )
+        lt_c, _ = _chunk_logits(
+            ht,
+            wc,
+            h_f16_pre=ht_f16,
+            h_t_f16_pre=ht_t_f16,
+            h_scale=ht_scale,
+            want_jac=False,
+            out_buf=logits_t_buf,
+        )
+        lse_s = torch.logaddexp(lse_s, torch.logsumexp(ls_c, dim=-1))
+        lse_t = torch.logaddexp(lse_t, torch.logsumexp(lt_c, dim=-1))
+        if c_gamma > 0.0:
+            max_lt = torch.maximum(max_lt, lt_c.amax(dim=-1))
+
+    if c_gamma > 0.0:
+        max_p = torch.exp((max_lt - lse_t).clamp(max=0.0))
+        c_tok = 1.0 + c_gamma * max_p
+    else:
+        c_tok = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
+
+    # Pass 2: exact per-token skewed FKL + optional softcap-Jacobian-weighted d(D_t)/dh_t.
+    d_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
+    w_dot_q = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device) if need_grad else None
+    qw_acc = (
+        torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device) if need_grad else None
+    )
+    qrw_acc = (
+        torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device) if need_grad else None
+    )
+    pass2_f16_safe = bool(
+        use_hgemm
+        and abs(base_jac) <= 100.0
+        and a <= 0.99
+        and os.environ.get("PACK_LLAMA_STAGE5_PASS2_FP32") != "1"
+    )
+    triton_out_dt = torch.float16 if pass2_f16_safe else torch.float32
+
+    for c0 in range(0, vocab, csize):
+        c1 = min(vocab, c0 + csize)
+        wc = w[:, c0:c1].T if transposed else w[c0:c1]
+        if transposed and use_hgemm and not wc.is_contiguous():
+            wc = wc.contiguous()
+        ls_c, jac_s = _chunk_logits(
+            hs,
+            wc,
+            h_f16_pre=hs_f16,
+            h_t_f16_pre=hs_t_f16,
+            h_scale=hs_scale,
+            want_jac=need_grad,
+            out_buf=logits_s_buf,
+        )
+        lt_c, _ = _chunk_logits(
+            ht,
+            wc,
+            h_f16_pre=ht_f16,
+            h_t_f16_pre=ht_t_f16,
+            h_scale=ht_scale,
+            want_jac=False,
+            out_buf=logits_t_buf,
+        )
+        if need_grad and w_dot_q is not None and qw_acc is not None and qrw_acc is not None:
+            if hs.is_cuda and triton_pass2_fn is not None:
+                qj, qjr, d_c, wdq_c = triton_pass2_fn(
+                    ls_c,
+                    lt_c,
+                    lse_s,
+                    lse_t,
+                    jac_s,
+                    a,
+                    base_jac,
+                    eps,
+                    out_dtype=triton_out_dt,
+                )
+                d_tok = d_tok + d_c
+                w_dot_q = w_dot_q + wdq_c
+                qw_acc = qw_acc + _tc_matmul_fp32(
+                    qj,
+                    wc,
+                    b_transposed=False,
+                    a_f16_pre=qj if qj.dtype == torch.float16 else None,
+                    a_scale=1.0,
+                    ext_mod=ext_mod,
+                )
+                qrw_acc = qrw_acc + _tc_matmul_fp32(
+                    qjr,
+                    wc,
+                    b_transposed=False,
+                    a_f16_pre=qjr if qjr.dtype == torch.float16 else None,
+                    a_scale=1.0,
+                    ext_mod=ext_mod,
+                )
+            else:
+                log_q = ls_c - lse_s.unsqueeze(-1)
+                log_p = lt_c - lse_t.unsqueeze(-1)
+                q = torch.exp(log_q)
+                p = torch.exp(log_p)
+                qj = q * jac_s if jac_s is not None else q * base_jac
+                if a > 0.0:
+                    mix = (a * p + (1.0 - a) * q).clamp(min=eps)
+                    d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
+                    r = (1.0 - a) * (p / mix)
+                    w_dot_q = w_dot_q + (r * q).sum(dim=-1)
+                    qjr = qj * r
+                else:
+                    d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
+                    w_dot_q = w_dot_q + p.sum(dim=-1)
+                    qjr = p * jac_s if jac_s is not None else p * base_jac
+                qw_acc = qw_acc + _tc_matmul_fp32(qj, wc, b_transposed=False, ext_mod=ext_mod)
+                qrw_acc = qrw_acc + _tc_matmul_fp32(qjr, wc, b_transposed=False, ext_mod=ext_mod)
+        else:
+            log_q = ls_c - lse_s.unsqueeze(-1)
+            log_p = lt_c - lse_t.unsqueeze(-1)
+            p = torch.exp(log_p)
+            if a > 0.0:
+                q = torch.exp(log_q)
+                mix = (a * p + (1.0 - a) * q).clamp(min=eps)
+                d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
+            else:
+                d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
+
+    d_tok_pos = d_tok.clamp(min=0.0)
+    if return_per_token:
+        return d_tok_pos, None
+
+    if token_weights is not None:
+        wt = token_weights.to(device=hs.device, dtype=torch.float32).reshape(-1)
+        off_denom = float(wt.sum().item())
+        w_tok = wt * c_tok
+    else:
+        off_denom = float(max(1, n_tok))
+        w_tok = c_tok
+
+    if off_denom > 1e-12 and eff_off_scale != 0.0:
+        if h_delta > 0.0:
+            loss_tok = (
+                (eff_off_scale / off_denom) * w_tok * h_delta * torch.log1p(d_tok_pos / h_delta)
+            )
+            tok_mult = (eff_off_scale / off_denom) * (w_tok / (1.0 + d_tok_pos / h_delta))
+        else:
+            loss_tok = (eff_off_scale / off_denom) * w_tok * d_tok_pos
+            tok_mult = (eff_off_scale / off_denom) * w_tok
+    else:
+        loss_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
+        tok_mult = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
+
+    if onq_weights is not None:
+        onq_w = onq_weights.to(device=hs.device, dtype=torch.float32).reshape(-1)
+        loss_tok = loss_tok + onq_w * d_tok_pos
+        tok_mult = tok_mult + onq_w
+
+    total_loss = loss_tok.sum()
+    if not need_grad or w_dot_q is None or qw_acc is None or qrw_acc is None:
+        return total_loss, None
+    grad_h = tok_mult.unsqueeze(-1) * (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc)
+    return total_loss, grad_h
+
+
 class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
-    """Exact 2-pass vocab-chunked skewed forward KL with per-token weighting."""
+    """Exact 2-pass vocab-chunked skewed forward KL with per-token weighting and optional fused OnQ."""
 
     @staticmethod
     def forward(
@@ -873,7 +1319,7 @@ class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
         h_student: torch.Tensor,
         h_teacher: torch.Tensor,
         lm_head_weight: torch.Tensor,
-        token_weights: torch.Tensor,
+        token_weights: torch.Tensor | None,
         alpha: float = 0.1,
         temperature: float = 1.0,
         chunk_size: int = 2048,
@@ -881,107 +1327,53 @@ class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
         final_logit_softcapping: float = 0.0,
         huber_delta: float = 0.0,
         conf_gamma: float = 0.0,
+        onq_frac: float = 0.0,
+        onq_weights: torch.Tensor | None = None,
+        triton_pass2_fn: Any = None,
     ) -> torch.Tensor:
         orig_shape = h_student.shape
-        d_model = orig_shape[-1]
-        hs = h_student.detach().reshape(-1, d_model).to(torch.float32)
-        ht = h_teacher.detach().reshape(-1, d_model).to(torch.float32)
-        w = lm_head_weight.detach().to(device=hs.device)
-        transposed = w.shape[1] != d_model
-        n_tok = hs.shape[0]
-        vocab = w.shape[1] if transposed else w.shape[0]
-        csize = max(1, int(chunk_size))
-        a = max(0.0, min(1.0, float(alpha)))
-        inv_t = 1.0 / max(1e-6, float(temperature))
-        out_mult = float(output_multiplier)
-        softcap = float(final_logit_softcapping)
-        h_delta = float(huber_delta)
-        c_gamma = max(0.0, float(conf_gamma))
-        eps = 1e-12
+        d_model = int(orig_shape[-1])
+        n_tok = int(h_student.numel() // max(1, d_model))
+        wt = (
+            align_token_weights_for_batch(token_weights, n_tok, h_student.device)
+            if token_weights is not None
+            else None
+        )
+        eff_onq_frac = max(0.0, min(1.0, float(onq_frac)))
+        eff_onq_w: torch.Tensor | None = onq_weights
+        if eff_onq_w is None and eff_onq_frac > 0.0:
+            eff_onq_w = build_onq_weights(n_tok, eff_onq_frac, h_student.device)
+        off_scale = (1.0 - eff_onq_frac) if eff_onq_frac > 0.0 else 1.0
 
-        wt = align_token_weights_for_batch(token_weights, n_tok, hs.device)
-        if wt is None:
-            wt = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
-
-        def _chunk_logits(
-            h_mat: torch.Tensor, wc: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            z_raw = (h_mat @ wc.T) * out_mult
-            if softcap > 0.0:
-                th = torch.tanh(z_raw / softcap)
-                return (softcap * th) * inv_t, (1.0 - th * th) * (out_mult * inv_t)
-            return z_raw * inv_t, None
-
-        lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        max_lt = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        for c0 in range(0, vocab, csize):
-            c1 = min(vocab, c0 + csize)
-            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
-            ls_c, _ = _chunk_logits(hs, wc)
-            lt_c, _ = _chunk_logits(ht, wc)
-            lse_s = torch.logaddexp(lse_s, torch.logsumexp(ls_c, dim=-1))
-            lse_t = torch.logaddexp(lse_t, torch.logsumexp(lt_c, dim=-1))
-            if c_gamma > 0.0:
-                max_lt = torch.maximum(max_lt, lt_c.amax(dim=-1))
-
-        if c_gamma > 0.0:
-            max_p = torch.exp((max_lt - lse_t).clamp(max=0.0))
-            c_tok = 1.0 + c_gamma * max_p
-        else:
-            c_tok = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
-
-        d_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
-        w_dot_q = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
-        qw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
-        qrw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
-        base_jac = out_mult * inv_t
-
-        for c0 in range(0, vocab, csize):
-            c1 = min(vocab, c0 + csize)
-            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
-            ls_c, jac_s = _chunk_logits(hs, wc)
-            lt_c, _ = _chunk_logits(ht, wc)
-            log_q = ls_c - lse_s.unsqueeze(-1)
-            log_p = lt_c - lse_t.unsqueeze(-1)
-            q = torch.exp(log_q)
-            p = torch.exp(log_p)
-            qj = q * jac_s if jac_s is not None else q * base_jac
-            if a > 0.0:
-                mix = (a * p + (1.0 - a) * q).clamp(min=eps)
-                d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
-                r = (1.0 - a) * (p / mix)
-                w_dot_q = w_dot_q + (r * q).sum(dim=-1)
-                qw_acc = qw_acc + qj @ wc
-                qrw_acc = qrw_acc + (qj * r) @ wc
-            else:
-                d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
-                w_dot_q = w_dot_q + p.sum(dim=-1)
-                qw_acc = qw_acc + qj @ wc
-                pj = p * jac_s if jac_s is not None else p * base_jac
-                qrw_acc = qrw_acc + pj @ wc
-
-        d_tok_pos = d_tok.clamp(min=0.0)
-        if h_delta > 0.0:
-            loss_tok = wt * c_tok * h_delta * torch.log1p(d_tok_pos / h_delta)
-            tok_mult = wt * c_tok / (1.0 + d_tok_pos / h_delta)
-        else:
-            loss_tok = wt * c_tok * d_tok_pos
-            tok_mult = wt * c_tok
-
-        denom = float(wt.sum().item())
-        if denom <= 1e-12:
-            ctx.save_for_backward(torch.zeros(orig_shape, dtype=h_student.dtype, device=hs.device))
-            return hs.new_zeros(())
-        grad_h = (tok_mult.unsqueeze(-1) * (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc)) / denom
+        loss, grad_h = run_unified_chunked_skewed_fkl(
+            h_student,
+            h_teacher,
+            lm_head_weight,
+            token_weights=wt,
+            alpha=alpha,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            output_multiplier=output_multiplier,
+            final_logit_softcapping=final_logit_softcapping,
+            huber_delta=huber_delta,
+            conf_gamma=conf_gamma,
+            off_scale=off_scale,
+            onq_weights=eff_onq_w,
+            need_grad=True,
+            triton_pass2_fn=triton_pass2_fn,
+        )
+        assert grad_h is not None
         ctx.save_for_backward(grad_h.reshape(orig_shape).to(h_student.dtype))
-        return loss_tok.sum() / denom
+        return loss
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):
         (grad_h,) = ctx.saved_tensors
         return (
             grad_h * grad_out.to(grad_h.dtype),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -999,7 +1391,7 @@ def weighted_chunked_skewed_fkl(
     h_student: torch.Tensor,
     h_teacher: torch.Tensor,
     lm_head_weight: torch.Tensor,
-    token_weights: torch.Tensor,
+    token_weights: torch.Tensor | None,
     alpha: float = 0.1,
     temperature: float = 1.0,
     chunk_size: int = 2048,
@@ -1008,8 +1400,12 @@ def weighted_chunked_skewed_fkl(
     final_logit_softcapping: float = 0.0,
     huber_delta: float = 0.0,
     conf_gamma: float = 0.0,
+    onq_frac: float = 0.0,
+    onq_weights: torch.Tensor | None = None,
+    triton_pass2_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+    | None = None,
 ) -> torch.Tensor:
-    """Exact 2-pass vocab-chunked skewed FKL weighted by per-token non-negative weights."""
+    """Exact 2-pass vocab-chunked skewed FKL weighted by per-token weights with optional fused OnQ."""
     return _WeightedChunkedSkewedFKLFn.apply(
         h_student,
         h_teacher,
@@ -1022,4 +1418,7 @@ def weighted_chunked_skewed_fkl(
         final_logit_softcapping,
         huber_delta,
         conf_gamma,
+        onq_frac,
+        onq_weights,
+        triton_pass2_fn,
     )

@@ -313,31 +313,32 @@ def refit_scales_kronecker_fp16(
         else zero_v.detach().to(device=device, dtype=torch.bool).reshape(out_dim)
     )
 
-    def _project_fp16(
-        u_vec: torch.Tensor, v_vec: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        u_c = u_vec.clone()
-        v_c = v_vec.clone()
-        if su_cap is not None:
-            u_c = torch.clamp(u_c, min=-su_cap, max=su_cap)
-        if zv_mask is not None:
-            v_c = torch.where(zv_mask, torch.zeros_like(v_c), v_c)
+    def _project_u_fp16(u_vec: torch.Tensor) -> torch.Tensor:
+        u_c = u_vec if su_cap is None else torch.clamp(u_vec, min=-su_cap, max=su_cap)
         u16 = u_c.to(torch.float16)
-        v16 = v_c.to(torch.float16)
         if su_cap is not None:
             over = u16.abs().to(work_dtype) > su_cap
             if bool(over.any()):
                 clipped = torch.sign(u_c[over]) * (su_cap[over] * 0.999)
                 u16[over] = clipped.to(torch.float16)
+        return u16
+
+    def _project_v_fp16(v_vec: torch.Tensor) -> torch.Tensor:
+        v_c = torch.where(zv_mask, torch.zeros_like(v_vec), v_vec) if zv_mask is not None else v_vec
+        v16 = v_c.to(torch.float16)
         if zv_mask is not None:
             v16[zv_mask] = 0.0
-        return u16, v16
+        return v16
 
-    best_su16, best_sv16 = _project_fp16(
-        su.detach().to(device=device, dtype=work_dtype).reshape(in_dim),
-        sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim),
-    )
+    best_su16 = _project_u_fp16(su.detach().to(device=device, dtype=work_dtype).reshape(in_dim))
+    best_sv16 = _project_v_fp16(sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim))
     hw = hin_w @ w_w
+    if hout_w is None:
+        den_loss = float((w_w * hw).sum(dtype=torch.float64).item())
+    elif hout_w.ndim == 1:
+        den_loss = float(((w_w * hw) * hout_w.unsqueeze(0)).sum(dtype=torch.float64).item())
+    else:
+        den_loss = float((hw * (w_w @ hout_w)).sum(dtype=torch.float64).item())
     init_loss = _kronecker_loss(
         w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype)
     )
@@ -378,11 +379,11 @@ def refit_scales_kronecker_fp16(
         except RuntimeError:
             su_next = cur_su
         del a_u, rhs_u
-        if su_cap is not None:
-            su_next = torch.clamp(su_next, min=-su_cap, max=su_cap)
-        cur_su = su_next
+        # Snap su to FP16 right after Step A so Step B optimizes sv for the stored FP16 su.
+        cand_su16 = _project_u_fp16(su_next)
+        cur_su = cand_su16.to(work_dtype)
 
-        # Step B: exact closed-form sv update given cur_su.
+        # Step B: exact closed-form sv update given FP16-snapped cur_su.
         c_mat = cur_su.unsqueeze(1) * q_w
         hc = hin_w @ c_mat
         if hout_w is not None and hout_w.ndim == 2:
@@ -403,6 +404,16 @@ def refit_scales_kronecker_fp16(
                 del l_v, info_v
             except RuntimeError:
                 sv_next = cur_sv
+            if zv_mask is not None:
+                sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
+            cand_sv16 = _project_v_fp16(sv_next)
+            v_w = cand_sv16.to(work_dtype)
+            cand_loss = (
+                float((v_w * (a_v @ v_w)).sum(dtype=torch.float64).item())
+                - ridge_v * float((v_w * v_w).sum(dtype=torch.float64).item())
+                - 2.0 * float((v_w * rhs_v).sum(dtype=torch.float64).item())
+                + den_loss
+            )
             del a_v, rhs_v
             sv_ulp_cand = None
         else:
@@ -417,22 +428,31 @@ def refit_scales_kronecker_fp16(
             )
             if sv_ulp_cand is not None and zv_mask is not None:
                 sv_ulp_cand = torch.where(zv_mask, torch.zeros_like(sv_ulp_cand), sv_ulp_cand)
+            if zv_mask is not None:
+                sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
+            cand_sv16 = _project_v_fp16(sv_next)
 
-        if zv_mask is not None:
-            sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
+            # Exact O(N) 1D quadratic loss identity reusing den_v, num_v, den_loss.
+            num_v64 = num_v.to(torch.float64)
+            den_v64 = den_v.to(torch.float64)
+            ho64 = hout_w.to(torch.float64) if hout_w is not None else None
+
+            v64 = cand_sv16.to(torch.float64)
+            quad = v64 * v64 * den_v64 - 2.0 * v64 * num_v64
+            if ho64 is not None:
+                quad = quad * ho64
+            cand_loss = float(quad.sum().item()) + den_loss
+            if sv_ulp_cand is not None:
+                vu64 = sv_ulp_cand.to(torch.float64)
+                quad_u = vu64 * vu64 * den_v64 - 2.0 * vu64 * num_v64
+                if ho64 is not None:
+                    quad_u = quad_u * ho64
+                ulp_loss = float(quad_u.sum().item()) + den_loss
+                if ulp_loss < cand_loss:
+                    cand_sv16 = sv_ulp_cand
+                    cand_loss = ulp_loss
+
         cur_sv = sv_next
-
-        cand_su16, cand_sv16 = _project_fp16(cur_su, cur_sv)
-        cand_loss = _kronecker_loss(
-            w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), cand_sv16.to(work_dtype)
-        )
-        if sv_ulp_cand is not None:
-            ulp_loss = _kronecker_loss(
-                w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), sv_ulp_cand.to(work_dtype)
-            )
-            if ulp_loss < cand_loss:
-                cand_sv16 = sv_ulp_cand
-                cand_loss = ulp_loss
         del c_mat, hc
         if cand_loss <= best_loss:
             best_loss = cand_loss
@@ -442,12 +462,6 @@ def refit_scales_kronecker_fp16(
             cur_sv = best_sv16.to(work_dtype)
 
     if return_losses:
-        if hout_w is None:
-            den_loss = float((w_w * hw).sum().item())
-        elif hout_w.ndim == 1:
-            den_loss = float(((w_w * hw) * hout_w.unsqueeze(0)).sum().item())
-        else:
-            den_loss = float((hw * (w_w @ hout_w)).sum().item())
         return best_su16, best_sv16, float(init_loss), float(best_loss), float(den_loss)
     return best_su16, best_sv16
 
@@ -493,32 +507,35 @@ def refit_scales_kronecker_batch_fp16(
         .abs()
     )
 
-    def _project_fp16_b(
-        u_vec: torch.Tensor, v_vec: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _project_u_fp16_b(u_vec: torch.Tensor) -> torch.Tensor:
         u_c = u_vec if su_cap is None else torch.clamp(u_vec, min=-su_cap, max=su_cap)
         u16 = u_c.to(torch.float16)
-        v16 = v_vec.to(torch.float16)
         if su_cap is not None:
             over = u16.abs().to(work_dtype) > su_cap
             if bool(over.any()):
                 clipped = (torch.sign(u_c) * (su_cap * 0.999)).to(torch.float16)
                 u16 = torch.where(over, clipped, u16)
-        return u16, v16
+        return u16
 
     def _batch_loss(u_w: torch.Tensor, v_w: torch.Tensor) -> torch.Tensor:
         e = (u_w.unsqueeze(2) * q_b) * v_w.unsqueeze(1) - w_b
         he = torch.matmul(h_b, e)
-        return ((e * he) * ho_b.unsqueeze(1)).sum(dim=(1, 2))
+        return ((e * he) * ho_b.unsqueeze(1)).sum(dim=(1, 2), dtype=torch.float64)
 
-    best_su16, best_sv16 = _project_fp16_b(
-        su_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, in_dim),
-        sv_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, out_dim),
+    best_su16 = _project_u_fp16_b(
+        su_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, in_dim)
+    )
+    best_sv16 = (
+        sv_batch.detach()
+        .to(device=device, dtype=work_dtype)
+        .reshape(bsz, out_dim)
+        .to(torch.float16)
     )
     hw_b = torch.matmul(h_b, w_b)
-    den_loss_b = ((w_b * hw_b) * ho_b.unsqueeze(1)).sum(dim=(1, 2))
+    den_loss_b = ((w_b * hw_b) * ho_b.unsqueeze(1)).sum(dim=(1, 2), dtype=torch.float64)
     init_loss_b = _batch_loss(best_su16.to(work_dtype), best_sv16.to(work_dtype))
     best_loss_b = init_loss_b.clone()
+    ho_b64 = ho_b.to(torch.float64)
 
     cur_su = best_su16.to(work_dtype)
     cur_sv = best_sv16.to(work_dtype)
@@ -547,9 +564,9 @@ def refit_scales_kronecker_batch_fp16(
                 except RuntimeError:
                     su_next[bi] = cur_su[bi]
         del l_u, info_u, a_u, rhs_u
-        if su_cap is not None:
-            su_next = torch.clamp(su_next, min=-su_cap, max=su_cap)
-        cur_su = su_next
+        # Snap su to FP16 right after Step A so Step B optimizes sv for stored FP16 su.
+        cand_su16 = _project_u_fp16_b(su_next)
+        cur_su = cand_su16.to(work_dtype)
 
         # Step B: exact decoupled closed-form sv update + FP16 ULP snap.
         c_mat = cur_su.unsqueeze(2) * q_b
@@ -563,11 +580,18 @@ def refit_scales_kronecker_batch_fp16(
             else None
         )
         cur_sv = sv_next
+        cand_sv16 = sv_next.to(torch.float16)
 
-        cand_su16, cand_sv16 = _project_fp16_b(cur_su, cur_sv)
-        cand_loss = _batch_loss(cand_su16.to(work_dtype), cand_sv16.to(work_dtype))
+        # Exact O(N) 1D quadratic loss identity reusing den_v, num_v, den_loss_b.
+        num_v64 = num_v.to(torch.float64)
+        den_v64 = den_v.to(torch.float64)
+        v64 = cand_sv16.to(torch.float64)
+        cand_loss = ((v64 * v64 * den_v64 - 2.0 * v64 * num_v64) * ho_b64).sum(dim=1) + den_loss_b
         if sv_ulp_cand is not None:
-            ulp_loss = _batch_loss(cand_su16.to(work_dtype), sv_ulp_cand.to(work_dtype))
+            vu64 = sv_ulp_cand.to(torch.float64)
+            ulp_loss = ((vu64 * vu64 * den_v64 - 2.0 * vu64 * num_v64) * ho_b64).sum(
+                dim=1
+            ) + den_loss_b
             use_ulp = ulp_loss < cand_loss
             cand_sv16 = torch.where(use_ulp.unsqueeze(1), sv_ulp_cand, cand_sv16)
             cand_loss = torch.where(use_ulp, ulp_loss, cand_loss)
@@ -581,9 +605,7 @@ def refit_scales_kronecker_batch_fp16(
         cur_sv = torch.where(improved.unsqueeze(1), best_sv16.to(work_dtype), cur_sv)
 
     # Single host sync for all B loss triples.
-    packed_losses = (
-        torch.stack((init_loss_b, best_loss_b, den_loss_b), dim=0).to(torch.float64).tolist()
-    )
+    packed_losses = torch.stack((init_loss_b, best_loss_b, den_loss_b), dim=0).tolist()
     return (
         best_su16,
         best_sv16,

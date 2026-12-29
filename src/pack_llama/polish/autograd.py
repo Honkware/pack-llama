@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
 import warnings
 from collections.abc import Iterable
 from typing import Any
@@ -11,16 +13,23 @@ import torch
 
 from ..contract import VALID_EXL3_BITS
 from ..specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
+from .stream import (
+    _can_use_hgemm,
+    prepare_fp16_with_pow2_scale,
+    run_unified_chunked_skewed_fkl,
+)
 from .triton_kernels import _HAS_TRITON, triton_skewed_fkl_chunk_pass2
 
 try:
     import exllamav3_ext
 
     _HAS_EXLLAMAV3_EXT = hasattr(exllamav3_ext, "reconstruct_had_slice")
+    _HAS_HGEMM = hasattr(exllamav3_ext, "hgemm")
     _HAS_HGEMM_RECON = hasattr(exllamav3_ext, "hgemm_recon")
 except ImportError:
     exllamav3_ext = None
     _HAS_EXLLAMAV3_EXT = False
+    _HAS_HGEMM = False
     _HAS_HGEMM_RECON = False
 
 
@@ -343,7 +352,9 @@ def exl3_svh_linear(
 
 _EXT_SCRATCH_FWD: dict[tuple[int, int], torch.Tensor] = {}
 _EXT_SCRATCH_BWD: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_EXT_SCRATCH_BWD_WORK: dict[tuple[int, int, int, int, int], dict[str, torch.Tensor]] = {}
 _CUDA_BF16_OK: bool | None = None
+_L2_CACHE_BYTES: dict[int, int] = {}
 
 
 def _cuda_bf16_supported() -> bool:
@@ -351,6 +362,64 @@ def _cuda_bf16_supported() -> bool:
     if _CUDA_BF16_OK is None:
         _CUDA_BF16_OK = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
     return _CUDA_BF16_OK
+
+
+def compute_l2_slice_cols(
+    k_dim: int,
+    *,
+    l2_cache_bytes: int | None = None,
+    device: torch.device | None = None,
+    max_slice_cols: int = 2048,
+    l2_fraction: float = 0.77,
+) -> int:
+    """Compute L2-cache-aware column slice width aligned to 128 for FP16 [K, slice_cols] weights.
+
+    Respects the PACK_LLAMA_SLICE_COLS environment variable override when set.
+    With l2_fraction=0.77, keeps K=6656 at 2048 and K=19968 at 768 (A100 40 MB),
+    896 (H100 50 MB), and 2048 (B200 126 MB).
+    """
+    env_raw = os.environ.get("PACK_LLAMA_SLICE_COLS", "").strip()
+    if env_raw:
+        try:
+            env_val = int(env_raw)
+            if env_val > 0:
+                return max(128, (env_val // 128) * 128)
+        except ValueError:
+            pass
+
+    l2_bytes = 0 if l2_cache_bytes is None else int(l2_cache_bytes)
+    if (
+        l2_cache_bytes is None
+        and torch.cuda.is_available()
+        and (device is None or device.type == "cuda")
+    ):
+        dev_idx = (
+            device.index
+            if (device is not None and device.index is not None)
+            else torch.cuda.current_device()
+        )
+        cached = _L2_CACHE_BYTES.get(dev_idx)
+        if cached is None:
+            props = torch.cuda.get_device_properties(dev_idx)
+            cached = int(getattr(props, "L2_cache_size", 0) or 0)
+            _L2_CACHE_BYTES[dev_idx] = cached
+        l2_bytes = cached
+
+    if l2_bytes <= 0:
+        return max(128, (int(max_slice_cols) // 128) * 128)
+    budget = int(l2_bytes * float(l2_fraction))
+    raw_cols = (budget // (2 * max(1, int(k_dim)))) // 128 * 128
+    return max(128, min(int(max_slice_cols), int(raw_cols)))
+
+
+def _resolve_bilateral_slice_cols(slice_cols: int, k_dim: int, device: torch.device) -> int:
+    env_raw = os.environ.get("PACK_LLAMA_SLICE_COLS", "").strip()
+    if env_raw:
+        return compute_l2_slice_cols(k_dim, device=device)
+    l2_cols = compute_l2_slice_cols(k_dim, device=device)
+    if slice_cols <= 0:
+        return l2_cols
+    return min(int(slice_cols), l2_cols)
 
 
 def _get_fwd_w_buf(device: torch.device, numel: int) -> torch.Tensor:
@@ -376,13 +445,43 @@ def _get_bwd_scratch(
     return entry
 
 
+def _get_bwd_work_bufs(
+    device: torch.device,
+    tile_r: int,
+    k_dim: int,
+    max_slice: int,
+) -> dict[str, torch.Tensor]:
+    """Pre-allocated reusable FP16/FP32 scratch buffers for EXL3BilateralAutograd backward."""
+    dev_idx = device.index if device.index is not None else 0
+    tid = threading.get_ident()
+    stream_id = (
+        int(torch.cuda.current_stream(device).cuda_stream)
+        if device.type == "cuda" and torch.cuda.is_available()
+        else 0
+    )
+    key = (dev_idx, tid, stream_id, int(k_dim), int(max_slice))
+    bufs = _EXT_SCRATCH_BWD_WORK.get(key)
+    if bufs is None or bufs["u_f32"].device != device:
+        bufs = {}
+        _EXT_SCRATCH_BWD_WORK[key] = bufs
+    need_u = int(tile_r) * int(max_slice)
+    need_gx = int(tile_r) * int(k_dim)
+    if "u_f32" not in bufs or bufs["u_f32"].numel() < need_u:
+        bufs["u_f32"] = torch.empty((need_u,), dtype=torch.float32, device=device)
+    if "gx_f32" not in bufs or bufs["gx_f32"].numel() < need_gx:
+        bufs["gx_f32"] = torch.empty((need_gx,), dtype=torch.float32, device=device)
+    if "dy_f16" not in bufs or bufs["dy_f16"].numel() < need_u:
+        bufs["dy_f16"] = torch.empty((need_u,), dtype=torch.float16, device=device)
+    return bufs
+
+
 class EXL3BilateralAutograd(torch.autograd.Function):
     """Native compressed-EXL3 forward/backward with trainable suh, svh, and optional bias.
 
     Forward uses the fused FP16 reconstruct_had_slice + hgemm_recon path (no INT8 prefill
     noise, no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
-    Backward performs a single reconstruct_had_slice(ones_k, ones_n) per column slice with
-    a reused scratch buffer and BF16 Tensor Core matmuls (FP32 accumulation) when supported.
+    Backward performs a single reconstruct_had_slice(ones_k, ones_n) per L2-sized column slice
+    with reused scratch buffers and FP16->FP32 hgemm Tensor Cores (zero w_had.to(bf16) copy).
     Falls back cleanly to pure-PyTorch FWHT on CPU.
     """
 
@@ -411,6 +510,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         if svh.ndim != 1 or svh.shape[0] != n_dim:
             raise ValueError(f"svh must be 1D of length {n_dim}, got {tuple(svh.shape)}")
 
+        eff_slice_cols = _resolve_bilateral_slice_cols(slice_cols, k_dim, x.device)
         suh_f16 = suh.detach().contiguous().half()
         svh_f16 = svh.detach().contiguous().half()
         eff_k_bits = (
@@ -432,9 +532,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             # no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
             x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
             y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
-            w_buf = _get_fwd_w_buf(x.device, k_dim * min(slice_cols, n_dim))
-            for n_offset in range(0, n_dim, slice_cols):
-                n_slice = min(slice_cols, n_dim - n_offset)
+            w_buf = _get_fwd_w_buf(x.device, k_dim * min(eff_slice_cols, n_dim))
+            for n_offset in range(0, n_dim, eff_slice_cols):
+                n_slice = min(eff_slice_cols, n_dim - n_offset)
                 w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
                 svh_slice = svh_f16[n_offset : n_offset + n_slice].contiguous()
                 exllamav3_ext.reconstruct_had_slice(
@@ -473,7 +573,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         # Keep frozen w_or_trellis outside save_for_backward so inference-mode EXL3 trellis buffers work.
         ctx.save_for_backward(x, suh_f16, svh_f16, u_saved)
         ctx.w_or_trellis = w_or_trellis
-        ctx.slice_cols = slice_cols
+        ctx.slice_cols = eff_slice_cols
         ctx.k_bits = eff_k_bits
         ctx.mcg = mcg
         ctx.mul1 = mul1
@@ -518,12 +618,23 @@ class EXL3BilateralAutograd(torch.autograd.Function):
 
         if ctx.use_ext:
             max_slice = min(slice_cols, n_dim)
+            n_rows_total = int(dy_flat.shape[0])
+            tile_r = min(2048, max(1, n_rows_total))
             ones_k, ones_buf, w_buf = _get_bwd_scratch(x.device, k_dim, max_slice)
+            work_bufs = _get_bwd_work_bufs(x.device, tile_r, k_dim, max_slice)
             k_scale_bwd = suh_f16 if fuse_suh_bwd else ones_k
-            use_bf16 = _cuda_bf16_supported()
-            x_s_bf = x_s.to(torch.bfloat16) if (use_bf16 and x_s is not None) else None
-            if use_bf16:
-                x_s = None
+            use_hgemm = _can_use_hgemm(x.device, ext_mod=exllamav3_ext)
+            x_s_f16: torch.Tensor | None = None
+            x_scale = 1.0
+            if x_s is not None and (use_hgemm or _cuda_bf16_supported()):
+                x_s_f16, x_scale = prepare_fp16_with_pow2_scale(x_s)
+            use_transposed_gx = bool(use_hgemm and need_gx and n_rows_total < k_dim)
+            gx_s_t = (
+                torch.zeros((k_dim, n_rows_total), dtype=torch.float32, device=x.device)
+                if use_transposed_gx
+                else None
+            )
+
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 ones_n = ones_buf[:n_slice]
@@ -539,27 +650,59 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     int(n_offset),
                 )
                 dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
-                if use_bf16:
-                    w_had_bf = w_had.to(torch.bfloat16)
-                    if need_svh and dsvh is not None and x_s_bf is not None:
+                if use_hgemm:
+                    # FP16->FP32 Tensor Core hgemm directly on w_had (zero w_had.to(bf16) copy).
+                    if need_svh and dsvh is not None and x_s_f16 is not None:
                         dsvh_acc = torch.zeros((n_slice,), dtype=torch.float32, device=x.device)
-                        n_rows_x = x_s_bf.shape[0]
-                        for r0 in range(0, n_rows_x, 2048):
-                            r1 = min(r0 + 2048, n_rows_x)
-                            u_tile = (x_s_bf[r0:r1] @ w_had_bf).float()
+                        n_rows_x = int(x_s_f16.shape[0])
+                        for r0 in range(0, n_rows_x, tile_r):
+                            r1 = min(r0 + tile_r, n_rows_x)
+                            r_len = r1 - r0
+                            u_tile = work_bufs["u_f32"][: r_len * n_slice].view(r_len, n_slice)
+                            exllamav3_ext.hgemm(x_s_f16[r0:r1], w_had, u_tile)
+                            if x_scale != 1.0:
+                                u_tile.mul_(x_scale)
                             dsvh_acc.add_((dy_slice[r0:r1] * u_tile).sum(dim=0))
                         dsvh[n_offset : n_offset + n_slice] = dsvh_acc
-                        del dsvh_acc
                     if need_gx and gx_s is not None and svh32 is not None:
-                        dy_s_bf = (dy_slice * svh32[n_offset : n_offset + n_slice]).to(
-                            torch.bfloat16
-                        )
-                        n_rows = dy_s_bf.shape[0]
-                        for r0 in range(0, n_rows, 2048):
-                            r1 = min(r0 + 2048, n_rows)
-                            gx_s[r0:r1].add_((dy_s_bf[r0:r1] @ w_had_bf.T).float())
-                        del dy_s_bf
-                    del w_had_bf
+                        dy_s_all = dy_slice * svh32[n_offset : n_offset + n_slice]
+                        dy_s_f16_all, dy_scale = prepare_fp16_with_pow2_scale(dy_s_all)
+                        if use_transposed_gx and gx_s_t is not None:
+                            for r0 in range(0, n_rows_total, tile_r):
+                                r1 = min(r0 + tile_r, n_rows_total)
+                                r_len = r1 - r0
+                                dy_t = work_bufs["dy_f16"][: n_slice * r_len].view(n_slice, r_len)
+                                dy_t.copy_(dy_s_f16_all[r0:r1].T)
+                                gx_t_tile = work_bufs["gx_f32"][: k_dim * r_len].view(k_dim, r_len)
+                                exllamav3_ext.hgemm(w_had, dy_t, gx_t_tile)
+                                gx_s_t[:, r0:r1].add_(gx_t_tile, alpha=dy_scale)
+                        else:
+                            w_had_t = w_had.T.contiguous()
+                            for r0 in range(0, n_rows_total, tile_r):
+                                r1 = min(r0 + tile_r, n_rows_total)
+                                r_len = r1 - r0
+                                gx_tile = work_bufs["gx_f32"][: r_len * k_dim].view(r_len, k_dim)
+                                exllamav3_ext.hgemm(dy_s_f16_all[r0:r1], w_had_t, gx_tile)
+                                gx_s[r0:r1].add_(gx_tile, alpha=dy_scale)
+                elif _cuda_bf16_supported():
+                    # Fallback when hgemm is absent: use w_had directly in FP16 (no w_had.to(bf16)).
+                    if need_svh and dsvh is not None and x_s_f16 is not None:
+                        dsvh_acc = torch.zeros((n_slice,), dtype=torch.float32, device=x.device)
+                        n_rows_x = int(x_s_f16.shape[0])
+                        for r0 in range(0, n_rows_x, tile_r):
+                            r1 = min(r0 + tile_r, n_rows_x)
+                            u_tile = (x_s_f16[r0:r1] @ w_had).float()
+                            if x_scale != 1.0:
+                                u_tile.mul_(x_scale)
+                            dsvh_acc.add_((dy_slice[r0:r1] * u_tile).sum(dim=0))
+                        dsvh[n_offset : n_offset + n_slice] = dsvh_acc
+                    if need_gx and gx_s is not None and svh32 is not None:
+                        dy_s_all = dy_slice * svh32[n_offset : n_offset + n_slice]
+                        dy_s_f16_all, dy_scale = prepare_fp16_with_pow2_scale(dy_s_all)
+                        for r0 in range(0, n_rows_total, tile_r):
+                            r1 = min(r0 + tile_r, n_rows_total)
+                            gx_tile = (dy_s_f16_all[r0:r1] @ w_had.T).float()
+                            gx_s[r0:r1].add_(gx_tile, alpha=dy_scale)
                 else:
                     w_had32 = w_had.to(torch.float32)
                     if need_svh and dsvh is not None and x_s is not None:
@@ -569,6 +712,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     if need_gx and gx_s is not None and svh32 is not None:
                         dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
                         gx_s.add_(dy_s @ w_had32.T)
+
+            if use_transposed_gx and gx_s_t is not None:
+                gx_s = gx_s_t.T.contiguous()
         else:
             u_flat = u_saved.reshape(-1, n_dim) if need_svh else None
             for n_offset in range(0, n_dim, slice_cols):
@@ -637,124 +783,25 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         conf_gamma: float = 0.0,
     ) -> torch.Tensor:
         orig_shape = h_student.shape
-        d_model = orig_shape[-1]
-        hs = h_student.detach().to(torch.float32).reshape(-1, d_model)
-        ht = h_teacher.detach().to(torch.float32).reshape(-1, d_model)
-        if hs.shape != ht.shape:
-            raise ValueError(
-                f"h_student shape {tuple(hs.shape)} != h_teacher shape {tuple(ht.shape)}"
-            )
-
-        w = lm_head_weight.detach().to(device=hs.device)
-        if w.ndim != 2:
-            raise ValueError(f"lm_head_weight must be 2D, got shape {tuple(w.shape)}")
-        # Support standard nn.Linear [V, D] as well as [D, V] when V != D.
-        if w.shape[1] == d_model:
-            transposed = False
-        elif w.shape[0] == d_model:
-            transposed = True
-        else:
-            raise ValueError(
-                f"lm_head_weight shape {tuple(w.shape)} incompatible with hidden dim {d_model}"
-            )
-
-        n_tok = hs.shape[0]
-        vocab = w.shape[1] if transposed else w.shape[0]
-        inv_t = 1.0 / max(temperature, 1e-6)
-        out_mult = float(output_multiplier)
-        softcap = float(final_logit_softcapping)
-        h_delta = float(huber_delta)
-        c_gamma = float(conf_gamma)
-        a = max(0.0, min(1.0 - 1e-7, float(alpha)))
-        csize = max(1, int(chunk_size))
-        eps = 1e-12
-
-        def _chunk_logits(
-            h_mat: torch.Tensor, wc: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            z = (h_mat @ wc.T) * out_mult
-            if softcap > 0.0:
-                t = torch.tanh(z / softcap)
-                return (softcap * t) * inv_t, (out_mult * inv_t) * (1.0 - t * t)
-            return z * inv_t, None
-
-        # Pass 1: exact streaming log-sum-exp (and teacher max logit for confidence weighting).
-        lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        max_lt = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
-        for c0 in range(0, vocab, csize):
-            c1 = min(vocab, c0 + csize)
-            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)  # [C, D]
-            ls_c, _ = _chunk_logits(hs, wc)
-            lt_c, _ = _chunk_logits(ht, wc)
-            lse_s = torch.logaddexp(lse_s, torch.logsumexp(ls_c, dim=-1))
-            lse_t = torch.logaddexp(lse_t, torch.logsumexp(lt_c, dim=-1))
-            if c_gamma > 0.0:
-                max_lt = torch.maximum(max_lt, lt_c.max(dim=-1).values)
-
-        if c_gamma > 0.0:
-            max_p = torch.exp((max_lt - lse_t).clamp(max=0.0))
-            c_tok = 1.0 + c_gamma * max_p
-        else:
-            c_tok = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
-
-        # Pass 2: exact per-token skewed FKL + softcap-Jacobian-weighted d(D_t)/dh_t in a single pass.
-        # For z_j = softcap * tanh(out_mult * (h @ w_j) / softcap) / T,
-        # dz_j/dh = jac_j * w_j where jac_j = (out_mult / T) * (1 - tanh^2(z_raw / softcap)).
-        # dD_t/ds_j = q_j * (w_dot_q_t - r_j), so
-        # dD_t/dh = w_dot_q_t * ((q * jac_s) @ W) - (q * r * jac_s) @ W.
-        d_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
-        w_dot_q = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
-        qw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
-        qrw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
-        base_jac = out_mult * inv_t
-
-        for c0 in range(0, vocab, csize):
-            c1 = min(vocab, c0 + csize)
-            wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)  # [C, D]
-            ls_c, jac_s = _chunk_logits(hs, wc)
-            lt_c, _ = _chunk_logits(ht, wc)
-            if hs.is_cuda and _HAS_TRITON:
-                qj, qjr, d_c, wdq_c = triton_skewed_fkl_chunk_pass2(
-                    ls_c, lt_c, lse_s, lse_t, jac_s, a, base_jac, eps
-                )
-                d_tok = d_tok + d_c
-                w_dot_q = w_dot_q + wdq_c
-                qw_acc = qw_acc + qj @ wc
-                qrw_acc = qrw_acc + qjr @ wc
-            else:
-                log_q = ls_c - lse_s.unsqueeze(-1)
-                log_p = lt_c - lse_t.unsqueeze(-1)
-                q = torch.exp(log_q)
-                p = torch.exp(log_p)
-                qj = q * jac_s if jac_s is not None else q * base_jac
-
-                if a > 0.0:
-                    mix = (a * p + (1.0 - a) * q).clamp(min=eps)
-                    d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
-                    r = (1.0 - a) * (p / mix)
-                    w_dot_q = w_dot_q + (r * q).sum(dim=-1)
-                    qw_acc = qw_acc + qj @ wc
-                    qrw_acc = qrw_acc + (qj * r) @ wc
-                else:
-                    d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
-                    w_dot_q = w_dot_q + p.sum(dim=-1)
-                    qw_acc = qw_acc + qj @ wc
-                    pj = p * jac_s if jac_s is not None else p * base_jac
-                    qrw_acc = qrw_acc + pj @ wc
-
-        d_tok_pos = d_tok.clamp(min=0.0)
-        if h_delta > 0.0:
-            loss_tok = c_tok * h_delta * torch.log1p(d_tok_pos / h_delta)
-            tok_mult = c_tok / (1.0 + d_tok_pos / h_delta)
-        else:
-            loss_tok = c_tok * d_tok_pos
-            tok_mult = c_tok
-
-        denom = float(max(1, n_tok))
-        grad_h = (tok_mult.unsqueeze(-1) * (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc)) / denom
+        loss, grad_h = run_unified_chunked_skewed_fkl(
+            h_student,
+            h_teacher,
+            lm_head_weight,
+            token_weights=None,
+            alpha=alpha,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            output_multiplier=output_multiplier,
+            final_logit_softcapping=final_logit_softcapping,
+            huber_delta=huber_delta,
+            conf_gamma=conf_gamma,
+            need_grad=True,
+            triton_pass2_fn=triton_skewed_fkl_chunk_pass2 if _HAS_TRITON else None,
+            ext_mod=exllamav3_ext,
+        )
+        assert grad_h is not None
         ctx.save_for_backward(grad_h.reshape(orig_shape).to(h_student.dtype))
-        return loss_tok.sum() / denom
+        return loss
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):

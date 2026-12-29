@@ -147,6 +147,7 @@ def test_opt_a_diagonal_lout_fastpath_bit_exact(k: int, n: int, diag_mode: str) 
         quant_mod=qmod_ref,
         ribbon_width=8,
         use_diag_fastpath=False,
+        use_2d_push=False,
     )
     wq_stock, enc_stock = _reference_stock_ldlq_2hess(
         W, L_in, L_out, _make_mock_quant_mod(discrete=True)

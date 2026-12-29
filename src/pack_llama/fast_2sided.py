@@ -17,11 +17,13 @@ Eliminates the primary algorithmic and I/O bottlenecks in stock EXL3 two-sided L
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
 import threading
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -70,9 +72,13 @@ if _HAS_TRITON:
             vals = vals * si[:, None] * sj[None, :]
         # Write upper tile
         tl.store(out_ptr + ii * n64 + jj, vals, mask=valid_tri)
-        # Mirror strict upper triangle to lower tile
+        # Mirror strict upper triangle to lower tile (transposed for coalesced writes)
         valid_mirror = mask_i[:, None] & mask_j[None, :] & (ii < jj)
-        tl.store(out_ptr + jj * n64 + ii, vals, mask=valid_mirror)
+        tl.store(
+            out_ptr + offs_j[:, None].to(tl.int64) * n64 + offs_i[None, :].to(tl.int64),
+            tl.trans(vals),
+            mask=tl.trans(valid_mirror),
+        )
 
     @triton.jit
     def _pack_tril_kernel(
@@ -513,9 +519,12 @@ def _antidiag_scatter_de(
     E4 = E_rib.view(tiles_k, 16, tiles_n, 16)
     qw_out = qw_tmp_buf[:T]
     torch.index_select(qw_c, 1, perm_i, out=qw_out.view(T, 256))
-    Q4[a, :, c, :] = qw_out
+    Q4[a, :, c, :] = qw_out if Q4.dtype == qw_out.dtype else qw_out.to(Q4.dtype)
     encoded[a, c] = qi_c
-    torch.sub(W4[a, :, c, :], qw_out, out=dE_view)
+    w_ac = W4[a, :, c, :]
+    if w_ac.dtype != qw_out.dtype:
+        w_ac = w_ac.to(qw_out.dtype)
+    torch.sub(w_ac, qw_out, out=dE_view)
     E4[a, :, c, :] = dE_view
     return dE_view
 
@@ -573,6 +582,368 @@ def _ldlq_1sided_diag_lout(
     return weight_q, encoded
 
 
+def _cuda_free_bytes(device: Any = None) -> int:
+    """Return free CUDA bytes on `device`, or 0 when CUDA is unavailable."""
+    try:
+        if not torch.cuda.is_available():
+            return 0
+        dev = (
+            torch.device("cuda", torch.cuda.current_device())
+            if device is None
+            else torch.device(device)
+        )
+        if dev.type != "cuda":
+            return 0
+        free, _total = torch.cuda.mem_get_info(dev)
+        return int(free)
+    except Exception:
+        return 0
+
+
+_GPU_STATE_HEADROOM_BYTES = 24 * (1 << 30)
+
+
+def _should_keep_state_on_gpu(
+    state_bytes: int,
+    device: Any = None,
+    *,
+    headroom_bytes: int = _GPU_STATE_HEADROOM_BYTES,
+) -> bool:
+    """Return True when calibration `state` fits on GPU with >= 24 GiB headroom."""
+    if os.environ.get("PACK_LLAMA_NO_GPU_STATE") == "1":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    free = _cuda_free_bytes(device)
+    return free > int(state_bytes) + int(headroom_bytes)
+
+
+class _PinnedStateSlabPool:
+    """Single contiguous pinned CPU fallback pool handing out non-overlapping row views."""
+
+    def __init__(self, *, pin_memory: bool = True) -> None:
+        self._pin_memory = bool(pin_memory)
+        self._slots: dict[int, torch.Tensor] = {}
+        self._slab: torch.Tensor | None = None
+        self._offset: int = 0
+        self.pinned_allocs: int = 0
+        self.reused_hits: int = 0
+
+    def _alloc_slab(self, nbytes: int) -> torch.Tensor:
+        use_pin = self._pin_memory and torch.cuda.is_available()
+        try:
+            slab = torch.empty((max(1, nbytes),), dtype=torch.uint8, pin_memory=use_pin)
+        except Exception:
+            slab = torch.empty((max(1, nbytes),), dtype=torch.uint8)
+        self.pinned_allocs += 1
+        return slab
+
+    def reserve_for_state(self, total_bytes: int) -> None:
+        """Pre-allocate a single contiguous pinned slab for `total_bytes`."""
+        need = max(1, int(total_bytes))
+        if self._slab is None or self._slab.numel() < need:
+            self._slab = self._alloc_slab(need)
+            self._offset = 0
+            self._slots.clear()
+
+    def copy_to_cpu(self, rs: torch.Tensor, slot_key: int | None = None) -> torch.Tensor:
+        """Copy `rs` into a contiguous pinned CPU slot view (reusing existing slot when compatible)."""
+        shape = tuple(int(d) for d in rs.shape)
+        dtype = rs.dtype
+        nbytes = rs.numel() * rs.element_size()
+        if slot_key is not None and slot_key in self._slots:
+            existing = self._slots[slot_key]
+            if existing.shape == shape and existing.dtype == dtype and existing.is_contiguous():
+                existing.copy_(rs)
+                self.reused_hits += 1
+                return existing
+
+        if self._slab is not None and self._offset + nbytes <= self._slab.numel():
+            # Align offset to 256 bytes for DMA cleanliness.
+            aligned = (self._offset + 255) & ~255
+            if aligned + nbytes <= self._slab.numel():
+                raw = self._slab[aligned : aligned + nbytes]
+                view = raw.view(dtype).view(shape)
+                self._offset = aligned + nbytes
+                view.copy_(rs)
+                if slot_key is not None:
+                    self._slots[slot_key] = view
+                return view
+
+        use_pin = self._pin_memory and torch.cuda.is_available()
+        try:
+            buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=use_pin)
+        except Exception:
+            buf = torch.empty(shape, dtype=dtype, device="cpu")
+        self.pinned_allocs += 1
+        buf.copy_(rs)
+        if slot_key is not None:
+            self._slots[slot_key] = buf
+        return buf
+
+    def clear(self) -> None:
+        self._slots.clear()
+        self._slab = None
+        self._offset = 0
+
+
+def _quantize_tiles_into(
+    tiles: torch.Tensor,
+    quant_args: dict[str, Any],
+    quant_w_buf: torch.Tensor,
+    quant_i_buf: torch.Tensor,
+    quant_mod: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize tiles reusing pre-allocated `quant_w_buf`/`quant_i_buf` when single-GPU ext is ready."""
+    t_cnt = int(tiles.shape[0])
+    devices = quant_args.get("devices")
+    ext = getattr(quant_mod, "ext", None)
+    if (
+        ext is not None
+        and tiles.is_cuda
+        and tiles.shape[1] == 256
+        and tiles.dtype == torch.float32
+        and isinstance(devices, (list, tuple))
+        and len(devices) == 1
+        and hasattr(ext, "quantize_tiles")
+        and hasattr(quant_mod, "get_temp_buffers")
+        and hasattr(quant_mod, "quant_codebook")
+        and hasattr(quant_mod, "frac_k")
+        and quant_w_buf.shape[0] >= t_cnt
+        and quant_i_buf.shape[0] >= t_cnt
+    ):
+        tiles_c = tiles.contiguous()
+        qw_v = quant_w_buf[:t_cnt]
+        qi_v = quant_i_buf[:t_cnt]
+        fk = quant_mod.frac_k(quant_args["K"])
+        if (
+            fk is not None
+            and hasattr(ext, "quantize_tiles_frac")
+            and hasattr(quant_mod, "get_temp_buffers_frac")
+        ):
+            ka, mask = fk
+            temp_costs, temp_edges = quant_mod.get_temp_buffers_frac(tiles_c.device, ka)
+            ext.quantize_tiles_frac(tiles_c, qw_v, qi_v, temp_costs, temp_edges, ka, mask)
+            return qw_v, qi_v
+        k_val = quant_args["K"]
+        mcg, mul1 = quant_mod.quant_codebook(quant_args)
+        cb = 2 if mul1 else (1 if mcg else 0)
+        temp_costs, temp_edges = quant_mod.get_temp_buffers(tiles_c.device, k_val, 256, cb)
+        ext.quantize_tiles(tiles_c, qw_v, qi_v, temp_costs, temp_edges, k_val, mcg, mul1)
+        return qw_v, qi_v
+    return quant_mod.quantize_tiles_multigpu(tiles, quant_args)
+
+
+def _ldlq_2hess_2d_push(
+    weight: torch.Tensor,
+    Lk: torch.Tensor,
+    Ln: torch.Tensor,
+    quant_args: dict[str, Any],
+    pb: Any,
+    *,
+    quant_mod: Any,
+    super_tile_b: int = 16,
+    allow_transpose: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact 2D super-tile `B x B` anti-diagonal `S = A + C` push 2-sided LDLQ.
+
+    Eliminates staircase zero-padding and overwrites (`~2x` fewer outer GEMM FLOPs),
+    transposes automatically when `K > N` to keep `G_rib` smaller and `F_ext` reading `Ln`,
+    and stores error residuals only inside a compact ring/super-tile buffer instead of full `(K, N)`.
+    Expects `Lk` and `Ln` diagonals already filled with `1.0`.
+    """
+    device = Lk.device
+    orig_k, orig_n = weight.shape
+    transposed = bool(allow_transpose and orig_k > orig_n)
+    if transposed:
+        work_w = weight.T.contiguous()
+        work_lk = Ln
+        work_ln = Lk
+    else:
+        work_w = weight
+        work_lk = Lk
+        work_ln = Ln
+
+    size_k, size_n = work_w.shape
+    tiles_k, tiles_n = size_k // 16, size_n // 16
+    B = max(1, min(int(super_tile_b), tiles_k, tiles_n))
+    nA = (tiles_k + B - 1) // B
+    nC = (tiles_n + B - 1) // B
+
+    perm_base = quant_mod.tensor_core_perm(device).contiguous()
+    if transposed:
+        perm = (((perm_base & 15) << 4) | (perm_base >> 4)).contiguous()
+        perm_i = torch.argsort(perm).contiguous()
+    else:
+        perm = perm_base
+        perm_i = quant_mod.tensor_core_perm_i(device).contiguous()
+
+    G = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+    F_ext = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+    weight_q = torch.zeros_like(work_w)
+    encoded = torch.zeros((tiles_k, tiles_n, 256), dtype=torch.short, device=device)
+
+    W4 = work_w.view(tiles_k, 16, tiles_n, 16)
+    Q4 = weight_q.view(tiles_k, 16, tiles_n, 16)
+    F4 = F_ext.view(tiles_k, 16, tiles_n, 16)
+
+    # Compact per-anti-diagonal super-tile ring buffers instead of full (size_k, size_n) E_rib.
+    t_s_max = min(nA, nC)
+    G_rib_all = torch.zeros((t_s_max, B, B, 16, 16), dtype=torch.float32, device=device)
+    E_loc_all = torch.zeros((t_s_max, B, B, 16, 16), dtype=torch.float32, device=device)
+
+    # Banded intra-super-tile blocks for vectorized bmm feedback/updates.
+    Lk_band = torch.zeros((tiles_k, B, 16, 16), dtype=torch.float32, device=device)
+    Ln_band = torch.zeros((tiles_n, B, 16, 16), dtype=torch.float32, device=device)
+    Lk4 = work_lk.view(tiles_k, 16, tiles_k, 16)
+    Ln4 = work_ln.view(tiles_n, 16, tiles_n, 16)
+    for r in range(B):
+        if tiles_k > r:
+            idx_k = torch.arange(tiles_k - r, device=device)
+            Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
+        if tiles_n > r:
+            idx_n = torch.arange(r, tiles_n, device=device)
+            Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
+
+    t_max = t_s_max * B
+    tiles_perm_buf = torch.empty((t_max, 256), dtype=torch.float32, device=device)
+    quant_w_buf = torch.empty((t_max, 256), dtype=torch.float32, device=device)
+    quant_i_buf = torch.empty((t_max, 256), dtype=torch.short, device=device)
+    fb_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+    qw_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+    dE_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+    upd_flat = torch.empty((t_max * 256 * B,), dtype=torch.float32, device=device)
+    ar_b = torch.arange(B, device=device)
+
+    total_super_steps = nA + nC - 1
+    super_done = 0
+
+    for S in range(total_super_steps - 1, -1, -1):
+        A_min = max(0, S - (nC - 1))
+        A_max = min(nA - 1, S)
+        pairs: list[tuple[int, int, int, int, int, int, int, int]] = []
+        max_sloc = 0
+        for p_idx, A in enumerate(range(A_min, A_max + 1)):
+            C = S - A
+            a0, a1 = A * B, min(tiles_k, (A + 1) * B)
+            c0, c1 = C * B, min(tiles_n, (C + 1) * B)
+            r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+            if c1 < tiles_n:
+                # Fold already-pushed horizontal G from C' > C into F_ext for this super-tile.
+                F_ext[r0:r1, k0:k1].addmm_(work_lk[r0:r1, r0:r1].T, G[r0:r1, k0:k1])
+            n_a, n_c = a1 - a0, c1 - c0
+            G_rib_all[p_idx, :n_a, :n_c].zero_()
+            pairs.append((a0, a1, c0, c1, r0, r1, k0, k1))
+            if n_a + n_c - 2 > max_sloc:
+                max_sloc = n_a + n_c - 2
+
+        for s_loc in range(max_sloc, -1, -1):
+            p_list: list[torch.Tensor] = []
+            la_list: list[torch.Tensor] = []
+            lc_list: list[torch.Tensor] = []
+            a_list: list[torch.Tensor] = []
+            c_list: list[torch.Tensor] = []
+            max_na = 0
+            max_lc = 0
+            for p_idx, (a0, a1, c0, c1, _r0, _r1, _k0, _k1) in enumerate(pairs):
+                n_a, n_c = a1 - a0, c1 - c0
+                if s_loc > n_a + n_c - 2:
+                    continue
+                la_lo = max(0, s_loc - (n_c - 1))
+                la_hi = min(n_a - 1, s_loc)
+                la = ar_b[la_lo : la_hi + 1]
+                lc = s_loc - la
+                cnt_t = la.numel()
+                p_list.append(torch.full((cnt_t,), p_idx, dtype=torch.long, device=device))
+                la_list.append(la)
+                lc_list.append(lc)
+                a_list.append(la + a0)
+                c_list.append(lc + c0)
+                if n_a > max_na:
+                    max_na = n_a
+                if int(lc_list[-1].max().item()) > max_lc:
+                    max_lc = int(lc_list[-1].max().item())
+
+            if not p_list:
+                continue
+            p_idx_t = torch.cat(p_list, dim=0)
+            la_t = torch.cat(la_list, dim=0)
+            lc_t = torch.cat(lc_list, dim=0)
+            a_t = torch.cat(a_list, dim=0)
+            c_t = torch.cat(c_list, dim=0)
+            T = int(a_t.numel())
+
+            tiles_2d = W4[a_t, :, c_t, :] + F4[a_t, :, c_t, :]
+            if s_loc < max_sloc:
+                cnt_fb = min(B, max_na)
+                r_vec = ar_b[:cnt_fb]
+                la_grid = (la_t.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=B - 1)
+                valid_fb = (la_t.unsqueeze(1) + r_vec.unsqueeze(0)) < B
+                p_grid = p_idx_t.unsqueeze(1).expand(T, cnt_fb)
+                lc_grid = lc_t.unsqueeze(1).expand(T, cnt_fb)
+                L_win = Lk_band[a_t, :cnt_fb].permute(0, 2, 1, 3).reshape(T, 16, 16 * cnt_fb)
+                G_win = G_rib_all[p_grid, la_grid, lc_grid]
+                G_win = torch.where(valid_fb.unsqueeze(-1).unsqueeze(-1), G_win, 0.0)
+                fb_t = torch.bmm(L_win, G_win.reshape(T, 16 * cnt_fb, 16), out=fb_buf[:T])
+                tiles_2d = tiles_2d + fb_t
+
+            torch.index_select(tiles_2d.reshape(T, 256), 1, perm, out=tiles_perm_buf[:T])
+            quant_w, quant_i = _quantize_tiles_into(
+                tiles_perm_buf[:T], quant_args, quant_w_buf, quant_i_buf, quant_mod
+            )
+            torch.index_select(quant_w.contiguous(), 1, perm_i, out=qw_buf[:T].view(T, 256))
+            qw_t = qw_buf[:T]
+            Q4[a_t, :, c_t, :] = qw_t if Q4.dtype == qw_t.dtype else qw_t.to(Q4.dtype)
+            encoded[a_t, c_t] = quant_i
+            w_t = W4[a_t, :, c_t, :]
+            if w_t.dtype != qw_t.dtype:
+                w_t = w_t.to(qw_t.dtype)
+            dE_t = torch.sub(w_t, qw_t, out=dE_buf[:T])
+            E_loc_all[p_idx_t, la_t, lc_t] = dE_t
+
+            # Push intra-super-tile dE horizontally into G_rib_all[p, la, lc - r] for r in 0..lc.
+            w_len = min(B, max_lc + 1)
+            r_u = ar_b[:w_len]
+            Ln_win = Ln_band[c_t, :w_len].permute(0, 2, 1, 3).reshape(T, 16, 16 * w_len)
+            upd_out = upd_flat[: T * 256 * w_len].view(T, 16, 16 * w_len)
+            torch.bmm(dE_t, Ln_win, out=upd_out)
+            upd_tiles = upd_out.view(T, 16, w_len, 16).permute(0, 2, 1, 3)
+            lc_dst = lc_t.unsqueeze(1) - r_u.unsqueeze(0)
+            valid_u = lc_dst >= 0
+            if bool(valid_u.all().item()):
+                G_rib_all[
+                    p_idx_t.unsqueeze(1).expand(T, w_len),
+                    la_t.unsqueeze(1).expand(T, w_len),
+                    lc_dst,
+                ] += upd_tiles
+            else:
+                for r_i in range(w_len):
+                    mask_r = lc_t >= r_i
+                    if bool(mask_r.any().item()):
+                        G_rib_all[p_idx_t[mask_r], la_t[mask_r], lc_t[mask_r] - r_i] += upd_tiles[
+                            mask_r, r_i
+                        ]
+
+        # Outer horizontal & vertical dense BLAS-3 pushes for finished super-tiles on S.
+        for p_idx, (a0, a1, c0, c1, r0, r1, k0, k1) in enumerate(pairs):
+            n_a, n_c = a1 - a0, c1 - c0
+            if k0 > 0:
+                E_loc = E_loc_all[p_idx, :n_a, :n_c].permute(0, 2, 1, 3).reshape(r1 - r0, k1 - k0)
+                G[r0:r1, :k0].addmm_(E_loc, work_ln[k0:k1, :k0])
+            if r0 > 0:
+                G_loc = G_rib_all[p_idx, :n_a, :n_c].permute(0, 2, 1, 3).reshape(r1 - r0, k1 - k0)
+                G_fin = G[r0:r1, k0:k1] + G_loc if c1 < tiles_n else G_loc
+                F_ext[:r0, k0:k1].addmm_(work_lk[r0:r1, :r0].T, G_fin)
+
+        super_done += 1
+        if pb:
+            pb.update(min(tiles_k, super_done * tiles_k // total_super_steps))
+
+    if transposed:
+        return weight_q.T.contiguous(), encoded.transpose(0, 1).contiguous()
+    return weight_q, encoded
+
+
 def ribbon_ldlq_2hess(
     weight: torch.Tensor,
     L_in: torch.Tensor,
@@ -584,6 +955,7 @@ def ribbon_ldlq_2hess(
     ribbon_width: int = 16,
     use_diag_fastpath: bool = True,
     use_triton_antidiag: bool = True,
+    use_2d_push: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact ribbon-buffered 2-factor LDLQ matching stock EXL3 `ldlq_2hess` bit-for-bit.
 
@@ -591,6 +963,8 @@ def ribbon_ldlq_2hess(
     so outer updates run as BLAS-3 GEMMs (`O(K N^2 + K^2 N)`) and intra-ribbon feedback
     stays L2-resident with zero `.item()` host syncs. When `L_out` is strictly diagonal,
     automatically dispatches to the exact row-by-row 1-sided fast-path.
+    Uses 2D super-tile `B x B` anti-diagonal `S = A + C` push (with `K > N` transpose and
+    compact ring `E_rib`) unless `PACK_LLAMA_NO_2D_PUSH=1` or `use_2d_push=False`.
     """
     size_k, size_n = weight.shape
     assert size_k % 16 == 0 and size_n % 16 == 0
@@ -609,167 +983,647 @@ def ribbon_ldlq_2hess(
 
         stream_ctx = nullcontext()
 
+    enable_2d = (
+        (os.environ.get("PACK_LLAMA_NO_2D_PUSH") != "1")
+        if use_2d_push is None
+        else bool(use_2d_push)
+    )
+
     with stream_ctx:
         device = L_in.device
         weight = weight.to(device).contiguous()
         M = max(1, min(int(ribbon_width), tiles_k, tiles_n))
 
-        Lk = L_in.detach().clone()
-        Lk.diagonal().fill_(1.0)
-        if use_diag_fastpath and _is_diagonal_lout(L_out):
-            try:
-                weight_q, encoded = _ldlq_1sided_diag_lout(
-                    weight, Lk, quant_args, pb, quant_mod=quant_mod
-                )
-            finally:
-                del Lk
-            if use_cuda:
-                for d in devices:
-                    torch.cuda.synchronize(d)
-            return weight_q, encoded
-
-        Ln = L_out.detach().clone()
-        Ln.diagonal().fill_(1.0)
-
+        # In-place diagonal save/restore avoids cloning full (K, K) and (N, N) factor matrices.
+        diag_k = L_in.diagonal().clone()
+        L_in.diagonal().fill_(1.0)
+        diag_n: torch.Tensor | None = None
+        same_factor = L_out is L_in
         try:
-            G = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-            weight_q = torch.zeros_like(weight)
-            E_rib = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-            F_ext = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-            G_rib = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
-            encoded = torch.zeros((tiles_k, tiles_n, 256), dtype=torch.short, device=device)
-
-            t_max = min(tiles_k, tiles_n)
-            tiles_perm_buf = torch.empty((t_max, 256), dtype=torch.float32, device=device)
-            tiles_tmp_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
-            fb_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
-            dE_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
-            qw_tmp_buf = torch.empty((t_max, 16, 16), dtype=weight.dtype, device=device)
-            upd_flat = torch.empty((t_max * 256 * M,), dtype=torch.float32, device=device)
-
-            perm = quant_mod.tensor_core_perm(device).contiguous()
-            perm_i = quant_mod.tensor_core_perm_i(device).contiguous()
-
-            Lk_band = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
-            Ln_band = torch.zeros((tiles_n, M, 16, 16), dtype=torch.float32, device=device)
-            Lk4 = Lk.view(tiles_k, 16, tiles_k, 16)
-            Ln4 = Ln.view(tiles_n, 16, tiles_n, 16)
-            for r in range(M):
-                idx_k = torch.arange(tiles_k - r, device=device)
-                Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
-                idx_n = torch.arange(r, tiles_n, device=device)
-                Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
-
-            ar_tk = torch.arange(tiles_k, device=device)
-            ar_m = torch.arange(M, device=device)
-            steps = tiles_k + tiles_n - 1
-            step_idx = 0
-
-            for s_hi in range(steps - 1, -1, -M):
-                s_lo = max(0, s_hi - M + 1)
-
-                if s_hi < steps - 1:
-                    c_min_all = max(0, s_lo - (tiles_k - 1))
-                    c_max_all = min(tiles_n - 1, s_hi)
-                    for c0 in range(c_min_all, c_max_all + 1, M):
-                        c1 = min(c_max_all + 1, c0 + M)
-                        a0 = max(0, s_lo - (c1 - 1))
-                        a1 = min(tiles_k, s_hi - c0 + 1)
-                        if a0 < a1:
-                            r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
-                            torch.mm(Lk[r0:, r0:r1].T, G[r0:, k0:k1], out=F_ext[r0:r1, k0:k1])
-
-                G_rib.zero_()
-                for u, s in enumerate(range(s_hi, s_lo - 1, -1)):
-                    a_min = max(0, s - (tiles_n - 1))
-                    a_max = min(tiles_k - 1, s)
-                    a = ar_tk[a_min : a_max + 1]
-                    c = s - a
-                    T = a_max - a_min + 1
-
-                    if u > 0:
-                        cnt = u + 1
-                        r_vec = ar_m[:cnt]
-                        a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=tiles_k - 1)
-                        u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
-                        L_win = (
-                            Lk_band[a_min : a_max + 1, :cnt]
-                            .permute(0, 2, 1, 3)
-                            .reshape(T, 16, 16 * cnt)
-                        )
-                        G_win = G_rib[a_grid, u_grid].reshape(T, 16 * cnt, 16)
-                        fb_rib: torch.Tensor | None = torch.bmm(L_win, G_win, out=fb_buf[:T])
-                    else:
-                        fb_rib = None
-
-                    tiles_perm = _antidiag_gather_perm(
+            if use_diag_fastpath and _is_diagonal_lout(L_out):
+                weight_q, encoded = _ldlq_1sided_diag_lout(
+                    weight, L_in, quant_args, pb, quant_mod=quant_mod
+                )
+            else:
+                if not same_factor:
+                    diag_n = L_out.diagonal().clone()
+                    L_out.diagonal().fill_(1.0)
+                if enable_2d:
+                    weight_q, encoded = _ldlq_2hess_2d_push(
                         weight,
-                        F_ext,
-                        fb_rib,
-                        perm,
-                        a,
-                        c,
-                        a_min,
-                        s,
-                        T,
-                        tiles_perm_buf,
-                        tiles_tmp_buf,
-                        use_triton=use_triton_antidiag,
+                        L_in,
+                        L_out,
+                        quant_args,
+                        pb,
+                        quant_mod=quant_mod,
+                        super_tile_b=M,
                     )
-                    quant_w, quant_i = quant_mod.quantize_tiles_multigpu(tiles_perm, quant_args)
+                else:
+                    Lk = L_in
+                    Ln = L_out
+                    G = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+                    weight_q = torch.zeros_like(weight)
+                    E_rib = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+                    F_ext = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+                    G_rib = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
+                    encoded = torch.zeros((tiles_k, tiles_n, 256), dtype=torch.short, device=device)
 
-                    rem = s - s_lo
-                    dE = _antidiag_scatter_de(
-                        weight,
-                        weight_q,
-                        E_rib,
-                        encoded,
-                        quant_w,
-                        quant_i,
-                        perm_i,
-                        a,
-                        c,
-                        a_min,
-                        s,
-                        T,
-                        dE_buf,
-                        qw_tmp_buf,
-                        write_de_buf=rem > 0,
-                        use_triton=use_triton_antidiag,
-                    )
+                    t_max = min(tiles_k, tiles_n)
+                    tiles_perm_buf = torch.empty((t_max, 256), dtype=torch.float32, device=device)
+                    tiles_tmp_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+                    fb_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+                    dE_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+                    qw_tmp_buf = torch.empty((t_max, 16, 16), dtype=torch.float32, device=device)
+                    quant_w_buf = torch.empty((t_max, 256), dtype=torch.float32, device=device)
+                    quant_i_buf = torch.empty((t_max, 256), dtype=torch.short, device=device)
+                    upd_flat = torch.empty((t_max * 256 * M,), dtype=torch.float32, device=device)
 
-                    if rem > 0:
-                        w_len = rem + 1
-                        Ln_win = Ln_band[c, :w_len].permute(0, 2, 1, 3).reshape(T, 16, 16 * w_len)
-                        upd_out = upd_flat[: T * 256 * w_len].view(T, 16, 16 * w_len)
-                        torch.bmm(dE, Ln_win, out=upd_out)
-                        G_rib[a_min : a_max + 1, u : u + w_len].add_(
-                            upd_out.view(T, 16, w_len, 16).permute(0, 2, 1, 3)
-                        )
+                    perm = quant_mod.tensor_core_perm(device).contiguous()
+                    perm_i = quant_mod.tensor_core_perm_i(device).contiguous()
 
-                    if pb and step_idx % 4 == 0:
-                        pb.update(min(tiles_k, step_idx * tiles_k // steps))
-                    step_idx += 1
+                    Lk_band = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
+                    Ln_band = torch.zeros((tiles_n, M, 16, 16), dtype=torch.float32, device=device)
+                    Lk4 = Lk.view(tiles_k, 16, tiles_k, 16)
+                    Ln4 = Ln.view(tiles_n, 16, tiles_n, 16)
+                    for r in range(M):
+                        idx_k = torch.arange(tiles_k - r, device=device)
+                        Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
+                        idx_n = torch.arange(r, tiles_n, device=device)
+                        Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
 
-                if s_lo > 0:
-                    a_min_all = max(0, s_lo - (tiles_n - 1))
-                    a_max_all = min(tiles_k - 1, s_hi)
-                    for a0 in range(a_min_all, a_max_all + 1, M):
-                        a1 = min(a_max_all + 1, a0 + M)
-                        c0 = max(0, s_lo - (a1 - 1))
-                        c1 = min(tiles_n, s_hi - a0 + 1)
-                        if c0 < c1:
-                            r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
-                            G[r0:r1, :k1].addmm_(E_rib[r0:r1, k0:k1], Ln[k0:k1, :k1])
-                            E_rib[r0:r1, k0:k1].zero_()
+                    ar_tk = torch.arange(tiles_k, device=device)
+                    ar_m = torch.arange(M, device=device)
+                    steps = tiles_k + tiles_n - 1
+                    step_idx = 0
+
+                    for s_hi in range(steps - 1, -1, -M):
+                        s_lo = max(0, s_hi - M + 1)
+
+                        if s_hi < steps - 1:
+                            c_min_all = max(0, s_lo - (tiles_k - 1))
+                            c_max_all = min(tiles_n - 1, s_hi)
+                            for c0 in range(c_min_all, c_max_all + 1, M):
+                                c1 = min(c_max_all + 1, c0 + M)
+                                a0 = max(0, s_lo - (c1 - 1))
+                                a1 = min(tiles_k, s_hi - c0 + 1)
+                                if a0 < a1:
+                                    r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                                    torch.mm(
+                                        Lk[r0:, r0:r1].T, G[r0:, k0:k1], out=F_ext[r0:r1, k0:k1]
+                                    )
+
+                        G_rib.zero_()
+                        for u, s in enumerate(range(s_hi, s_lo - 1, -1)):
+                            a_min = max(0, s - (tiles_n - 1))
+                            a_max = min(tiles_k - 1, s)
+                            a = ar_tk[a_min : a_max + 1]
+                            c = s - a
+                            T = a_max - a_min + 1
+
+                            if u > 0:
+                                cnt = u + 1
+                                r_vec = ar_m[:cnt]
+                                a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(
+                                    max=tiles_k - 1
+                                )
+                                u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
+                                L_win = (
+                                    Lk_band[a_min : a_max + 1, :cnt]
+                                    .permute(0, 2, 1, 3)
+                                    .reshape(T, 16, 16 * cnt)
+                                )
+                                G_win = G_rib[a_grid, u_grid].reshape(T, 16 * cnt, 16)
+                                fb_rib: torch.Tensor | None = torch.bmm(
+                                    L_win, G_win, out=fb_buf[:T]
+                                )
+                            else:
+                                fb_rib = None
+
+                            tiles_perm = _antidiag_gather_perm(
+                                weight,
+                                F_ext,
+                                fb_rib,
+                                perm,
+                                a,
+                                c,
+                                a_min,
+                                s,
+                                T,
+                                tiles_perm_buf,
+                                tiles_tmp_buf,
+                                use_triton=use_triton_antidiag,
+                            )
+                            quant_w, quant_i = _quantize_tiles_into(
+                                tiles_perm, quant_args, quant_w_buf, quant_i_buf, quant_mod
+                            )
+
+                            rem = s - s_lo
+                            dE = _antidiag_scatter_de(
+                                weight,
+                                weight_q,
+                                E_rib,
+                                encoded,
+                                quant_w,
+                                quant_i,
+                                perm_i,
+                                a,
+                                c,
+                                a_min,
+                                s,
+                                T,
+                                dE_buf,
+                                qw_tmp_buf,
+                                write_de_buf=rem > 0,
+                                use_triton=use_triton_antidiag,
+                            )
+
+                            if rem > 0:
+                                w_len = rem + 1
+                                Ln_win = (
+                                    Ln_band[c, :w_len]
+                                    .permute(0, 2, 1, 3)
+                                    .reshape(T, 16, 16 * w_len)
+                                )
+                                upd_out = upd_flat[: T * 256 * w_len].view(T, 16, 16 * w_len)
+                                torch.bmm(dE, Ln_win, out=upd_out)
+                                G_rib[a_min : a_max + 1, u : u + w_len].add_(
+                                    upd_out.view(T, 16, w_len, 16).permute(0, 2, 1, 3)
+                                )
+
+                            if pb and step_idx % 4 == 0:
+                                pb.update(min(tiles_k, step_idx * tiles_k // steps))
+                            step_idx += 1
+
+                        if s_lo > 0:
+                            a_min_all = max(0, s_lo - (tiles_n - 1))
+                            a_max_all = min(tiles_k - 1, s_hi)
+                            for a0 in range(a_min_all, a_max_all + 1, M):
+                                a1 = min(a_max_all + 1, a0 + M)
+                                c0 = max(0, s_lo - (a1 - 1))
+                                c1 = min(tiles_n, s_hi - a0 + 1)
+                                if c0 < c1:
+                                    r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                                    G[r0:r1, :k1].addmm_(E_rib[r0:r1, k0:k1], Ln[k0:k1, :k1])
+                                    E_rib[r0:r1, k0:k1].zero_()
         finally:
-            del Lk, Ln
+            L_in.diagonal().copy_(diag_k)
+            if diag_n is not None:
+                L_out.diagonal().copy_(diag_n)
 
         if use_cuda:
             for d in devices:
                 torch.cuda.synchronize(d)
 
     return weight_q, encoded
+
+
+def _jagged_bucket_key(qa: dict[str, Any], quant_mod: Any) -> tuple[float, int]:
+    """Bucket key `(K, codebook_id)` for mixed-BPW / mixed-codebook jagged LDLQ."""
+    k_val = float(qa.get("K", 0.0) or 0.0)
+    qcb = getattr(quant_mod, "quant_codebook", None)
+    if callable(qcb):
+        try:
+            mcg, mul1 = qcb(qa)
+            cb = 2 if mul1 else (1 if mcg else 0)
+            return k_val, cb
+        except Exception:
+            pass
+    if qa.get("mul1"):
+        cb = 2
+    elif qa.get("mcg"):
+        cb = 1
+    else:
+        cb = 0
+    return k_val, cb
+
+
+def ldlq_2hess_jagged(
+    weight_list: list[torch.Tensor],
+    L_in_list: list[torch.Tensor],
+    L_out_list: list[torch.Tensor],
+    quant_args_list: list[dict[str, Any]] | dict[str, Any],
+    pb: Any = None,
+    *,
+    quant_mod: Any,
+    ribbon_width: int = 16,
+    one_sided_fillers: list[dict[str, Any]] | None = None,
+    wave_size: int | None = None,
+    use_triton_antidiag: bool = True,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Bit-exact jagged 2-sided LDLQ grouping projections by `(K, codebook)`.
+
+    Each projection keeps its own `L_in,j`, `L_out,j`, `F_ext,j`, `G_j`, and `E_rib,j`
+    so differing input/output dimensions and per-tensor scaled Hessians remain exact.
+    Ready tiles across all projections in a `(K, codebook)` bucket are concatenated into
+    one `quantize_tiles_multigpu` call per step, preventing narrow projections from starving SMs.
+    Optional `one_sided_fillers` (dicts with keys `weight`, `L_in`, `quant_args`, outputting
+    `weight_q` and `encoded` back into the dict) supply row-independent tail-wave filler tiles
+    when `wave_size` is specified.
+    """
+    n_proj = len(weight_list)
+    if n_proj == 0:
+        return [], []
+    qas = [quant_args_list] * n_proj if isinstance(quant_args_list, dict) else list(quant_args_list)
+    assert len(L_in_list) == n_proj and len(L_out_list) == n_proj and len(qas) == n_proj
+
+    buckets: dict[tuple[float, int], list[int]] = {}
+    for j in range(n_proj):
+        bkey = _jagged_bucket_key(qas[j], quant_mod)
+        buckets.setdefault(bkey, []).append(j)
+
+    filler_buckets: dict[tuple[float, int], list[dict[str, Any]]] = {}
+    if one_sided_fillers:
+        for fdict in one_sided_fillers:
+            fkey = _jagged_bucket_key(fdict["quant_args"], quant_mod)
+            filler_buckets.setdefault(fkey, []).append(fdict)
+
+    out_wq: list[torch.Tensor | None] = [None] * n_proj
+    out_enc: list[torch.Tensor | None] = [None] * n_proj
+    w_size = int(wave_size) if wave_size is not None and int(wave_size) > 0 else 0
+
+    for bkey, proj_idxs in buckets.items():
+        bucket_qa = qas[proj_idxs[0]]
+        devices = bucket_qa.get("devices", [0])
+        device = L_in_list[proj_idxs[0]].device
+        use_cuda = device.type == "cuda"
+        stream_ctx: Any
+        if use_cuda:
+            for d in devices:
+                torch.cuda.synchronize(d)
+            stream_dev = device.index if device.index is not None else devices[0]
+            stream_ctx = torch.cuda.stream(quant_mod.get_quant_stream(stream_dev))
+        else:
+            from contextlib import nullcontext
+
+            stream_ctx = nullcontext()
+
+        with stream_ctx:
+            perm = quant_mod.tensor_core_perm(device).contiguous()
+            perm_i = quant_mod.tensor_core_perm_i(device).contiguous()
+            states: list[dict[str, Any]] = []
+            saved_diags: list[tuple[torch.Tensor, torch.Tensor]] = []
+            seen_ids: set[int] = set()
+
+            try:
+                for j in proj_idxs:
+                    w = weight_list[j].to(device).contiguous()
+                    Lk = L_in_list[j]
+                    Ln = L_out_list[j]
+                    sk, sn = w.shape
+                    assert sk % 16 == 0 and sn % 16 == 0
+                    tk, tn = sk // 16, sn // 16
+                    if id(Lk) not in seen_ids:
+                        saved_diags.append((Lk, Lk.diagonal().clone()))
+                        Lk.diagonal().fill_(1.0)
+                        seen_ids.add(id(Lk))
+                    if id(Ln) not in seen_ids:
+                        saved_diags.append((Ln, Ln.diagonal().clone()))
+                        Ln.diagonal().fill_(1.0)
+                        seen_ids.add(id(Ln))
+
+                    M = max(1, min(int(ribbon_width), tk, tn))
+                    t_max = min(tk, tn)
+                    Lk_band = torch.zeros((tk, M, 16, 16), dtype=torch.float32, device=device)
+                    Ln_band = torch.zeros((tn, M, 16, 16), dtype=torch.float32, device=device)
+                    Lk4 = Lk.view(tk, 16, tk, 16)
+                    Ln4 = Ln.view(tn, 16, tn, 16)
+                    for r in range(M):
+                        idx_k = torch.arange(tk - r, device=device)
+                        Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
+                        idx_n = torch.arange(r, tn, device=device)
+                        Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
+
+                    steps = tk + tn - 1
+                    states.append(
+                        {
+                            "j": j,
+                            "w": w,
+                            "Lk": Lk,
+                            "Ln": Ln,
+                            "Lk_band": Lk_band,
+                            "Ln_band": Ln_band,
+                            "sk": sk,
+                            "sn": sn,
+                            "tk": tk,
+                            "tn": tn,
+                            "M": M,
+                            "steps": steps,
+                            "s_hi": steps - 1,
+                            "s_lo": max(0, steps - M),
+                            "u": 0,
+                            "G": torch.zeros((sk, sn), dtype=torch.float32, device=device),
+                            "weight_q": torch.zeros_like(w),
+                            "E_rib": torch.zeros((sk, sn), dtype=torch.float32, device=device),
+                            "F_ext": torch.zeros((sk, sn), dtype=torch.float32, device=device),
+                            "G_rib": torch.zeros(
+                                (tk, M, 16, 16), dtype=torch.float32, device=device
+                            ),
+                            "encoded": torch.zeros((tk, tn, 256), dtype=torch.short, device=device),
+                            "tiles_perm_buf": torch.empty(
+                                (t_max, 256), dtype=torch.float32, device=device
+                            ),
+                            "tiles_tmp_buf": torch.empty(
+                                (t_max, 16, 16), dtype=torch.float32, device=device
+                            ),
+                            "fb_buf": torch.empty(
+                                (t_max, 16, 16), dtype=torch.float32, device=device
+                            ),
+                            "dE_buf": torch.empty(
+                                (t_max, 16, 16), dtype=torch.float32, device=device
+                            ),
+                            "qw_tmp_buf": torch.empty(
+                                (t_max, 16, 16), dtype=torch.float32, device=device
+                            ),
+                            "upd_flat": torch.empty(
+                                (t_max * 256 * M,), dtype=torch.float32, device=device
+                            ),
+                            "ar_tk": torch.arange(tk, device=device),
+                            "ar_m": torch.arange(M, device=device),
+                            "done": steps == 0,
+                        }
+                    )
+
+                # Prepare optional 1-sided tail-wave fillers for this (K, codebook) bucket.
+                f_states: list[dict[str, Any]] = []
+                for fdict in filler_buckets.get(bkey, []):
+                    fw = fdict["weight"].to(device).contiguous()
+                    flk = fdict["L_in"]
+                    if id(flk) not in seen_ids:
+                        saved_diags.append((flk, flk.diagonal().clone()))
+                        flk.diagonal().fill_(1.0)
+                        seen_ids.add(id(flk))
+                    fsk, fsn = fw.shape
+                    ftk, ftn = fsk // 16, fsn // 16
+                    fwq = torch.zeros_like(fw)
+                    fenc = torch.zeros((ftk, ftn, 256), dtype=torch.short, device=device)
+                    fE = torch.zeros((fsk, fsn), dtype=torch.float32, device=device)
+                    f_row = torch.zeros((16, fsn), dtype=torch.float32, device=device)
+                    f_states.append(
+                        {
+                            "dict": fdict,
+                            "w": fw,
+                            "Lk": flk,
+                            "tk": ftk,
+                            "tn": ftn,
+                            "sn": fsn,
+                            "row": ftk - 1,
+                            "col_pos": 0,
+                            "row_ready": False,
+                            "weight_q": fwq,
+                            "encoded": fenc,
+                            "E": fE,
+                            "F_row": f_row,
+                            "row_tiles": None,
+                        }
+                    )
+
+                step_counter = 0
+                max_steps = max((st["steps"] for st in states), default=0)
+
+                while any(not st["done"] for st in states):
+                    chunks: list[torch.Tensor] = []
+                    meta: list[tuple[dict[str, Any], Any, Any, int, int, int, int]] = []
+                    total_tiles = 0
+
+                    for st in states:
+                        if st["done"]:
+                            continue
+                        u = st["u"]
+                        s_hi = st["s_hi"]
+                        s_lo = st["s_lo"]
+                        if u == 0:
+                            if s_hi < st["steps"] - 1:
+                                c_min_all = max(0, s_lo - (st["tk"] - 1))
+                                c_max_all = min(st["tn"] - 1, s_hi)
+                                M = st["M"]
+                                for c0 in range(c_min_all, c_max_all + 1, M):
+                                    c1 = min(c_max_all + 1, c0 + M)
+                                    a0 = max(0, s_lo - (c1 - 1))
+                                    a1 = min(st["tk"], s_hi - c0 + 1)
+                                    if a0 < a1:
+                                        r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                                        torch.mm(
+                                            st["Lk"][r0:, r0:r1].T,
+                                            st["G"][r0:, k0:k1],
+                                            out=st["F_ext"][r0:r1, k0:k1],
+                                        )
+                            st["G_rib"].zero_()
+
+                        s = s_hi - u
+                        a_min = max(0, s - (st["tn"] - 1))
+                        a_max = min(st["tk"] - 1, s)
+                        a = st["ar_tk"][a_min : a_max + 1]
+                        c = s - a
+                        T = a_max - a_min + 1
+                        if u > 0:
+                            cnt = u + 1
+                            r_vec = st["ar_m"][:cnt]
+                            a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=st["tk"] - 1)
+                            u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
+                            L_win = (
+                                st["Lk_band"][a_min : a_max + 1, :cnt]
+                                .permute(0, 2, 1, 3)
+                                .reshape(T, 16, 16 * cnt)
+                            )
+                            G_win = st["G_rib"][a_grid, u_grid].reshape(T, 16 * cnt, 16)
+                            fb_rib: torch.Tensor | None = torch.bmm(
+                                L_win, G_win, out=st["fb_buf"][:T]
+                            )
+                        else:
+                            fb_rib = None
+
+                        tiles_p = _antidiag_gather_perm(
+                            st["w"],
+                            st["F_ext"],
+                            fb_rib,
+                            perm,
+                            a,
+                            c,
+                            a_min,
+                            s,
+                            T,
+                            st["tiles_perm_buf"],
+                            st["tiles_tmp_buf"],
+                            use_triton=use_triton_antidiag,
+                        )
+                        chunks.append(tiles_p)
+                        meta.append((st, a, c, a_min, s, T, total_tiles))
+                        total_tiles += T
+
+                    # Optional row-independent 1-sided tail-wave filler.
+                    filler_slices: list[tuple[dict[str, Any], int, int, int, int]] = []
+                    if w_size > 0 and f_states and (total_tiles % w_size != 0):
+                        need = w_size - (total_tiles % w_size)
+                        for fs in f_states:
+                            while need > 0 and fs["row"] >= 0:
+                                r_idx = fs["row"]
+                                if not fs["row_ready"]:
+                                    r0, r1 = r_idx * 16, (r_idx + 1) * 16
+                                    w_row = fs["w"][r0:r1, :]
+                                    if r_idx < fs["tk"] - 1:
+                                        torch.mm(
+                                            fs["Lk"][r1:, r0:r1].T,
+                                            fs["E"][r1:, :],
+                                            out=fs["F_row"],
+                                        )
+                                        row_sum = w_row + fs["F_row"]
+                                    else:
+                                        row_sum = w_row
+                                    fs["row_tiles"] = (
+                                        row_sum.view(16, fs["tn"], 16)
+                                        .permute(1, 0, 2)
+                                        .reshape(fs["tn"], 256)
+                                    )
+                                    fs["col_pos"] = 0
+                                    fs["row_ready"] = True
+                                avail = fs["tn"] - fs["col_pos"]
+                                take = min(need, avail)
+                                c0 = fs["col_pos"]
+                                c1 = c0 + take
+                                f_chunk = torch.index_select(fs["row_tiles"][c0:c1], 1, perm)
+                                chunks.append(f_chunk)
+                                filler_slices.append((fs, r_idx, c0, c1, total_tiles))
+                                total_tiles += take
+                                need -= take
+                                fs["col_pos"] = c1
+                                if c1 >= fs["tn"]:
+                                    # Wait until scatter below writes E[r_idx] before moving row.
+                                    break
+                            if need <= 0:
+                                break
+
+                    cat_tiles = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+                    qw_all, qi_all = quant_mod.quantize_tiles_multigpu(cat_tiles, bucket_qa)
+
+                    for st, a, c, a_min, s, T, off in meta:
+                        rem = s - st["s_lo"]
+                        dE = _antidiag_scatter_de(
+                            st["w"],
+                            st["weight_q"],
+                            st["E_rib"],
+                            st["encoded"],
+                            qw_all[off : off + T],
+                            qi_all[off : off + T],
+                            perm_i,
+                            a,
+                            c,
+                            a_min,
+                            s,
+                            T,
+                            st["dE_buf"],
+                            st["qw_tmp_buf"],
+                            write_de_buf=rem > 0,
+                            use_triton=use_triton_antidiag,
+                        )
+                        if rem > 0:
+                            w_len = rem + 1
+                            Ln_win = (
+                                st["Ln_band"][c, :w_len]
+                                .permute(0, 2, 1, 3)
+                                .reshape(T, 16, 16 * w_len)
+                            )
+                            upd_out = st["upd_flat"][: T * 256 * w_len].view(T, 16, 16 * w_len)
+                            torch.bmm(dE, Ln_win, out=upd_out)
+                            st["G_rib"][a_min : a_min + T, st["u"] : st["u"] + w_len].add_(
+                                upd_out.view(T, 16, w_len, 16).permute(0, 2, 1, 3)
+                            )
+                            st["u"] += 1
+                        else:
+                            # Ribbon finished: flush E_rib into G.
+                            s_hi = st["s_hi"]
+                            s_lo = st["s_lo"]
+                            if s_lo > 0:
+                                M = st["M"]
+                                a_min_all = max(0, s_lo - (st["tn"] - 1))
+                                a_max_all = min(st["tk"] - 1, s_hi)
+                                for a0 in range(a_min_all, a_max_all + 1, M):
+                                    a1 = min(a_max_all + 1, a0 + M)
+                                    c0 = max(0, s_lo - (a1 - 1))
+                                    c1 = min(st["tn"], s_hi - a0 + 1)
+                                    if c0 < c1:
+                                        r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                                        st["G"][r0:r1, :k1].addmm_(
+                                            st["E_rib"][r0:r1, k0:k1], st["Ln"][k0:k1, :k1]
+                                        )
+                                        st["E_rib"][r0:r1, k0:k1].zero_()
+                                st["s_hi"] = s_lo - 1
+                                st["s_lo"] = max(0, st["s_hi"] - M + 1)
+                                st["u"] = 0
+                            else:
+                                st["done"] = True
+
+                    for fs, r_idx, c0, c1, off in filler_slices:
+                        take = c1 - c0
+                        qw_f = torch.index_select(qw_all[off : off + take].contiguous(), 1, perm_i)
+                        qw_2d = qw_f.view(take, 16, 16).permute(1, 0, 2).reshape(16, take * 16)
+                        r0, r1 = r_idx * 16, (r_idx + 1) * 16
+                        k0, k1 = c0 * 16, c1 * 16
+                        fs["weight_q"][r0:r1, k0:k1] = qw_2d
+                        fs["encoded"][r_idx, c0:c1] = qi_all[off : off + take]
+                        if r_idx > 0:
+                            torch.sub(fs["w"][r0:r1, k0:k1], qw_2d, out=fs["E"][r0:r1, k0:k1])
+                        if c1 >= fs["tn"]:
+                            fs["row"] -= 1
+                            fs["col_pos"] = 0
+                            fs["row_ready"] = False
+                            fs["row_tiles"] = None
+
+                    step_counter += 1
+                    if pb and max_steps > 0 and step_counter % 4 == 0:
+                        pb.update(min(max_steps, step_counter))
+
+                # Finish any remaining 1-sided filler rows cleanly in full-row batches.
+                for fs in f_states:
+                    while fs["row"] >= 0:
+                        r_idx = fs["row"]
+                        r0, r1 = r_idx * 16, (r_idx + 1) * 16
+                        if not fs["row_ready"]:
+                            w_row = fs["w"][r0:r1, :]
+                            if r_idx < fs["tk"] - 1:
+                                torch.mm(fs["Lk"][r1:, r0:r1].T, fs["E"][r1:, :], out=fs["F_row"])
+                                row_sum = w_row + fs["F_row"]
+                            else:
+                                row_sum = w_row
+                            fs["row_tiles"] = (
+                                row_sum.view(16, fs["tn"], 16)
+                                .permute(1, 0, 2)
+                                .reshape(fs["tn"], 256)
+                            )
+                            fs["col_pos"] = 0
+                            fs["row_ready"] = True
+                        c0 = fs["col_pos"]
+                        c1 = fs["tn"]
+                        take = c1 - c0
+                        f_tiles = torch.index_select(fs["row_tiles"][c0:c1], 1, perm)
+                        qw_f, qi_f = quant_mod.quantize_tiles_multigpu(
+                            f_tiles, fs["dict"]["quant_args"]
+                        )
+                        qw_u = torch.index_select(qw_f.contiguous(), 1, perm_i)
+                        qw_2d = qw_u.view(take, 16, 16).permute(1, 0, 2).reshape(16, take * 16)
+                        k0, k1 = c0 * 16, c1 * 16
+                        fs["weight_q"][r0:r1, k0:k1] = qw_2d
+                        fs["encoded"][r_idx, c0:c1] = qi_f
+                        if r_idx > 0:
+                            torch.sub(fs["w"][r0:r1, k0:k1], qw_2d, out=fs["E"][r0:r1, k0:k1])
+                        fs["row"] -= 1
+                        fs["col_pos"] = 0
+                        fs["row_ready"] = False
+                        fs["row_tiles"] = None
+                    fs["dict"]["weight_q"] = fs["weight_q"]
+                    fs["dict"]["encoded"] = fs["encoded"]
+
+                for st in states:
+                    out_wq[st["j"]] = st["weight_q"]
+                    out_enc[st["j"]] = st["encoded"]
+            finally:
+                for mat, d_saved in saved_diags:
+                    mat.diagonal().copy_(d_saved)
+
+        if use_cuda:
+            for d in devices:
+                torch.cuda.synchronize(d)
+
+    return [t for t in out_wq if t is not None], [e for e in out_enc if e is not None]
 
 
 ldlq_2hess_fast = ribbon_ldlq_2hess
@@ -1019,8 +1873,8 @@ def install_fast_2sided_hooks(
             had_n = int(getattr(exl3_quant_mod, "had_n", 128))
             key = str(quant_args.get("key") or "")
             k_bits = float(quant_args.get("K", 0.0) or 0.0)
-            if k_bits >= 4.0 and ".experts." not in key and sigma_reg_out > 0.04:
-                sigma_reg_out = 0.04
+            if k_bits >= 4.0 and ".experts." not in key and sigma_reg_out > 0.05:
+                sigma_reg_out = 0.05
             keep_H = bool(verbose or quant_args.get("no_refit"))
 
             cache_file: Path | None = None
@@ -1093,14 +1947,24 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.prepare_H_out = _fast_prepare_H_out
 
-    # 3. Hook blockwise_preapply_had_r_ / _l_ -> EXL3 ext.had_r_128 + Triton had_l_128
+    # 3. Hook blockwise_preapply_had_{l,r}_ -> EXL3 ext.had_{l,r}_128, and route
+    # dense preapply_had_{l,r}_ loops through blockwise_preapply_had_{l,r}_ where valid.
     ext_had_r_128 = None
-    try:
-        from exllamav3.ext import exllamav3_ext as _ext
+    ext_had_l_128 = None
+    _q_ext = getattr(exl3_quant_mod, "ext", None)
+    if _q_ext is not None:
+        ext_had_r_128 = getattr(_q_ext, "had_r_128", None)
+        ext_had_l_128 = getattr(_q_ext, "had_l_128", None)
+    if ext_had_r_128 is None or ext_had_l_128 is None:
+        try:
+            from exllamav3.ext import exllamav3_ext as _ext
 
-        ext_had_r_128 = getattr(_ext, "had_r_128", None)
-    except Exception:
-        ext_had_r_128 = None
+            if ext_had_r_128 is None:
+                ext_had_r_128 = getattr(_ext, "had_r_128", None)
+            if ext_had_l_128 is None:
+                ext_had_l_128 = getattr(_ext, "had_l_128", None)
+        except Exception:
+            pass
 
     if ext_had_r_128 is not None and hasattr(exl3_quant_mod, "blockwise_preapply_had_r_"):
         originals["blockwise_preapply_had_r_"] = exl3_quant_mod.blockwise_preapply_had_r_
@@ -1120,6 +1984,68 @@ def install_fast_2sided_hooks(
             return orig_had_r(x, had_dim)
 
         exl3_quant_mod.blockwise_preapply_had_r_ = _fast_blockwise_had_r_
+
+    if ext_had_l_128 is not None and hasattr(exl3_quant_mod, "blockwise_preapply_had_l_"):
+        originals["blockwise_preapply_had_l_"] = exl3_quant_mod.blockwise_preapply_had_l_
+        orig_had_l = exl3_quant_mod.blockwise_preapply_had_l_
+
+        def _fast_blockwise_had_l_(x: torch.Tensor, had_dim: int):
+            if (
+                had_dim == 128
+                and x.is_cuda
+                and x.dtype == torch.float32
+                and x.is_contiguous()
+                and x.dim() in (2, 3)
+                and x.shape[-2] % 128 == 0
+            ):
+                ext_had_l_128(x, x, 1.0)
+                return
+            return orig_had_l(x, had_dim)
+
+        exl3_quant_mod.blockwise_preapply_had_l_ = _fast_blockwise_had_l_
+
+    if hasattr(exl3_quant_mod, "preapply_had_l_") and hasattr(
+        exl3_quant_mod, "blockwise_preapply_had_l_"
+    ):
+        originals["preapply_had_l_"] = exl3_quant_mod.preapply_had_l_
+        orig_pre_l = exl3_quant_mod.preapply_had_l_
+
+        def _fast_preapply_had_l_(x: torch.Tensor, had_dim: int):
+            if (
+                had_dim == 128
+                and ext_had_l_128 is not None
+                and x.is_cuda
+                and x.dtype == torch.float32
+                and x.is_contiguous()
+                and x.dim() == 2
+                and x.shape[0] % 128 == 0
+            ):
+                exl3_quant_mod.blockwise_preapply_had_l_(x, had_dim)
+                return x
+            return orig_pre_l(x, had_dim)
+
+        exl3_quant_mod.preapply_had_l_ = _fast_preapply_had_l_
+
+    if hasattr(exl3_quant_mod, "preapply_had_r_") and hasattr(
+        exl3_quant_mod, "blockwise_preapply_had_r_"
+    ):
+        originals["preapply_had_r_"] = exl3_quant_mod.preapply_had_r_
+        orig_pre_r = exl3_quant_mod.preapply_had_r_
+
+        def _fast_preapply_had_r_(x: torch.Tensor, had_dim: int):
+            if (
+                had_dim == 128
+                and ext_had_r_128 is not None
+                and x.is_cuda
+                and x.dtype == torch.float32
+                and x.is_contiguous()
+                and x.shape[-1] % 128 == 0
+            ):
+                exl3_quant_mod.blockwise_preapply_had_r_(x, had_dim)
+                return x
+            return orig_pre_r(x, had_dim)
+
+        exl3_quant_mod.preapply_had_r_ = _fast_preapply_had_r_
 
     # 4. Hook original_H + unrotate_H -> cache H_orig keyed on (su, H, H._version)
     unrot_lock = threading.Lock()
@@ -1497,12 +2423,145 @@ def install_fast_2sided_hooks(
         convert_mod.quantize_linears_parallel = _fast_ql_parallel
         convert_mod.save_tensor = _fast_save_tensor
 
+    # 8. Hook convert_mod.store_state + clear_temp_buffers to keep calibration `state`
+    # GPU-resident when free VRAM > state_bytes + 24 GiB (auto-fallback to contiguous
+    # pinned CPU slab pool when low VRAM or PACK_LLAMA_NO_GPU_STATE=1).
+    pinned_pool = _PinnedStateSlabPool(pin_memory=True)
+    gpu_state_stats: dict[str, Any] = {
+        "active": False,
+        "gpu_hits": 0,
+        "cpu_fallbacks": 0,
+        "skipped_clears": 0,
+        "ran_clears": 0,
+        "state_bytes_est": 0,
+        "gpu_state_bytes": 0,
+    }
+    state_lock = threading.RLock()
+    slot_ids: dict[int, int] = {}
+    gpu_alloc_bytes: dict[int, int] = {}
+    slot_tracked: set[int] = set()
+    gpu_tracked: set[int] = set()
+    next_slot_id = 0
+
+    def _track_slot(t: torch.Tensor) -> int:
+        nonlocal next_slot_id
+        tid = id(t)
+        if tid not in slot_ids:
+            slot_ids[tid] = next_slot_id
+            next_slot_id += 1
+        if tid not in slot_tracked:
+            slot_tracked.add(tid)
+
+            def _drop_slot(key: int = tid) -> None:
+                with state_lock:
+                    slot_ids.pop(key, None)
+                    slot_tracked.discard(key)
+
+            with contextlib.suppress(TypeError):
+                weakref.finalize(t, _drop_slot)
+        return slot_ids[tid]
+
+    def _track_gpu_alloc(t: torch.Tensor, nbytes: int) -> None:
+        tid = id(t)
+        gpu_alloc_bytes[tid] = int(nbytes)
+        if tid not in gpu_tracked:
+            gpu_tracked.add(tid)
+
+            def _drop_gpu(key: int = tid) -> None:
+                with state_lock:
+                    gpu_alloc_bytes.pop(key, None)
+                    gpu_tracked.discard(key)
+                    gpu_state_stats["gpu_state_bytes"] = sum(gpu_alloc_bytes.values())
+
+            with contextlib.suppress(TypeError):
+                weakref.finalize(t, _drop_gpu)
+
+    if convert_mod is not None and hasattr(convert_mod, "store_state"):
+        conv_originals["store_state"] = convert_mod.store_state
+
+        def _fast_store_state(rs: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+            st_dt = getattr(convert_mod, "state_dtype", None)
+            if st_dt is not None and rs.is_floating_point() and rs.dim() == 4 and rs.dtype != st_dt:
+                rs = rs.to(st_dt)
+            rs_bytes = int(rs.numel() * rs.element_size())
+            with state_lock:
+                mapped_slot: int | None = _track_slot(dst) if dst is not None else None
+                cum_gpu_bytes = sum(gpu_alloc_bytes.values())
+                gpu_state_stats["gpu_state_bytes"] = cum_gpu_bytes
+                dst_already_gpu = (
+                    dst is not None
+                    and dst.is_cuda
+                    and dst.device == rs.device
+                    and dst.shape == rs.shape
+                    and dst.dtype == rs.dtype
+                    and dst.is_contiguous()
+                )
+                est_bytes = cum_gpu_bytes if dst_already_gpu else (cum_gpu_bytes + rs_bytes)
+                gpu_state_stats["state_bytes_est"] = max(
+                    int(gpu_state_stats["state_bytes_est"]), est_bytes
+                )
+
+            # Reuse already-allocated matching GPU dst without double-counting its bytes.
+            need_bytes = 0 if (dst_already_gpu and rs.is_cuda) else est_bytes
+
+            if rs.is_cuda and _should_keep_state_on_gpu(need_bytes, rs.device):
+                try:
+                    if dst_already_gpu and dst is not None:
+                        dst.copy_(rs)
+                        out_gpu = dst
+                    else:
+                        out_gpu = rs.detach().clone()
+                    with state_lock:
+                        gpu_state_stats["active"] = True
+                        gpu_state_stats["gpu_hits"] += 1
+                        _track_gpu_alloc(out_gpu, rs_bytes)
+                        gpu_state_stats["gpu_state_bytes"] = sum(gpu_alloc_bytes.values())
+                    return out_gpu
+                except torch.cuda.OutOfMemoryError:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            # Low VRAM or PACK_LLAMA_NO_GPU_STATE=1: copy into contiguous pinned CPU pool.
+            with state_lock:
+                gpu_state_stats["cpu_fallbacks"] += 1
+                if (
+                    dst is not None
+                    and dst.device.type == "cpu"
+                    and dst.shape == rs.shape
+                    and dst.dtype == rs.dtype
+                    and dst.is_contiguous()
+                ):
+                    dst.copy_(rs)
+                    return dst
+                return pinned_pool.copy_to_cpu(rs, slot_key=mapped_slot)
+
+        convert_mod.store_state = _fast_store_state
+
+    if convert_mod is not None and hasattr(convert_mod, "clear_temp_buffers"):
+        conv_originals["clear_temp_buffers"] = convert_mod.clear_temp_buffers
+        orig_conv_clear = convert_mod.clear_temp_buffers
+
+        def _fast_conv_clear_temp_buffers() -> None:
+            with state_lock:
+                is_active = bool(gpu_state_stats["active"])
+            if is_active and _should_keep_state_on_gpu(0):
+                with state_lock:
+                    gpu_state_stats["skipped_clears"] += 1
+                return
+            with state_lock:
+                gpu_state_stats["ran_clears"] += 1
+            return orig_conv_clear()
+
+        convert_mod.clear_temp_buffers = _fast_conv_clear_temp_buffers
+
     return {
         "exl3_quant_mod": exl3_quant_mod,
         "convert_mod": convert_mod,
         "originals": originals,
         "conv_originals": conv_originals,
         "unrot_cache": unrot_cache,
+        "pinned_pool": pinned_pool,
+        "gpu_state_stats": gpu_state_stats,
     }
 
 
@@ -1519,12 +2578,18 @@ def remove_fast_2sided_hooks(handle: dict[str, Any]) -> None:
     uc = handle.get("unrot_cache")
     if isinstance(uc, dict):
         uc.clear()
+    pool = handle.get("pinned_pool")
+    if pool is not None and hasattr(pool, "clear"):
+        pool.clear()
 
 
 __all__ = [
     "_PackedSymHandle",
+    "_PinnedStateSlabPool",
+    "_should_keep_state_on_gpu",
     "install_fast_2sided_hooks",
     "ldlq_2hess_fast",
+    "ldlq_2hess_jagged",
     "pack_tril_fast",
     "remove_fast_2sided_hooks",
     "ribbon_ldlq_2hess",

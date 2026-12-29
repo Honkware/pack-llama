@@ -288,7 +288,8 @@ def _try_kron_refit_single(
     *,
     rounds: int,
     active_cfg: Exl3HookConfig,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
+    return_weight_q: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, float, float] | None:
     """Try multiplicative Kronecker FP16 scale refit on one tensor; `ho=None` uses `H_out = I`."""
     if w_t.numel() * 4 > 1_500_000_000:
         return None
@@ -344,11 +345,13 @@ def _try_kron_refit_single(
             if not (bool((r_eff > 0).all()) and bool((c_eff > 0).all())):
                 r_eff, c_eff = r_f, c_f
                 su_16, sv_16 = su_f * r_f, sv_f * c_f
-            q_new = (
-                q_t
-                * r_eff.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
-                * c_eff.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
-            )
+            q_new: torch.Tensor | None = None
+            if return_weight_q:
+                q_new = (
+                    q_t
+                    * r_eff.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
+                    * c_eff.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
+                )
             su_new = su_16.to(device=su_t.device, dtype=su_t.dtype).view(su_t.shape)
             sv_new = sv_16.to(device=sv_t.device, dtype=sv_t.dtype).view(sv_t.shape)
             return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
@@ -1073,6 +1076,7 @@ def install_exl3_hooks(
                         x_max_i,
                         rounds=rounds,
                         active_cfg=active_cfg,
+                        return_weight_q=False,
                     )
                     if kron_res is not None:
                         _q_new, su_new, sv_new, _e_bef, e_aft = kron_res

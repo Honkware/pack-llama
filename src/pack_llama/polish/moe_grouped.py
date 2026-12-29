@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -12,7 +13,6 @@ import torch.nn.functional as F
 
 from .autograd import (
     _HAS_EXLLAMAV3_EXT,
-    _cuda_bf16_supported,
     _fwht_128,
     exllamav3_ext,
 )
@@ -23,6 +23,7 @@ _HAS_RECONSTRUCT_HAD_BATCH = bool(
 )
 _GROUPED_MM_PROBE_CACHE: dict[tuple[int, torch.dtype], bool] = {}
 _GROUPED_W_BUF_CACHE: dict[tuple[int, int, int, int], torch.Tensor] = {}
+_GROUPED_W_SUB_BUF_CACHE: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
 
 
 def _probe_torch_grouped_mm(device: torch.device, dtype: torch.dtype) -> bool:
@@ -107,6 +108,28 @@ def _get_grouped_w_buf(
     return buf
 
 
+def _get_grouped_w_sub_buf(
+    device: torch.device,
+    min_experts: int,
+    k_dim: int,
+    n_dim: int,
+) -> torch.Tensor:
+    """Reusable [B_max, K, N] FP16 scratch buffer shared across bitrate groups."""
+    dev_idx = device.index if device.index is not None else 0
+    tid = threading.get_ident()
+    stream_id = (
+        int(torch.cuda.current_stream(device).cuda_stream)
+        if device.type == "cuda" and torch.cuda.is_available()
+        else 0
+    )
+    key = (dev_idx, tid, stream_id, int(k_dim), int(n_dim))
+    buf = _GROUPED_W_SUB_BUF_CACHE.get(key)
+    if buf is None or buf.device != device or buf.shape[0] < int(min_experts):
+        buf = torch.empty((int(min_experts), k_dim, n_dim), dtype=torch.float16, device=device)
+        _GROUPED_W_SUB_BUF_CACHE[key] = buf
+    return buf
+
+
 @dataclass(slots=True)
 class _BitrateGroup:
     k_bits: float
@@ -173,13 +196,16 @@ def _reconstruct_grouped_weights(
         )
         return w_buf
 
+    max_b_g = max((int(grp.expert_ids.numel()) for grp in meta.groups), default=0)
+    if max_b_g <= 0:
+        return w_buf
+    w_sub_buf = _get_grouped_w_sub_buf(svh_f16.device, max_b_g, meta.k_dim, meta.n_dim)
+
     for grp in meta.groups:
         b_g = int(grp.expert_ids.numel())
         if b_g == 0:
             continue
-        w_sub = torch.empty(
-            (b_g, meta.k_dim, meta.n_dim), dtype=torch.float16, device=svh_f16.device
-        )
+        w_sub = w_sub_buf[:b_g]
         svh_ptrs = (
             grp.ones_n_ptrs
             if use_unit_svh
@@ -257,13 +283,10 @@ class EXL3GroupedLinearAutograd(torch.autograd.Function):
 
         if meta.use_ext:
             # Fuse frozen suh directly into reconstruct_had_batch by passing unit svh.
+            # Keep w_suh in its reconstructed FP16 dtype to avoid an [E, K, N] bank copy.
             w_suh = _reconstruct_grouped_weights(meta, svh_f16, use_unit_svh=True)
-            work_dt = (
-                torch.bfloat16
-                if (_cuda_bf16_supported() and _probe_torch_grouped_mm(dev, torch.bfloat16))
-                else torch.float16
-            )
-            w_work = w_suh if w_suh.dtype == work_dt else w_suh.to(work_dt)
+            work_dt = w_suh.dtype
+            w_work = w_suh
             dsvh_out: torch.Tensor | None = None
             if need_svh:
                 u_sorted = grouped_mm_dispatch(x_sorted.detach().to(work_dt), w_work, offs)

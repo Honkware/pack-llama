@@ -687,18 +687,32 @@ def run_quant_job(
     prev_side_cache_env = os.environ.get("EXL3_SIDE_QTENSORS_CACHE")
     encode_mod = _optional_import("encode")
     resolved_quant_mod = exl3_quant_mod
-    if (
-        resolved_quant_mod is None
-        and encode_mod is not None
-        and hasattr(encode_mod, "_resolve_exl3_convert_module")
+    if resolved_quant_mod is None:
+        resolver_fn = getattr(encode_mod, "_resolve_exl3_convert_module", None)
+        if resolver_fn is None:
+            try:
+                from ..encode.hooks import _resolve_exl3_convert_module as _fallback_resolver
+
+                resolver_fn = _fallback_resolver
+            except Exception:
+                resolver_fn = None
+        if callable(resolver_fn):
+            try:
+                resolved_quant_mod = resolver_fn(None)
+            except ModuleNotFoundError:
+                resolved_quant_mod = None
+    if resolved_quant_mod is None and str(getattr(convert_mod, "__name__", "")).startswith(
+        "exllamav3"
     ):
-        try:
-            resolved_quant_mod = encode_mod._resolve_exl3_convert_module(None)
-        except ModuleNotFoundError:
-            resolved_quant_mod = None
+        print(
+            "[pack-llama] WARNING: could not resolve exllamav3 quantize module; "
+            "fast_2sided, encode, and moe_batch hooks are disabled",
+            file=sys.stderr,
+        )
 
     fast_2sided_mod = _optional_import("fast_2sided")
     moe_batch_mod = _optional_import("moe_batch")
+    disable_fast_2sided = os.environ.get("PACK_LLAMA_DISABLE_FAST_2SIDED") == "1"
     encode_hook_status: dict[str, bool] = {}
     encode_calls: dict[str, Any] = {}
     cholesky_cache_stats: dict[str, Any] = {}
@@ -713,7 +727,17 @@ def run_quant_job(
                 "side_qtensors_env", lambda: os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None)
             )
 
-        if fast_2sided_mod is not None and resolved_quant_mod is not None:
+        if disable_fast_2sided and fast_2sided_mod is not None and resolved_quant_mod is not None:
+            print(
+                "[pack-llama] fast_2sided disabled via PACK_LLAMA_DISABLE_FAST_2SIDED=1",
+                file=sys.stderr,
+            )
+
+        if (
+            fast_2sided_mod is not None
+            and resolved_quant_mod is not None
+            and not disable_fast_2sided
+        ):
             lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or None
             if lout_cache_env is None and prep_root is not None:
                 lout_cache_env = str(Path(prep_root) / "lout_cache")

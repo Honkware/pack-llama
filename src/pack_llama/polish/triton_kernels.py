@@ -237,8 +237,16 @@ if _HAS_TRITON:
 
             d_acc += tl.sum(tl.where(mask, d_val, 0.0), axis=0)
             wdq_acc += tl.sum(tl.where(mask, wdq_val, 0.0), axis=0)
-            tl.store(qj_ptr + row * stride_qj_t + offs_c * stride_qj_c, qj, mask=mask)
-            tl.store(qjr_ptr + row * stride_qjr_t + offs_c * stride_qjr_c, qjr, mask=mask)
+            tl.store(
+                qj_ptr + row * stride_qj_t + offs_c * stride_qj_c,
+                qj.to(qj_ptr.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                qjr_ptr + row * stride_qjr_t + offs_c * stride_qjr_c,
+                qjr.to(qjr_ptr.dtype.element_ty),
+                mask=mask,
+            )
             c0 += BLOCK_C
 
         tl.store(d_tok_ptr + row, d_acc)
@@ -253,6 +261,8 @@ if _HAS_TRITON:
         alpha: float,
         base_jac: float,
         eps: float,
+        *,
+        out_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fused Pass-2 elementwise kernel for ChunkedSkewedFKL returning (qj, qjr, d_tok_c, wdq_c)."""
         n_tok, c_dim = int(ls_c.shape[0]), int(ls_c.shape[1])
@@ -263,8 +273,8 @@ if _HAS_TRITON:
         has_jac = jac_s is not None
         jac_in = jac_s.contiguous() if jac_s is not None else ls_in
 
-        qj_out = torch.empty((n_tok, c_dim), dtype=torch.float32, device=ls_in.device)
-        qjr_out = torch.empty((n_tok, c_dim), dtype=torch.float32, device=ls_in.device)
+        qj_out = torch.empty((n_tok, c_dim), dtype=out_dtype, device=ls_in.device)
+        qjr_out = torch.empty((n_tok, c_dim), dtype=out_dtype, device=ls_in.device)
         d_tok_c = torch.empty((n_tok,), dtype=torch.float32, device=ls_in.device)
         wdq_c = torch.empty((n_tok,), dtype=torch.float32, device=ls_in.device)
 
@@ -325,6 +335,8 @@ else:
         alpha: float,
         base_jac: float,
         eps: float,
+        *,
+        out_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        _ = ls_c, lt_c, lse_s, lse_t, jac_s, alpha, base_jac, eps
+        _ = ls_c, lt_c, lse_s, lse_t, jac_s, alpha, base_jac, eps, out_dtype
         raise RuntimeError("Triton is not installed")
