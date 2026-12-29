@@ -1,6 +1,6 @@
 """pack-llama: stock-compatible EXL3 quantization, optimal bit allocation, and verification."""
 
-from .specs import (
+from .core.specs import (
     ArchTrait,
     DiagReport,
     GpuInfo,
@@ -10,7 +10,7 @@ from .specs import (
     RungPlan,
 )
 
-__version__ = "2.2.0"
+__version__ = "3.0.0"
 __all__ = [
     "ArchTrait",
     "DiagReport",

@@ -420,7 +420,7 @@ def convert_mistral_nemochonk_to_hf(
         tensors_out.clear()
 
     idx_out = {
-        "metadata": {"converted_by": "pack-llama mistral_convert", "packed_mxfp4": True},
+        "metadata": {"converted_by": "pack-llama normalize", "packed_mxfp4": True},
         "weight_map": new_weight_map,
     }
     (dst / "model.safetensors.index.json").write_text(
@@ -435,3 +435,14 @@ def convert_mistral_nemochonk_to_hf(
         "num_qscale_dropped": qscale_dropped,
         "num_blocks": hf_cfg["num_hidden_layers"],
     }
+
+
+def normalize_consolidated_checkpoint(
+    in_dir: Path | str,
+    out_dir: Path | str,
+    *,
+    dry_run: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Losslessly normalize a consolidated MXFP4/FP8 checkpoint directory to HF layout."""
+    return convert_mistral_nemochonk_to_hf(in_dir, out_dir, dry_run=dry_run, log=log)

@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from ..specs import ArchTrait
+from ..core.specs import ArchTrait
 
 FP16_OVERFLOW_LIMIT = 16376.0
 _HAD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}

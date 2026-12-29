@@ -11,8 +11,8 @@ from typing import Any
 
 import torch
 
-from .specs import ArchTrait
-from .sym_ops import pack_upper_tri, unpack_upper_tri
+from ..core.specs import ArchTrait
+from ..core.sym_ops import pack_upper_tri, unpack_upper_tri
 
 _EB_SHARED_ALLOWED_ROLES = frozenset(
     {

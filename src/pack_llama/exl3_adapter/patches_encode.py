@@ -1,363 +1,40 @@
-"""Reversible exllamav3 encode hooks, metadata registry, and Kronecker refit dispatch."""
+"""Reversible EXL3 encode, Kronecker refit, sign search, and Cholesky cache hooks."""
 
 from __future__ import annotations
 
-import importlib
-import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from ..cuda_patch import PATCH_MARKER
-from ..hessian import apply_gdn_diag_damping, compute_kronecker_coreq
-from ..specs import ArchTrait
-from .kron import (
+from ..encode.kron import (
     compute_eh14_scales_with_guards,
     refit_scales_kronecker_batch_fp16,
     refit_scales_kronecker_fp16,
 )
-from .scales import (
-    FP16_OVERFLOW_LIMIT,
+from ..encode.refit_helpers import (
+    _ACTIVE_HOOKS,
+    _HOOK_LOCK,
+    _TLS,
+    Exl3HookConfig,
+    _coerce_hout_tensor,
+    _enforce_gate_up_lockstep,
+    _extract_role_and_name,
+    _is_gdn_in_role,
+    _maybe_apply_qep_weight,
+    _pop_su_meta_ex,
+    _record_su_meta,
+    _resolve_exl3_convert_module,
+    _try_kron_refit_single,
+)
+from ..encode.scales import (
     CholeskyCache,
     _is_gdn_out_role,
     select_low_kurtosis_hadamard_signs,
 )
-
-_HOOK_LOCK = threading.RLock()
-_ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
-_TLS = threading.local()
-
-
-@dataclass(frozen=True, slots=True)
-class Exl3HookConfig:
-    """Configuration for stock exllamav3 runtime encode hooks."""
-
-    enable_eh14: bool = True
-    enable_overflow_guard: bool = True
-    enable_kron_refit: bool = True
-    enable_gdn_out: bool = True
-    enable_gdn_in_guard: bool = True
-    enable_sinkhorn_fisher: bool = True
-    enforce_gate_up_lockstep: bool = True
-    enable_sign_search: bool = True
-    sign_search_trials: int = 6
-    enable_cholesky_cache: bool = True
-    cache_scaled_ldl: bool = True
-    enable_qep: bool = False
-    qep_alpha_attn: float = 0.5
-    qep_alpha_mlp: float = 0.15
-    traits: ArchTrait = ArchTrait.NONE
-    refit_rounds: int = 2
-    overflow_limit: float = FP16_OVERFLOW_LIMIT
-    eh14_cond_threshold: float = 1000.0
-
-
-def _resolve_exl3_convert_module(target_module: Any) -> Any:
-    if target_module is not None:
-        return target_module
-    for mod_name in (
-        "exllamav3.modules.quant.exl3_lib.quantize",
-        "exllamav3.conversion.convert",
-        "exllamav3.conversion.quantize",
-    ):
-        try:
-            return importlib.import_module(mod_name)
-        except ModuleNotFoundError:
-            continue
-    raise ModuleNotFoundError(
-        "exllamav3 conversion module not found; pass `target_module` explicitly or install exllamav3."
-    )
-
-
-def _enforce_gate_up_lockstep(bpw_map: dict[str, float]) -> dict[str, float]:
-    """Enforce K_gate == K_up hard constraint (exllamav3 Issue #502), including .w1/.w3."""
-    out = dict(bpw_map)
-    for key, val in list(out.items()):
-        if "gate_proj" in key:
-            up_key = key.replace("gate_proj", "up_proj")
-            if up_key in out and out[up_key] != val:
-                locked = max(float(val), float(out[up_key]))
-                out[key] = locked
-                out[up_key] = locked
-        elif key.endswith(".w1") or ".w1." in key:
-            up_key = key.replace(".w1", ".w3", 1) if ".w1." in key else f"{key[:-3]}.w3"
-            if up_key in out and out[up_key] != val:
-                locked = max(float(val), float(out[up_key]))
-                out[key] = locked
-                out[up_key] = locked
-    return out
-
-
-def _coerce_hout_tensor(ho: Any) -> torch.Tensor | None:
-    """Coerce packed 2-sided Hessian handles or oversized 2D H_out into a torch.Tensor for kron_refit."""
-    if ho is None:
-        return None
-    if not isinstance(ho, torch.Tensor):
-        diag_fn = getattr(ho, "diag", None)
-        if callable(diag_fn):
-            ho = diag_fn()
-        else:
-            return None
-    if not isinstance(ho, torch.Tensor):
-        return None
-    if ho.ndim == 2 and ho.shape[0] > 4096:
-        return torch.diagonal(ho).detach().to(torch.float32).contiguous()
-    return ho
-
-
-def _is_gdn_in_role(role_or_name: str) -> bool:
-    """Return True for GDN recurrent input projections (`in_proj_qkv`, `in_proj_z`, `gdn_in`)."""
-    r = role_or_name.strip().lower()
-    if not r:
-        return False
-    if r == "gdn_in" or "gdn_in" in r:
-        return True
-    return "in_proj_qkv" in r or "in_proj_z" in r
-
-
-def _extract_role_and_name(
-    kwargs: dict[str, Any],
-    quant_args: dict[str, Any] | None,
-    role_resolver: Callable[[str], str] | None,
-) -> tuple[str, str]:
-    """Extract normalized `(role, name)` hints from call kwargs and `quant_args`."""
-    role = str(kwargs.get("role", "") or "")
-    name = str(kwargs.get("name", "") or "")
-    if quant_args is not None:
-        if not role:
-            role = str(quant_args.get("role", "") or "")
-        if not name:
-            name = str(
-                quant_args.get("name")
-                or quant_args.get("key")
-                or quant_args.get("layer_name")
-                or ""
-            )
-    if not role and role_resolver is not None and name:
-        role = str(role_resolver(name) or "")
-    return role, name
-
-
-def _select_qep_alpha(role_or_name: str, cfg: Exl3HookConfig) -> float:
-    """Select QEP correction scaling factor for attention vs MLP/MoE roles."""
-    low = role_or_name.strip().lower()
-    if any(
-        tok in low
-        for tok in (
-            "attn",
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "qkv",
-            "gdn",
-            "linear_attn",
-            "out_proj",
-            "in_proj",
-        )
-    ):
-        return max(0.0, min(1.0, float(cfg.qep_alpha_attn)))
-    return max(0.0, min(1.0, float(cfg.qep_alpha_mlp)))
-
-
-def _maybe_apply_qep_weight(
-    weight: torch.Tensor,
-    quant_args: dict[str, Any] | None,
-    *,
-    role: str,
-    name: str,
-    is_gdn_in: bool,
-    active_cfg: Exl3HookConfig,
-    kwargs: dict[str, Any] | None = None,
-) -> tuple[torch.Tensor, dict[str, Any] | None]:
-    """Optionally apply Kronecker-CoreQ (GPTAQ/QEP) when dual `(X_q, X_bf16)` buffers exist."""
-    if not active_cfg.enable_qep or weight.ndim != 2:
-        return weight, None
-
-    qa = quant_args or {}
-    kw = kwargs or {}
-    x_q = qa.get("X_q")
-    if x_q is None:
-        x_q = qa.get("x_q", qa.get("X_q_cal"))
-    if x_q is None:
-        x_q = kw.get("X_q", kw.get("x_q", kw.get("X_q_cal")))
-
-    x_bf16 = qa.get("X_bf16")
-    if x_bf16 is None:
-        x_bf16 = qa.get("x_bf16", qa.get("X_n_cal"))
-    if x_bf16 is None:
-        x_bf16 = kw.get("X_bf16", kw.get("x_bf16", kw.get("X_n_cal")))
-
-    if not (isinstance(x_q, torch.Tensor) and isinstance(x_bf16, torch.Tensor)):
-        return weight, None
-    if x_q.shape != x_bf16.shape or x_q.shape[-1] != weight.shape[0]:
-        return weight, None
-
-    ho_raw = (
-        None if is_gdn_in else (qa.get("H_out") if qa.get("H_out") is not None else kw.get("H_out"))
-    )
-    if not is_gdn_in and ho_raw is None:
-        ho_raw = qa.get("out_hessian_diag", kw.get("out_hessian_diag"))
-    ho_t = None if is_gdn_in else _coerce_hout_tensor(ho_raw)
-    if ho_t is not None and ho_t.shape[0] != weight.shape[1]:
-        ho_t = None
-
-    sigma_reg = float(qa.get("sigma_reg", kw.get("sigma_reg", 0.025)))
-    w_corr, alpha_kl, h_qq = compute_kronecker_coreq(
-        x_q.to(device=weight.device),
-        x_bf16.to(device=weight.device),
-        weight,
-        ho_t.to(device=weight.device) if ho_t is not None else None,
-        sigma_reg=sigma_reg,
-    )
-    alpha_role = _select_qep_alpha(role or name, active_cfg)
-    w_base = weight.detach().to(torch.float32)
-    w_qep = (w_base + alpha_role * (w_corr.to(torch.float32) - w_base)).to(weight.dtype)
-    return w_qep, {"alpha_kl": float(alpha_kl), "alpha_role": alpha_role, "h_qq": h_qq}
-
-
-def _record_su_meta(
-    su_t: torch.Tensor,
-    quant_args: dict[str, Any],
-    *,
-    k_dim: int,
-    n_dim: int,
-    force_h_out_none: bool = False,
-) -> None:
-    """Stash per-tensor H_out / out_hessian_diag / x_max_abs keyed by su data_ptr for batched refit."""
-    x_max = quant_args.get("x_max_abs")
-    if force_h_out_none:
-        h_out = None
-        ho_diag = None
-    else:
-        h_out = _coerce_hout_tensor(quant_args.get("H_out"))
-        ho_diag = _coerce_hout_tensor(quant_args.get("out_hessian_diag"))
-        if h_out is None and ho_diag is None:
-            h_out = _coerce_hout_tensor(getattr(_TLS, "H_out", None))
-        if h_out is None and ho_diag is None and x_max is None:
-            return
-    store: dict[int, tuple[Any, Any, Any, int, int, bool]] | None = getattr(_TLS, "su_meta", None)
-    if store is None:
-        store = {}
-        _TLS.su_meta = store
-    ptr = int(su_t.data_ptr())
-    store.pop(ptr, None)
-    store[ptr] = (h_out, ho_diag, x_max, int(k_dim), int(n_dim), bool(force_h_out_none))
-    while len(store) > 32768:
-        oldest = next(iter(store))
-        store.pop(oldest, None)
-
-
-def _pop_su_meta_ex(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[bool, Any, Any, bool]:
-    """Pop matching `(found, ho, x_max_abs, force_h_out_none)` for `su_t`."""
-    store: dict[int, tuple[Any, ...]] | None = getattr(_TLS, "su_meta", None)
-    if not store:
-        return False, None, None, False
-    rec = store.pop(int(su_t.data_ptr()), None)
-    if rec is None:
-        return False, None, None, False
-    if len(rec) >= 6:
-        h_out, ho_diag, x_max, rec_k, rec_n, force_none = rec[:6]
-    else:
-        h_out, ho_diag, x_max, rec_k, rec_n = rec
-        force_none = False
-    if rec_k != int(k_dim) or rec_n != int(n_dim):
-        return False, None, None, False
-    if force_none:
-        return True, None, x_max, True
-    ho = h_out if h_out is not None else ho_diag
-    return True, _coerce_hout_tensor(ho), x_max, False
-
-
-def _pop_su_meta(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[Any, Any]:
-    """Pop matching (ho, x_max_abs) for su_t if recorded by _wrapped_regularize."""
-    _found, ho, x_max, _force_none = _pop_su_meta_ex(su_t, k_dim, n_dim)
-    return ho, x_max
-
-
-def _try_kron_refit_single(
-    w_t: torch.Tensor,
-    q_t: torch.Tensor,
-    h_t: torch.Tensor,
-    su_t: torch.Tensor,
-    sv_t: torch.Tensor,
-    ho: Any,
-    x_max: Any,
-    *,
-    rounds: int,
-    active_cfg: Exl3HookConfig,
-    return_weight_q: bool = True,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, float, float] | None:
-    """Try multiplicative Kronecker FP16 scale refit on one tensor; `ho=None` uses `H_out = I`."""
-    if w_t.numel() * 4 > 1_500_000_000:
-        return None
-    ho_t = _coerce_hout_tensor(ho)
-    if ho_t is not None and ho_t.shape[0] != w_t.shape[1]:
-        return None
-    ho = ho_t
-    k_dim, n_dim = w_t.shape
-    work_dt = (
-        torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
-    )
-    su_max_abs: torch.Tensor | None = None
-    if (
-        active_cfg.enable_overflow_guard
-        and isinstance(x_max, torch.Tensor)
-        and x_max.numel() == k_dim
-    ):
-        xmax_f = x_max.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs()
-        su_abs = (
-            su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
-        )
-        su_max_abs = ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs
-    r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
-    c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
-    try:
-        res_refit = refit_scales_kronecker_fp16(
-            w_t,
-            q_t,
-            h_t,
-            ho,
-            r_ones,
-            c_ones,
-            rounds=rounds,
-            su_max_abs=su_max_abs,
-            return_losses=True,
-        )
-        r_16, c_16, e_before, e_after, den_raw = res_refit  # type: ignore[misc]
-        if e_after <= e_before and bool((r_16 > 0).all()) and bool((c_16 > 0).all()):
-            den_e = max(den_raw, 1e-30)
-            su_f = su_t.detach().to(device=q_t.device, dtype=torch.float32).reshape(k_dim)
-            sv_f = sv_t.detach().to(device=q_t.device, dtype=torch.float32).reshape(n_dim)
-            r_f = r_16.to(device=q_t.device, dtype=torch.float32).reshape(k_dim)
-            c_f = c_16.to(device=q_t.device, dtype=torch.float32).reshape(n_dim)
-            # Snap stored suh/svh directly to FP16 so quantized scales match the effective multiplier.
-            su_16 = (su_f * r_f).to(torch.float16).to(torch.float32)
-            sv_16 = (sv_f * c_f).to(torch.float16).to(torch.float32)
-            r_eff = torch.where(
-                su_f.abs() > 1e-12, su_16 / su_f.abs().clamp(min=1e-12).copysign(su_f), r_f
-            )
-            c_eff = torch.where(
-                sv_f.abs() > 1e-12, sv_16 / sv_f.abs().clamp(min=1e-12).copysign(sv_f), c_f
-            )
-            if not (bool((r_eff > 0).all()) and bool((c_eff > 0).all())):
-                r_eff, c_eff = r_f, c_f
-                su_16, sv_16 = su_f * r_f, sv_f * c_f
-            q_new: torch.Tensor | None = None
-            if return_weight_q:
-                q_new = (
-                    q_t
-                    * r_eff.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
-                    * c_eff.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
-                )
-            su_new = su_16.to(device=su_t.device, dtype=su_t.dtype).view(su_t.shape)
-            sv_new = sv_16.to(device=sv_t.device, dtype=sv_t.dtype).view(sv_t.shape)
-            return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
-    except RuntimeError:
-        return None
-    return None
+from ..ldlq.ext_kernels import PATCH_MARKER
+from ..ldlq.hessian import apply_gdn_diag_damping
+from .contract_check import env_disabled
 
 
 def install_exl3_hooks(
@@ -373,6 +50,8 @@ def install_exl3_hooks(
     Idempotent: re-installing updates configuration without double-wrapping original functions.
     """
     cfg = config or Exl3HookConfig()
+    if env_disabled("PACK_LLAMA_DISABLE_ENCODE_HOOKS"):
+        return {"disabled": True}
     mod = _resolve_exl3_convert_module(target_module)
     mod_id = id(mod)
 
@@ -1233,3 +912,5 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
                 entry["cholesky_cache"].clear()
         _ACTIVE_HOOKS.clear()
         return True
+
+__all__ = ["install_exl3_hooks", "remove_exl3_hooks"]

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntFlag
 from pathlib import Path
 from typing import Any, Literal
 
-MethodTag = Literal["pack_llama_v2", "honkquant_v1"]
+MethodTag = Literal["pack_llama_v3", "pack_llama_v2", "honkquant_v1"]
 AllocMode = Literal["auto", "sc", "flat"]
 PolishMode = Literal["auto", "off", "ridge", "fast", "full", "deep"]
 
@@ -275,3 +277,92 @@ class BenchRecord:
             "contract_ok": self.contract_ok,
             "peak_rss_mb": self.peak_rss_mb,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class QuantJobConfig:
+    in_dir: Path
+    work_dir: Path
+    out_dir: Path
+    target_bpw: float
+    head_bits: float | None = None
+    vision_bits: int = 6
+    mtp_bits: float = 3.0
+    ngram_bits: int | None = None
+    ngram_file: Path | None = None
+    embed_bits: int = 16
+    cal_rows: int = 250
+    cal_cols: int = 2048
+    cal_data: Path | None = None
+    polish_val_data: Path | None = None
+    stock_cal: bool = False
+    hessians_dir: Path | None = None
+    hessians_one_sided: bool = False
+    out_scales: str = "auto"
+    hessians_reg: float | None = 0.10
+    recipe_path: Path | None = None
+    prep_dir: Path | None = None
+    devices: str = "0"
+    shard_size_mb: int = 8192
+    moe_affinity_eps: float = 0.01
+    moe_affinity_rows: int = 262144
+    no_swap: bool = False
+    checkpoint_interval: int | None = None
+    resume: bool = False
+    effort: str = "standard"
+    polish_mode: str = "auto"
+    enable_salience_suh: bool = False
+    enable_slab_out_scales: bool = True
+    enable_quadratic_moe_h: bool = True
+    enable_hot_first: bool = True
+    enable_two_sided_refit: bool = True
+    enable_fp16_gauge_balance: bool = True
+    enable_viterbi_v2: bool = True
+    enable_ungated_moe_affinity: bool = True
+    enable_adjoint_alloc: bool = False
+    enable_sinkhorn_fisher: bool = True
+    enable_sign_search: bool = False
+    sign_search_trials: int = 0
+    kron_refit_rounds: int = 2
+    enable_cholesky_cache: bool = True
+    enable_eptp: bool = False
+    eptp_max_tensors: int = 48
+    polish_norms: bool = True
+    polish_huber_delta: float = -1.0
+    polish_conf_gamma: float = 0.5
+    polish_ulp_snap: bool = True
+    auto_polish_mix: bool = True
+    feed_cold_experts: bool = True
+    polish_onpolicy_frac: float | None = None
+    disable_onq: bool = False
+    sigma_reg_out_floor: float = 0.05
+    probe_bpw: float = 2.5
+    alloc_mode: str = "auto"
+    dry_run: bool = False
+    explicit_bits: bool = True
+    sc_general_mix: float = 0.15
+    config_path: Path | None = None
+
+
+ConvertConfig = QuantJobConfig
+
+
+def parse_bits_spec(raw: str | float | int | Sequence[float]) -> list[float]:
+    """Parse a single bitrate (e.g. '4.0') or comma-separated batch list (e.g. '2.5,3.0,3.5,4.0')."""
+    if isinstance(raw, (int, float)):
+        return [float(raw)]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        vals = [float(v) for v in raw]
+        if not vals:
+            raise ValueError("bits list must not be empty")
+        return vals
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"invalid --bits value: {raw!r}")
+    out: list[float] = []
+    for p in parts:
+        v = float(p)
+        if not math.isfinite(v) or v <= 0.0:
+            raise ValueError(f"invalid bitrate {p!r} in {raw!r}")
+        out.append(v)
+    return out

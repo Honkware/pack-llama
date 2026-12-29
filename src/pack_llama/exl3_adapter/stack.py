@@ -1,4 +1,4 @@
-"""Unified Exl3HookStack context manager for reversible in-process exllamav3 monkey-patching."""
+"""Unified Exl3HookStack context manager for reversible in-process exllamav3 hooks."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 
 class Exl3HookStack:
-    """Re-entrant LIFO hook stack owning install, teardown, and cache clearing for exllamav3 hooks."""
+    """Re-entrant LIFO hook stack owning install, teardown, and cache clearing for exllamav3."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -52,7 +52,7 @@ class Exl3HookStack:
             return tuple(name for name, _ in self._stack)
 
     def close(self) -> list[tuple[str, Exception]]:
-        """Tear down all registered hooks in strict LIFO order; returns any teardown errors."""
+        """Tear down all registered hooks in strict LIFO order; return any teardown errors."""
         errors: list[tuple[str, Exception]] = []
         with self._lock:
             while self._stack:

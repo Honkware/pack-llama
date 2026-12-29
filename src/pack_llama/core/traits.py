@@ -697,3 +697,15 @@ def inspect_topology(
         partial_rotary_factor=partial_rotary,
         traits=traits,
     )
+
+
+def is_consolidated_mxfp4_checkpoint(model_dir: Path | str) -> bool:
+    """Return True when a directory holds consolidated safetensors plus params.json."""
+    root = Path(model_dir)
+    if (root / "config.json").is_file():
+        return False
+    if not (root / "params.json").is_file():
+        return False
+    if (root / "consolidated.safetensors.index.json").is_file():
+        return True
+    return any(root.glob("consolidated*.safetensors"))

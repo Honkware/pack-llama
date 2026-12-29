@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from ..specs import ArchTrait
+from ..core.specs import ArchTrait
 from .scales import (
     FP16_OVERFLOW_LIMIT,
     _is_gdn_out_role,

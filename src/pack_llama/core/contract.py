@@ -14,8 +14,8 @@ import torch
 from .specs import ModelTopology
 from .traits import inspect_topology, read_safetensors_header
 
-METHOD_ID = "pack_llama_v2"
-LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
+METHOD_ID = "pack_llama_v3"
+LEGACY_METHOD_IDS: frozenset[str] = frozenset({"pack_llama_v2", "honkquant_v1"})
 SUPPORTED_METHOD_IDS: frozenset[str] = frozenset({METHOD_ID, *LEGACY_METHOD_IDS})
 CODEBOOK_LOCK = "mul1"
 GLIMMER_EOS_TOKEN_ID = 200008
