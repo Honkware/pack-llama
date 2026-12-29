@@ -14,8 +14,8 @@ import yaml
 from scipy.optimize import Bounds, LinearConstraint, brentq, milp
 from scipy.sparse import csc_matrix
 
-from ..geometry import classify_tensor_role
-from ..specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
+from ..core.geometry import classify_tensor_role
+from ..core.specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
 
 CODEBOOK_LOCK = "mul1"
 VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
@@ -1176,7 +1176,7 @@ def write_recipe_yaml(recipe: dict[str, Any], out_path: Path | str) -> Path:
 
 
 def _pack_upper_tri_f32(mat: Any) -> Any:
-    from ..sym_ops import pack_upper_tri
+    from ..core.sym_ops import pack_upper_tri
 
     return pack_upper_tri(mat).cpu()
 

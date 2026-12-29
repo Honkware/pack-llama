@@ -1,22 +1,7 @@
-"""DFlash-2 drafter quantization, target-weighted ridge polish, and tau benchmarking."""
+"""Tier 6 speculative drafter quantization, head adapters, and tau benchmarking."""
 
 from __future__ import annotations
 
-from .dfly import (
-    _apply_k_rope_ctx,
-    _apply_rms_weight,
-    _apply_rope_torch,
-    _build_masked_draft_block,
-    _dflash2_block_attention_forward,
-    _dflash2_block_autograd_forward,
-    _extract_linear_weight_oi,
-    _grouped_dynamic_convolve_torch,
-    _hess_dir_has_hout_diag,
-    _load_hess_meta,
-    capture_draft_hessians_prefill,
-    should_hot_patch,
-    shrink_hessian_toward_diag,
-)
 from .eval import (
     _build_draft_convert_argv,
     _eval_single_drafter_live,
@@ -27,17 +12,38 @@ from .eval import (
     run_draft_job,
     summarize_tau_stats,
 )
-from .polish import (
+from .heads import (
+    DFlashHeadAdapter,
+    DFlyHeadAdapter,
+    MtpHeadAdapter,
+    select_head_adapter,
+)
+from .heads.dflash import run_draft_dpal_e2e_polish
+from .heads.dflash_ridge import (
     _cache_fingerprint,
     _capture_target_states_live,
     _find_svh_shards,
     _polish_target_keys,
     build_or_load_target_cache,
     compute_target_acceptance_weights,
-    run_draft_dpal_e2e_polish,
     run_draft_weighted_ridge_polish,
     solve_weighted_draft_logit_ridge,
 )
+from .heads.dfly import (
+    _apply_k_rope_ctx,
+    _apply_rms_weight,
+    _apply_rope_torch,
+    _build_masked_draft_block,
+    _dflash2_block_attention_forward,
+    _dflash2_block_autograd_forward,
+    _extract_linear_weight_oi,
+    _grouped_dynamic_convolve_torch,
+    _hess_dir_has_hout_diag,
+    _load_hess_meta,
+    should_hot_patch,
+    shrink_hessian_toward_diag,
+)
+from .heads.dfly_capture import capture_draft_hessians_prefill
 from .recipe import (
     _HIGH_FLOOR_ROLES,
     _PINNED_16BIT_ROLES,
@@ -63,12 +69,15 @@ from .recipe import (
 
 __all__ = [
     "DEFAULT_DRAFT_BPW",
+    "DFlashHeadAdapter",
+    "DFlyHeadAdapter",
     "DRAFT_CACHE_MAX_BYTES",
     "DRAFT_EVAL_SUITE_50",
     "DRAFT_PROMPT_SUITE",
     "DraftJobConfig",
     "DraftTargetCache",
     "DrafterProfile",
+    "MtpHeadAdapter",
     "_HIGH_FLOOR_ROLES",
     "_PINNED_16BIT_ROLES",
     "_QUANTIZABLE_DRAFT_ROLES",
@@ -108,6 +117,7 @@ __all__ = [
     "run_draft_dpal_e2e_polish",
     "run_draft_job",
     "run_draft_weighted_ridge_polish",
+    "select_head_adapter",
     "should_hot_patch",
     "shrink_hessian_toward_diag",
     "solve_weighted_draft_logit_ridge",

@@ -15,18 +15,18 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ..contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
-from ..draft_opt import optimal_shrink_hessian, recommend_hreg
-from ..fast_2sided import install_fast_2sided_hooks, remove_fast_2sided_hooks
-from ..mtp_opt import (
+from ..core.contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
+from ..core.traits import inspect_topology
+from ..ldlq.ribbon_2s import install_fast_2sided_hooks, remove_fast_2sided_hooks
+from .dfly import should_hot_patch
+from .heads.dflash_opt import optimal_shrink_hessian, recommend_hreg
+from .heads.mtp import (
     DEFAULT_MTP_CAL_PROMPTS,
     apply_svh_scale_inplace,
     build_mtp_h_data,
     solve_gated_svh_ridge,
 )
-from ..traits import inspect_topology
-from .dfly import should_hot_patch
-from .qwen4_mtp_model import Qwen4ExpMTPConfig
+from .heads.mtp_model import Qwen4ExpMTPConfig
 from .qwen4_mtp_train import (
     Qwen4HSMDistillConfig,
     distill_qwen4_mtp_hsm,

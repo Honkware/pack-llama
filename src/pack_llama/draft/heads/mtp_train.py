@@ -20,9 +20,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
-from ..mtp_opt import assert_no_wiki_c4_drafter_rows, require_quantized_target_dir
-from ..traits import read_safetensors_header
-from .qwen4_mtp_model import Qwen4ExpMTPConfig, Qwen4ExpMTPModel
+from ...core.traits import read_safetensors_header
+from .mtp import assert_no_wiki_c4_drafter_rows, require_quantized_target_dir
+from .mtp_model import Qwen4ExpMTPConfig, Qwen4ExpMTPModel
 
 # Balanced multi-domain prompt pools matching 40% code/agentic, 25% math/reasoning <think>,
 # 20% chat, 15% long-ctx/translation.

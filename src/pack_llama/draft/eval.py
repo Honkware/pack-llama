@@ -12,19 +12,19 @@ from typing import Any
 
 import torch
 
-from ..config import write_run_config
-from ..contract import (
+from ..core.config import write_run_config
+from ..core.contract import (
     assert_export_contract,
     inspect_model_topology,
-)
-from ..draft_opt import (
-    compute_survival_weighted_token_weights,
-    recommend_hreg,
 )
 from .dfly import (
     _hess_dir_has_hout_diag,
     _load_hess_meta,
     capture_draft_hessians_prefill,
+)
+from .heads.dflash_opt import (
+    compute_survival_weighted_token_weights,
+    recommend_hreg,
 )
 from .polish import (
     build_or_load_target_cache,
@@ -940,7 +940,7 @@ def run_draft_job(
         },
     )
 
-    from ..contract import stamp_provenance
+    from ..core.contract import stamp_provenance
 
     stamp_provenance(
         cfg.out_dir,

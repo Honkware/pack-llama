@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from ..contract import load_shard_map, patch_tensors_in_place_batched
+from ..core.contract import load_shard_map, patch_tensors_in_place_batched
 
 
 def _select_ulp_fp16_quadratic(

@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from ..allocate import TensorGroupSens, solve_joint_milp
-from ..contract import (
+from ..core.contract import (
     inspect_model_topology,
     read_safetensors_header,
 )
-from ..geometry import classify_tensor_role
-from ..specs import ModelTopology
+from ..core.geometry import classify_tensor_role
+from ..core.specs import ModelTopology
 
 DRAFT_CACHE_MAX_BYTES = 6 * 1024**3
 DEFAULT_DRAFT_BPW = 6.0

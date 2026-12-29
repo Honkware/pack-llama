@@ -2,7 +2,31 @@
 
 from __future__ import annotations
 
-from ..specs import ModelTopology
+from ..core.specs import ModelTopology
+from .anchors import (
+    _block_group_key,
+    _estimate_scalar_rfn_anchor,
+    build_moe_hybrid_recipe,
+    build_two_level_tensor_milp_recipe,
+    disaggregate_block_kl_to_tensors,
+    gate_lm_head_bits,
+    shrink_per_tensor_alpha,
+)
+from .block_kl import (
+    _evict_module_weights_to_meta,
+    _find_decoder_layer_list,
+    _find_final_norm,
+    _find_input_embedding,
+    _find_output_head,
+    _init_empty_parameters,
+    _instantiate_hf_model_meta,
+    _is_non_text_module_name,
+    _load_hf_model_resident,
+    _materialize_module_weights,
+    _SafetensorsWeightReader,
+    _set_nested_attr,
+    measure_adjoint_sensitivities_streamed,
+)
 from .milp import (
     _EMPIRICAL_EXL3_RD,
     _EXPERT_IDX_RE,
@@ -43,57 +67,23 @@ from .milp import (
     write_recipe_yaml,
 )
 from .recipe import (
-    _block_group_key,
     _estimate_ref_bf16_bytes,
     _measure_block_kl_exl3_streamed,
     _measure_block_kl_hf_streamed,
-    build_moe_hybrid_recipe,
-    build_two_level_tensor_milp_recipe,
-    disaggregate_block_kl_to_tensors,
-    gate_lm_head_bits,
     measure_exact_block_kl_recipe,
 )
 from .sensitivity import (
     _NON_TEXT_MODULE_SUBSTRINGS,
-    _evict_module_weights_to_meta,
-    _find_decoder_layer_list,
-    _find_final_norm,
-    _find_input_embedding,
-    _find_output_head,
     _hf_auto_model_classes,
-    _init_empty_parameters,
-    _instantiate_hf_model_meta,
-    _is_non_text_module_name,
-    _load_hf_model_resident,
     _make_evict_autograd_fn,
-    _materialize_module_weights,
     _pack_equal_length_batches,
-    _SafetensorsWeightReader,
-    _set_nested_attr,
     build_adjoint_milp_recipe,
     build_adjoint_milp_recipe_streamed,
     measure_adjoint_sensitivities,
-    measure_adjoint_sensitivities_streamed,
 )
-from .shaped_sens import (
-    _act_and_deriv_sq,
-    _apply_norm_2d,
-    _collapse_state_2d,
-    _collect_shaped_targets,
-    _compute_exact_logit_fisher_diag,
-    _estimate_scalar_rfn_anchor,
-    _get_exl3_linear_weight,
-    _is_exl3_linear_like,
-    _is_hf_arch_unsupported_error,
-    _load_mod_deferred,
-    _match_vector_len,
-    _norm_weight_vec,
-    _pullback_linear_diag,
-    _sanitize_hout_diag,
-    measure_hout_diag_exl3_native,
-    measure_shaped_noise_sensitivities,
-    shrink_per_tensor_alpha,
-)
+from .shaped_helpers import _is_hf_arch_unsupported_error
+from .shaped_ldlq import measure_shaped_noise_sensitivities
+from .shaped_stream import measure_hout_diag_exl3_native
 
 __all__ = [
     "AllocationSolution",

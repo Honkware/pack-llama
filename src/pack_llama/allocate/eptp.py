@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from .hessian import shrink_lw_qis
+from ..ldlq.hessian import shrink_lw_qis
 
 
 def select_top_kl_tensors(
@@ -307,7 +307,7 @@ def _load_hout_for_key(hessians_dir: Any, key: str) -> torch.Tensor | None:
             if "hout_diag" in keys:
                 return f.get_tensor("hout_diag").float()
             if "hout" in keys:
-                from .hessian import unpack_upper_tri
+                from ..ldlq.hessian import unpack_upper_tri
 
                 packed = f.get_tensor("hout").float()
                 n = int(round((math.sqrt(1.0 + 8.0 * packed.numel()) - 1.0) / 2.0))
@@ -339,7 +339,7 @@ def _load_hin_for_key(
         if raw.ndim == 2 and raw.shape[0] == raw.shape[1]:
             mat = 0.5 * (raw + raw.T)
         elif raw.ndim == 1:
-            from .hessian import unpack_upper_tri
+            from ..ldlq.hessian import unpack_upper_tri
 
             n = int(round((math.sqrt(1.0 + 8.0 * raw.numel()) - 1.0) / 2.0))
             if n * (n + 1) // 2 != raw.numel():
@@ -482,7 +482,7 @@ def _forward_hf_layers_streamed(
     offloader: Any,
 ) -> torch.Tensor:
     """Run an HF causal LM forward layer-by-layer with `StreamedBlockOffloader`."""
-    from .polish import TemporaryDeviceContext
+    from ..polish import TemporaryDeviceContext
 
     ids = batch if batch.ndim == 2 else batch.unsqueeze(0)
     base = getattr(model, "model", getattr(model, "transformer", None))
@@ -544,7 +544,7 @@ def cache_teacher_pre_head_streamed(
     min_offload_bytes: int = 65536,
 ) -> list[torch.Tensor]:
     """Compute teacher pre-head hidden states one transformer block at a time via `StreamedBlockOffloader`."""
-    from .polish import StreamedBlockOffloader
+    from ..polish import StreamedBlockOffloader
 
     base = getattr(model, "model", getattr(model, "transformer", None))
     layers = getattr(base, "layers", getattr(base, "h", None)) if base is not None else None
@@ -597,7 +597,7 @@ def run_exl3_eptp_job(
     from safetensors import safe_open
     from transformers import AutoModelForCausalLM
 
-    from .polish import (
+    from ..polish import (
         StreamedBlockOffloader,
         _chunked_kl_per_token,
         _extract_logit_scaling,

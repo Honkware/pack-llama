@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..verify import compute_ppl_from_nll, detect_reasoning_loop
+from .verify_metrics import compute_ppl_from_nll, detect_reasoning_loop
 
 
 def block_bootstrap_ci(

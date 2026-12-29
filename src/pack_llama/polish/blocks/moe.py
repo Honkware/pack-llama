@@ -11,11 +11,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .autograd import (
+from ..autograd import (
     _HAS_EXLLAMAV3_EXT,
     _fwht_128,
     exllamav3_ext,
 )
+from .hyper_residual import Qwen4DenseMLP
 from .triton_kernels import _HAS_TRITON, triton_grouped_mm
 
 _HAS_RECONSTRUCT_HAD_BATCH = bool(
@@ -478,3 +479,100 @@ class Qwen4GroupedMoEExperts(nn.Module):
         up = self.up_proj(x_sorted, sorted_e, offs)
         act = F.silu(gate.float()).to(x_sorted.dtype) * up
         return self.down_proj(act, sorted_e, offs)
+
+
+class Qwen4MoEMLP(nn.Module):  # generic sparse MoE block
+    """Sparse active-expert BlockSparseMLP with frozen FP32 router and gated shared expert."""
+
+    def __init__(
+        self,
+        router_w: torch.Tensor,
+        top_k: int,
+        experts: Sequence[Qwen4DenseMLP] = (),
+        *,
+        shared_expert: Qwen4DenseMLP | None = None,
+        shared_expert_gate_w: torch.Tensor | None = None,
+        grouped_experts: Qwen4GroupedMoEExperts | None = None,
+    ) -> None:
+        super().__init__()
+        self.router_w: torch.Tensor
+        self.register_buffer("router_w", router_w.detach().float().clone(), persistent=False)
+        self.top_k = int(top_k)
+        self.experts = nn.ModuleList(experts)
+        self.grouped_experts = grouped_experts
+        self.shared_expert = shared_expert
+        if shared_expert_gate_w is not None:
+            self.register_buffer(
+                "shared_expert_gate_w",
+                shared_expert_gate_w.detach().float().clone(),
+                persistent=False,
+            )
+        else:
+            self.shared_expert_gate_w: torch.Tensor | None = None
+        self.last_active_experts: int = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        hidden = orig_shape[-1]
+        x_flat = x.reshape(-1, hidden)
+        num_tok = x_flat.shape[0]
+        num_experts = (
+            int(self.grouped_experts.gate_proj._meta.num_experts)
+            if self.grouped_experts is not None
+            else len(self.experts)
+        )
+
+        k_eff = min(self.top_k, num_experts)
+        logits = F.linear(x_flat.float(), self.router_w.float())
+        probs = torch.softmax(logits, dim=-1)
+        topk_w, topk_idx = torch.topk(probs, k=k_eff, dim=-1)
+        topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+        # Single GPU sort + single bincount replaces 256x torch.where syncs per layer.
+        flat_e = topk_idx.reshape(-1)
+        order = torch.argsort(flat_e, stable=True)
+        sorted_e = flat_e.index_select(0, order)
+        counts_t = torch.bincount(sorted_e, minlength=num_experts)
+        tok_order = order // k_eff
+        x_sorted = x_flat.index_select(0, tok_order)
+
+        if self.grouped_experts is not None:
+            # Zero-sync path: keep offs on device and avoid .tolist().
+            offs = torch.cumsum(counts_t, dim=0, dtype=torch.int32)
+            y_all = self.grouped_experts(x_sorted, sorted_e, offs).float()
+            self.last_active_experts = num_experts
+            w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+            out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device).index_add(
+                0, tok_order, y_all * w_sorted
+            )
+        else:
+            counts = counts_t.tolist()
+            y_chunks: list[torch.Tensor] = []
+            active_count = 0
+            offset = 0
+            for e_id, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                active_count += 1
+                x_e = x_sorted.narrow(0, offset, cnt)
+                y_chunks.append(self.experts[e_id](x_e).float())
+                offset += cnt
+            self.last_active_experts = active_count
+
+            if y_chunks:
+                y_all = torch.cat(y_chunks, dim=0)
+                w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+                out = torch.zeros(
+                    (num_tok, hidden), dtype=torch.float32, device=x.device
+                ).index_add(0, tok_order, y_all * w_sorted)
+            else:
+                out = torch.zeros((num_tok, hidden), dtype=torch.float32, device=x.device)
+
+        if self.shared_expert is not None:
+            sh = self.shared_expert(x_flat).float()
+            if self.shared_expert_gate_w is not None:
+                gate = torch.sigmoid(F.linear(x_flat.float(), self.shared_expert_gate_w.float()))
+                sh = sh * gate
+            out = out + sh
+
+        return out.reshape(orig_shape).to(x.dtype)

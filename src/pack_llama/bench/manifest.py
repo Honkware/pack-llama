@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..decontam import build_ngram_index, find_ngram_overlaps, tokenize_words
+from ..calibration.decontam import build_ngram_index, find_ngram_overlaps, tokenize_words
 
 DEFAULT_MANIFEST_REPO = "Honkware/pack-llama-checkpoints"
 _REPO_ROOT = Path(__file__).resolve().parents[3]

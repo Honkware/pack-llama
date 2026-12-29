@@ -11,8 +11,8 @@ from typing import Any
 
 import torch
 
-from ..contract import VALID_EXL3_BITS
-from ..specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
+from ..core.contract import VALID_EXL3_BITS
+from ..core.specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
 from .stream import (
     _can_use_hgemm,
     prepare_fp16_with_pow2_scale,
@@ -385,7 +385,7 @@ def compute_l2_slice_cols(
             if env_val > 0:
                 return max(128, (env_val // 128) * 128)
         except ValueError:
-            pass
+            pass  # ignore: malformed PACK_LLAMA_SLICE_COLS falls back to L2 auto sizing
 
     l2_bytes = 0 if l2_cache_bytes is None else int(l2_cache_bytes)
     if (

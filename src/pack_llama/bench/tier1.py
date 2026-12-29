@@ -10,15 +10,6 @@ from typing import Any
 
 import numpy as np
 
-from ..verify import (
-    evaluate_unbound_ship_gates,
-    score_boundary_first_window_kld,
-    score_creative_diversity,
-    score_creative_entropy_delta,
-    score_first_token_margin_law,
-    score_multiturn_rp_consistency,
-    score_prefix_anchored_compliance,
-)
 from .manifest import load_m_final_manifest, verify_eval_disjoint_from_cal
 from .runners import (
     DEFAULT_KV_MODES,
@@ -32,6 +23,15 @@ from .runners import (
     load_selfgen_trace,
 )
 from .stats import block_bootstrap_ci, compute_think_health
+from .verify_metrics import (
+    evaluate_unbound_ship_gates,
+    score_boundary_first_window_kld,
+    score_creative_diversity,
+    score_creative_entropy_delta,
+    score_first_token_margin_law,
+    score_multiturn_rp_consistency,
+    score_prefix_anchored_compliance,
+)
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
