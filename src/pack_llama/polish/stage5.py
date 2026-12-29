@@ -694,6 +694,37 @@ def _check_gdn_long_context_batches(
     return max_seq >= int(min_seqlen), max_seq
 
 
+_NON_TEXT_MODULE_TOKENS = (
+    "vision_tower",
+    "vision_encoder",
+    "vision_model",
+    "visual.",
+    "v.blk.",
+    "multi_modal_projector",
+    "mm_projector",
+    "merger",
+    "vision_language_adapter",
+    "mtp",
+)
+
+
+def _is_non_text_module_name(name: str) -> bool:
+    low = name.lower()
+    if low == "visual" or low.endswith(".visual"):
+        return True
+    return any(tok in low for tok in _NON_TEXT_MODULE_TOKENS)
+
+
+def _is_lm_head_module_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        low == "lm_head"
+        or low.startswith("lm_head.")
+        or ".lm_head." in low
+        or low.endswith(".lm_head")
+    )
+
+
 def _build_skeleton_from_quant_dir(
     ref_dir: Path,
     quant_dir: Path,
@@ -702,18 +733,29 @@ def _build_skeleton_from_quant_dir(
 ) -> torch.nn.Module | None:
     """Build a CPU model skeleton without loading a full 100 GB BF16 copy of ref_dir.
 
-    Instantiates config structure on meta device and materializes only non-trellis weights
-    already present in quant_dir (leaving quantized linear weights as tiny placeholders
-    until Pass 2 swaps them for _CompressedEXL3Linear). Returns None if unsupported.
+    Instantiates config structure with meta parameters (preserving real CPU buffers when
+    accelerate is available) and materializes only non-trellis weights already present in
+    quant_dir (leaving quantized linear weights as tiny placeholders until Pass 2 swaps
+    them for _CompressedEXL3Linear). Returns None if unsupported.
     """
     import transformers as _tf
     from safetensors import safe_open
     from transformers import AutoConfig, AutoModelForCausalLM
 
     try:
+        from accelerate import init_empty_weights
+    except Exception:
+        init_empty_weights = None
+
+    try:
         cfg = AutoConfig.from_pretrained(str(ref_dir), trust_remote_code=True)
         mdl: torch.nn.Module | None = None
-        with torch.device("meta"):
+        init_ctx: Any = (
+            init_empty_weights(include_buffers=False)
+            if init_empty_weights is not None
+            else torch.device("meta")
+        )
+        with init_ctx:
             try:
                 mdl = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
             except (ValueError, KeyError):
@@ -739,18 +781,6 @@ def _build_skeleton_from_quant_dir(
     # Identify non-trellis keys supplied by quant_dir (exclude .trellis/.suh/.svh/.mcg/.mul1).
     quant_bases = {k[: -len(".trellis")] for k in shard_map if k.endswith(".trellis")}
     shard_cache: dict[str, dict[str, torch.Tensor]] = {}
-    non_text_tokens = (
-        "vision_tower",
-        "vision_encoder",
-        "vision_model",
-        "visual.",
-        "v.blk.",
-        "multi_modal_projector",
-        "mm_projector",
-        "merger",
-        "vision_language_adapter",
-        "mtp",
-    )
 
     def _load_q(key: str) -> torch.Tensor | None:
         rel = shard_map.get(key)
@@ -778,10 +808,8 @@ def _build_skeleton_from_quant_dir(
                 mod._parameters[pname] = torch.nn.Parameter(
                     q_val.detach().to(device="cpu", dtype=load_dt), requires_grad=False
                 )
-            elif full_key.endswith("lm_head.weight") or any(
-                tok in full_key.lower() for tok in non_text_tokens
-            ):
-                # Stage-5 text polish streams text decoder blocks only and supplies lm_head_w
+            elif full_key.endswith("lm_head.weight") or _is_non_text_module_name(full_key):
+                # Stage-5 text polish runs text decoder blocks only and supplies lm_head_w
                 # separately from Pass 1; stub unused vision/MTP or tied lm_head meta weights.
                 stub_dt = load_dt if param.is_floating_point() else param.dtype
                 mod._parameters[pname] = torch.nn.Parameter(
@@ -792,13 +820,13 @@ def _build_skeleton_from_quant_dir(
                 shard_cache.clear()
                 return None
         for bname, buf in list(mod._buffers.items()):
-            if buf is None or buf.device.type != "meta":
+            if buf is None:
                 continue
             full_key = f"{name}.{bname}" if name else bname
             q_buf = _load_q(full_key)
             if q_buf is not None and tuple(q_buf.shape) == tuple(buf.shape):
                 mod._buffers[bname] = q_buf.detach().to(device="cpu")
-            else:
+            elif buf.device.type == "meta":
                 mod._buffers[bname] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
 
     shard_cache.clear()
@@ -994,68 +1022,69 @@ def run_exl3_torch_polish(
     teacher: Any = None
 
     reused_quant_skeleton = False
-    if use_stream:
-        resolved_cache_path = resolve_teacher_cache_path(root, teacher_cache_path)
-        save_cache_target = (
-            resolved_cache_path
-            if (resolved_cache_path is not None and resolved_cache_path.suffix.lower() != ".pt")
-            else None
-        )
-        cache_fp = (
-            _teacher_cache_fingerprint(ref_path, train_batches, val_batches)
-            if resolved_cache_path is not None
-            else None
-        )
+    resolved_cache_path = resolve_teacher_cache_path(root, teacher_cache_path)
+    save_cache_target = (
+        resolved_cache_path
+        if (resolved_cache_path is not None and resolved_cache_path.suffix.lower() != ".pt")
+        else None
+    )
+    cache_fp = (
+        _teacher_cache_fingerprint(ref_path, train_batches, val_batches)
+        if resolved_cache_path is not None
+        else None
+    )
 
-        def _try_save_cache(
-            lm_head_t: torch.Tensor,
-            tr_h: list[torch.Tensor],
-            va_h: list[torch.Tensor],
-        ) -> None:
-            if save_cache_target is None:
-                return
-            try:
-                _save_teacher_cache(
-                    save_cache_target,
-                    lm_head_t,
-                    tr_h,
-                    va_h,
-                    fingerprint=cache_fp,
-                )
-                print(
-                    f"[pack-llama] stage5 saved teacher cache: {save_cache_target} "
-                    f"(tr={len(tr_h)}, va={len(va_h)})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            except OSError as exc:
-                print(
-                    f"[pack-llama] warn: could not save teacher cache {save_cache_target}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-        if resolved_cache_path is not None:
-            cached = _load_teacher_cache(
-                resolved_cache_path,
-                len(train_batches),
-                len(val_batches),
-                expected_fingerprint=cache_fp,
+    def _try_save_cache(
+        lm_head_t: torch.Tensor,
+        tr_h: list[torch.Tensor],
+        va_h: list[torch.Tensor],
+    ) -> None:
+        if save_cache_target is None:
+            return
+        try:
+            _save_teacher_cache(
+                save_cache_target,
+                lm_head_t,
+                tr_h,
+                va_h,
+                fingerprint=cache_fp,
             )
-            if cached is not None:
-                lm_head_cpu, teacher_train, teacher_val = cached
-                lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
-                c_mult, c_cap = _read_logit_scaling_from_dir(ref_path)
-                if output_multiplier is None:
-                    eff_out_mult = c_mult
-                if final_logit_softcapping is None:
-                    eff_softcap = c_cap
-                print(
-                    f"[pack-llama] stage5 reused teacher cache: {resolved_cache_path} "
-                    f"(tr={len(teacher_train)}, va={len(teacher_val)})",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            print(
+                f"[pack-llama] stage5 saved teacher cache: {save_cache_target} "
+                f"(tr={len(tr_h)}, va={len(va_h)})",
+                file=sys.stderr,
+                flush=True,
+            )
+        except OSError as exc:
+            print(
+                f"[pack-llama] warn: could not save teacher cache {save_cache_target}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if resolved_cache_path is not None:
+        cached = _load_teacher_cache(
+            resolved_cache_path,
+            len(train_batches),
+            len(val_batches),
+            expected_fingerprint=cache_fp,
+        )
+        if cached is not None:
+            lm_head_cpu, teacher_train, teacher_val = cached
+            lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
+            c_mult, c_cap = _read_logit_scaling_from_dir(ref_path)
+            if output_multiplier is None:
+                eff_out_mult = c_mult
+            if final_logit_softcapping is None:
+                eff_softcap = c_cap
+            print(
+                f"[pack-llama] stage5 reused teacher cache: {resolved_cache_path} "
+                f"(tr={len(teacher_train)}, va={len(teacher_val)})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if use_stream:
         if teacher_train is None or teacher_val is None or lm_head_w is None:
             try:
                 (
@@ -1150,21 +1179,37 @@ def run_exl3_torch_polish(
                 teacher = _load_hf_model(on_cpu=True)
                 teacher.eval()
     else:
-        teacher = _load_hf_model(on_cpu=False)
-        teacher.eval()
-        cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
-        eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
-        eff_softcap = (
-            cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
-        )
-        lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=load_dt)
-        with torch.no_grad():
-            teacher_train = [
-                _get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in train_batches
-            ]
-            teacher_val = [
-                _get_pre_head(teacher, b).detach().to(torch.float16).cpu() for b in val_batches
-            ]
+        if teacher_train is None or teacher_val is None or lm_head_w is None:
+            t_ref = _load_hf_model(on_cpu=False)
+            t_ref.eval()
+            cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(t_ref, "config", None))
+            eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
+            eff_softcap = (
+                cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
+            )
+            lm_head_w = t_ref.get_output_embeddings().weight.detach().to(dtype=load_dt).cpu()
+            with torch.no_grad():
+                teacher_train = [
+                    _get_pre_head(t_ref, b).detach().to(torch.float16).cpu()
+                    for b in train_batches
+                ]
+                teacher_val = [
+                    _get_pre_head(t_ref, b).detach().to(torch.float16).cpu() for b in val_batches
+                ]
+            _try_save_cache(lm_head_w, teacher_train, teacher_val)
+            # Free the full BF16 teacher from GPU before Pass 2 starts at 0 GiB VRAM.
+            del t_ref
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        skel = _build_skeleton_from_quant_dir(ref_path, root, shard_map, load_dt)
+        if skel is not None:
+            teacher = skel
+            reused_quant_skeleton = True
+        else:
+            teacher = _load_hf_model(on_cpu=True)
+            teacher.eval()
 
     # Pass 2: Replace every quantized decoder nn.Linear in-place with _CompressedEXL3Linear or _ScaledFrozenLinear!
     shard_tensors: dict[str, dict[str, torch.Tensor]] = {}
@@ -1187,9 +1232,15 @@ def run_exl3_torch_polish(
         tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]
     ] = []
     used_compressed = 0
-    mod_items = list(teacher.named_modules())
-    for name, mod in mod_items:
-        if not name or "lm_head" in name or "embed_tokens" in name:
+    replaced_cuda_linears = 0
+    # Store only module name strings so replaced nn.Linear weights are freed immediately.
+    mod_names = [n for n, _ in teacher.named_modules()]
+    for name in mod_names:
+        if not name or "lm_head" in name or "embed_tokens" in name or _is_non_text_module_name(name):
+            continue
+        try:
+            mod = teacher.get_submodule(name)
+        except AttributeError:
             continue
         if isinstance(mod, torch.nn.Linear):
             trellis = _load_key(f"{name}.trellis")
@@ -1202,6 +1253,7 @@ def run_exl3_torch_polish(
                 bias_t = _load_key(f"{name}.bias")
                 if bias_t is None and mod.bias is not None:
                     bias_t = mod.bias.detach().cpu()
+                was_on_cuda = any(p.is_cuda for p in mod.parameters(recurse=False))
                 k_dim = int(trellis.shape[0]) * 16
                 n_dim = int(trellis.shape[1]) * 16
                 can_compress = (
@@ -1249,6 +1301,11 @@ def run_exl3_torch_polish(
                 parent_name, _, child_name = name.rpartition(".")
                 parent = teacher.get_submodule(parent_name) if parent_name else teacher
                 setattr(parent, child_name, wrapped)
+                del mod
+                if was_on_cuda:
+                    replaced_cuda_linears += 1
+                    if torch.cuda.is_available() and replaced_cuda_linears % 32 == 0:
+                        torch.cuda.empty_cache()
                 if polish_suh and wrapped.suh_delta is not None:
                     trainable.append(
                         (
@@ -1285,6 +1342,8 @@ def run_exl3_torch_polish(
                             None,
                         )
                     )
+            else:
+                del mod
         elif polish_norms and "norm" in name.lower() and hasattr(mod, "weight"):
             w = getattr(mod, "weight", None)
             w_key = f"{name}.weight"
@@ -1293,6 +1352,9 @@ def run_exl3_torch_polish(
                 w.data = w_disk.detach().to(device=param_dev, dtype=torch.float32).clone()
                 w.requires_grad_(True)
                 trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None))
+            del mod
+        else:
+            del mod
 
     shard_tensors.clear()
     gc.collect()
@@ -1307,6 +1369,24 @@ def run_exl3_torch_polish(
             "accepted": False,
             "reason": "skipped: no EXL3 svh tensors matched",
         }
+
+    # Move remaining CPU non-trellis text decoder params/buffers (embeddings, norms, rotary) to dev
+    # while keeping vision/MTP/lm_head stubs on CPU so they consume zero VRAM.
+    if not use_stream:
+        has_base = getattr(teacher, "model", getattr(teacher, "transformer", None)) is not None
+        for m_name, mod in teacher.named_modules():
+            if _is_non_text_module_name(m_name):
+                continue
+            if (has_base or reused_quant_skeleton) and _is_lm_head_module_name(m_name):
+                continue
+            for param in mod._parameters.values():
+                if param is None or param.device == dev or param.requires_grad:
+                    continue
+                param.data = param.data.to(dev)
+            for bname, buf in list(mod._buffers.items()):
+                if buf is None or buf.device == dev:
+                    continue
+                mod._buffers[bname] = buf.to(dev)
 
     # Configure optional double-buffered block streaming for large models.
     stream_offloader: StreamedBlockOffloader | None = None
@@ -1606,11 +1686,12 @@ def run_exl3_torch_polish(
         tok_w: torch.Tensor | None,
         row_w: float,
     ) -> torch.Tensor:
+        lm_w_dev = lm_w if lm_w.device == h_s.device else lm_w.to(h_s.device)
         if tok_w is not None:
             off_loss = weighted_chunked_skewed_fkl(
                 h_s,
                 h_t,
-                lm_w,
+                lm_w_dev,
                 tok_w,
                 alpha=alpha,
                 chunk_size=chunk_size,
@@ -1623,7 +1704,7 @@ def run_exl3_torch_polish(
             off_loss = chunked_skewed_fkl(
                 h_s,
                 h_t,
-                lm_w,
+                lm_w_dev,
                 alpha=alpha,
                 chunk_size=chunk_size,
                 output_multiplier=eff_out_mult,
@@ -1635,7 +1716,7 @@ def run_exl3_torch_polish(
             onq_loss = onq_loss_from_hidden(
                 h_s,
                 h_t,
-                lm_w,
+                lm_w_dev,
                 onq_frac=onq_frac,
                 skew_alpha=alpha,
                 chunk_size=chunk_size,
@@ -1695,12 +1776,13 @@ def run_exl3_torch_polish(
                     step_loss = float(s_info["loss"])
                     stream_pos_embs.clear()
                 else:
-                    for _ in range(accum):
-                        bx, h_t, tw, rw = _next_micro_batch()
-                        h_s = _get_pre_head(teacher, bx)
-                        kl_loss = _compute_batch_loss(h_s, h_t, lm_head_w, tw, rw)
-                        (kl_loss / float(accum)).backward()
-                        step_loss += float(kl_loss.detach().item()) / float(accum)
+                    with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
+                        for _ in range(accum):
+                            bx, h_t, tw, rw = _next_micro_batch()
+                            h_s = _get_pre_head(teacher, bx)
+                            kl_loss = _compute_batch_loss(h_s, h_t, lhw_dev, tw, rw)
+                            (kl_loss / float(accum)).backward()
+                            step_loss += float(kl_loss.detach().item()) / float(accum)
                 break
             except torch.cuda.OutOfMemoryError:
                 opt.zero_grad(set_to_none=True)
@@ -1858,22 +1940,23 @@ def run_exl3_torch_polish(
                     )
                 stream_pos_embs.clear()
             else:
-                for s_i in range(n_snap):
-                    idx = train_order[s_i]
-                    h_s = _get_pre_head(teacher, train_batches[idx])
-                    h_t = teacher_train[idx].to(dev)
-                    kl_s = chunked_skewed_fkl(
-                        h_s,
-                        h_t,
-                        lm_head_w,
-                        alpha=alpha,
-                        chunk_size=chunk_size,
-                        output_multiplier=eff_out_mult,
-                        final_logit_softcapping=eff_softcap,
-                        huber_delta=eff_huber_delta,
-                        conf_gamma=eff_conf_gamma,
-                    )
-                    (kl_s / float(n_snap)).backward()
+                with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
+                    for s_i in range(n_snap):
+                        idx = train_order[s_i]
+                        h_s = _get_pre_head(teacher, train_batches[idx])
+                        h_t = teacher_train[idx].to(dev)
+                        kl_s = chunked_skewed_fkl(
+                            h_s,
+                            h_t,
+                            lhw_dev,
+                            alpha=alpha,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                            huber_delta=eff_huber_delta,
+                            conf_gamma=eff_conf_gamma,
+                        )
+                        (kl_s / float(n_snap)).backward()
             snap_grads = {
                 key: p.grad.detach().float()
                 for key, p, _, dt, is_rel, _, _ in trainable

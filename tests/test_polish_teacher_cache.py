@@ -354,3 +354,196 @@ def test_collect_streamed_teacher_row_budget_and_progress_logging(
     assert torch.equal(va_s[0], va_f[0])
     assert any("start: 3 rows (tr=2, va=1)" in m for m in logs_sliced)
 
+
+def test_stage5_non_streamed_teacher_cache_miss_frees_teacher_and_hit_skips_hf_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import weakref
+
+    torch.manual_seed(7)
+    ref_dir = tmp_path / "ref_bf16"
+    out_dir = tmp_path / "out_exl3"
+    ref_dir.mkdir()
+    out_dir.mkdir()
+    cfg_payload = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "output_multiplier": 1.0,
+        "final_logit_softcapping": 0.0,
+    }
+    (ref_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+    (out_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+
+    vocab_size = 16
+    hidden = 8
+    emb_w = torch.randn(vocab_size, hidden, dtype=torch.float16)
+    norm_w = torch.ones(hidden, dtype=torch.float16)
+    proj_w_true = torch.randn(hidden, hidden, dtype=torch.float16) * 0.25
+    lm_head_w_true = torch.randn(vocab_size, hidden, dtype=torch.float16) * 0.25
+    # Perturbed EXL3 unit weight so Stage-5 has real gradients on CPU.
+    w_unit_q = (proj_w_true * 0.85).contiguous()
+    trellis_stub = torch.zeros((1, 1, 4), dtype=torch.int16)
+    suh_init = torch.ones(hidden, dtype=torch.float16)
+    svh_init = torch.ones(hidden, dtype=torch.float16)
+
+    save_file(
+        {
+            "model.embed_tokens.weight": emb_w,
+            "model.norm.weight": norm_w,
+            "model.layers.0.proj.trellis": trellis_stub,
+            "model.layers.0.proj.suh": suh_init,
+            "model.layers.0.proj.svh": svh_init,
+        },
+        str(out_dir / "model.safetensors"),
+    )
+
+    class _TinyBlock(torch.nn.Module):
+        def __init__(self, w: torch.Tensor) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(hidden, hidden, bias=False)
+            with torch.no_grad():
+                self.proj.weight.copy_(w)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.proj(x)
+
+    class _TinyBase(torch.nn.Module):
+        def __init__(self, w_proj: torch.Tensor) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(vocab_size, hidden)
+            self.layers = torch.nn.ModuleList([_TinyBlock(w_proj)])
+            self.norm = torch.nn.LayerNorm(hidden, elementwise_affine=True, bias=False)
+            self.register_buffer("rot_scale", torch.ones(hidden, dtype=torch.float32))
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(emb_w)
+                self.norm.weight.copy_(norm_w)
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> Any:
+            _ = use_cache
+            h = self.embed_tokens(input_ids).to(torch.float32)
+            for blk in self.layers:
+                h = blk(h.to(torch.float16)).to(torch.float32)
+            h = self.norm((h * self.rot_scale.to(h.dtype)).to(self.norm.weight.dtype))
+            return types.SimpleNamespace(last_hidden_state=h)
+
+    class _TinyHFModel(torch.nn.Module):
+        def __init__(self, w_proj: torch.Tensor) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(
+                output_multiplier=1.0,
+                final_logit_softcapping=0.0,
+            )
+            self.vision_tower = torch.nn.Module()
+            self.vision_tower.proj = torch.nn.Linear(4, 4, bias=False)
+            self.model = _TinyBase(w_proj)
+            self.lm_head = torch.nn.Linear(hidden, vocab_size, bias=False)
+            with torch.no_grad():
+                self.lm_head.weight.copy_(lm_head_w_true)
+
+        def get_output_embeddings(self) -> torch.nn.Module:
+            return self.lm_head
+
+    hf_load_calls: list[dict[str, Any]] = []
+    teacher_weakrefs: list[weakref.ReferenceType[Any]] = []
+    skeleton_calls: list[int] = []
+    teacher_freed_before_skeleton: list[bool] = []
+    replaced_linear_weakrefs: list[weakref.ReferenceType[Any]] = []
+
+    class _FakeAutoCausalLM:
+        @staticmethod
+        def from_pretrained(path: str, **kwargs: Any) -> torch.nn.Module:
+            assert Path(path) == ref_dir
+            hf_load_calls.append(dict(kwargs))
+            mdl = _TinyHFModel(proj_w_true).to(torch.float16)
+            teacher_weakrefs.append(weakref.ref(mdl))
+            return mdl
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = _FakeAutoCausalLM  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    def _fake_skeleton(
+        r_dir: Path, q_dir: Path, s_map: dict[str, str], l_dt: torch.dtype
+    ) -> torch.nn.Module:
+        assert r_dir == ref_dir and q_dir == out_dir
+        assert "model.layers.0.proj.trellis" in s_map
+        skeleton_calls.append(1)
+        if teacher_weakrefs:
+            gc.collect()
+            teacher_freed_before_skeleton.append(teacher_weakrefs[-1]() is None)
+        skel = _TinyHFModel(torch.zeros_like(proj_w_true)).to(l_dt)
+        replaced_linear_weakrefs.append(weakref.ref(skel.model.layers[0].proj))
+        return skel
+
+    monkeypatch.setattr(stage5_mod, "_build_skeleton_from_quant_dir", _fake_skeleton)
+    monkeypatch.setattr(
+        stage5_mod,
+        "_reconstruct_exl3_unit_weight",
+        lambda *_a, **_kw: w_unit_q.clone(),
+    )
+
+    tr_batches = [
+        torch.arange(0, 6, dtype=torch.long).reshape(1, 6),
+        torch.arange(6, 12, dtype=torch.long).reshape(1, 6),
+    ]
+    va_batches = [torch.arange(2, 8, dtype=torch.long).reshape(1, 6)]
+    cache_path = tmp_path / "cache" / "non_stream_teacher.safetensors"
+
+    # Run 1 (cache miss): loads BF16 teacher once, saves cache, frees teacher before Pass 2 skeleton.
+    res1 = run_exl3_torch_polish(
+        out_dir,
+        ref_dir,
+        bits=3.5,
+        train_batches=tr_batches,
+        val_batches=va_batches,
+        steps=2,
+        grad_accum=1,
+        eval_every=1,
+        stream_layers=False,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        disable_onq=True,
+    )
+    gc.collect()
+    assert res1["applied"] is True
+    assert res1["stream_layers"] is False
+    assert res1["reused_quant_skeleton"] is True
+    assert len(hf_load_calls) == 1
+    assert len(skeleton_calls) == 1
+    assert teacher_freed_before_skeleton == [True]
+    assert replaced_linear_weakrefs[0]() is None
+    assert cache_path.is_file()
+    cached_payload = _load_teacher_cache(
+        cache_path,
+        len(tr_batches),
+        len(va_batches),
+        expected_fingerprint=_teacher_cache_fingerprint(ref_dir, tr_batches, va_batches),
+    )
+    assert cached_payload is not None
+    assert torch.allclose(cached_payload[0], lm_head_w_true)
+
+    # Run 2 (cache hit): _load_hf_model is never called; skeleton builds directly and Stage-5 completes.
+    res2 = run_exl3_torch_polish(
+        out_dir,
+        ref_dir,
+        bits=3.5,
+        train_batches=tr_batches,
+        val_batches=va_batches,
+        steps=2,
+        grad_accum=1,
+        eval_every=1,
+        stream_layers=False,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        disable_onq=True,
+    )
+    gc.collect()
+    assert res2["applied"] is True
+    assert res2["stream_layers"] is False
+    assert res2["reused_quant_skeleton"] is True
+    assert len(hf_load_calls) == 1
+    assert len(skeleton_calls) == 2
+    assert replaced_linear_weakrefs[1]() is None
+
+
