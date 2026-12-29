@@ -170,7 +170,9 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
         calls["save"] += 1
         out_p = Path(args["work_dir"]) / filename
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_bytes(payload_by_key.get(filename, b"FALLBACK") + f"_hb{args.get('head_bits')}".encode())
+        out_p.write_bytes(
+            payload_by_key.get(filename, b"FALLBACK") + f"_b{args.get('bits')}_hb{args.get('head_bits')}".encode()
+        )
 
     qmod = SimpleNamespace()
     cmod = SimpleNamespace(
@@ -183,10 +185,13 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
     in_b = tmp_path / "model_b"
     in_a.mkdir()
     in_b.mkdir()
+    w_adapter = torch.randn((8, 8), dtype=torch.float16)
+    w_proj = torch.randn((8, 8), dtype=torch.float16)
 
     handle = f2s.install_fast_2sided_hooks(qmod, cmod, vision_cache_dir=vcache)
     try:
-        # Rung 1 (3.5 bpw): populates cache for vision_adapter, vision_projection, and lm_head.
+        # 1. Uncalibrated vision_adapter and vision_projection (capture_H=None, state=None):
+        #    default fallback codebook must be "mcg" when "codebook" is omitted.
         w1 = tmp_path / "w1"
         args_r1 = {
             "in_dir": str(in_a),
@@ -194,7 +199,6 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
             "bits": 3.5,
             "vision_bits": 6,
             "head_bits": 6,
-            "codebook": "mul1",
             "out_scales": "yaqa",
         }
         strat_r1 = {
@@ -204,45 +208,141 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
             "model.layers.0.self_attn.q_proj": 3.5,
         }
         cmod.quantize_linears_single(
-            args_r1, [SimpleNamespace(key="model.vision_adapter")], None, strat_r1, 0, [0], None, None, None
+            args_r1,
+            [SimpleNamespace(key="model.vision_adapter", weight=w_adapter)],
+            None,
+            strat_r1,
+            0,
+            [0],
+            None,
+            None,
+            None,
         )
         cmod.save_tensor({}, "qtensors/model.vision_adapter.safetensors", args_r1)
         cmod.quantize_linears_single(
-            args_r1, [SimpleNamespace(key="model.vision_projection")], None, strat_r1, 1, [0], None, None, None
+            args_r1,
+            [SimpleNamespace(key="model.vision_projection", weight=w_proj)],
+            None,
+            strat_r1,
+            1,
+            [0],
+            None,
+            None,
+            None,
         )
         cmod.save_tensor({}, "qtensors/model.vision_projection.safetensors", args_r1)
-        # lm_head in convert_model runs with non-None capture_H and state!
-        cmod.quantize_linears_single(
-            args_r1, [SimpleNamespace(key="lm_head")], None, strat_r1, 52, [0], None, {"lm_head": {}}, [0]
-        )
-        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_r1)
-        assert calls == {"ql": 3, "save": 3}
+        assert calls == {"ql": 2, "save": 2}
+        # Verify default fallback codebook is "mcg" (matching convert_model.py:2434).
+        vis_subdirs = [p.name for p in vcache.iterdir() if p.is_dir()]
+        assert vis_subdirs and all("_mcg_" in d for d in vis_subdirs)
 
-        # Rung 2 (4.0 bpw, same head_bits=6, vision_bits=6, same model): 100% cache hit, bit-exact bytes!
+        # Rung 2 (4.0 bpw, same vision_bits=6, same weights & model): 100% cache hit, bit-exact bytes!
         w2 = tmp_path / "w2"
         args_r2 = {**args_r1, "work_dir": str(w2), "bits": 4.0}
         strat_r2 = {**strat_r1, "model.layers.0.self_attn.q_proj": 4.0}
         cmod.quantize_linears_single(
-            args_r2, [SimpleNamespace(key="model.vision_adapter")], None, strat_r2, 0, [0], None, None, None
+            args_r2,
+            [SimpleNamespace(key="model.vision_adapter", weight=w_adapter)],
+            None,
+            strat_r2,
+            0,
+            [0],
+            None,
+            None,
+            None,
         )
         cmod.save_tensor({}, "qtensors/model.vision_adapter.safetensors", args_r2)
         cmod.quantize_linears_single(
-            args_r2, [SimpleNamespace(key="model.vision_projection")], None, strat_r2, 1, [0], None, None, None
+            args_r2,
+            [SimpleNamespace(key="model.vision_projection", weight=w_proj)],
+            None,
+            strat_r2,
+            1,
+            [0],
+            None,
+            None,
+            None,
         )
         cmod.save_tensor({}, "qtensors/model.vision_projection.safetensors", args_r2)
-        cmod.quantize_linears_single(
-            args_r2, [SimpleNamespace(key="lm_head")], None, strat_r2, 52, [0], None, {"lm_head": {}}, [0]
-        )
-        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_r2)
-        assert calls == {"ql": 3, "save": 3}
+        assert calls == {"ql": 2, "save": 2}
         for rel in (
             "qtensors/model.vision_adapter.safetensors",
             "qtensors/model.vision_projection.safetensors",
-            "qtensors/lm_head.safetensors",
         ):
             assert (w2 / rel).read_bytes() == (w1 / rel).read_bytes()
 
-        # Decoder layer is NEVER cached across rungs.
+        # 2. Calibrated lm_head (capture_H or state is NOT None) MUST NEVER be reused across rungs
+        #    and MUST NEVER populate the cross-rung cache.
+        cmod.quantize_linears_single(
+            args_r1,
+            [SimpleNamespace(key="lm_head")],
+            None,
+            strat_r1,
+            52,
+            [0],
+            None,
+            {"lm_head": {}},
+            [0],
+        )
+        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_r1)
+        assert calls == {"ql": 3, "save": 3}
+        assert not list(vcache.rglob("lm_head.safetensors"))
+
+        # Second rung with capture_H != None or state != None must ALSO miss and quantize fresh.
+        cmod.quantize_linears_single(
+            args_r2,
+            [SimpleNamespace(key="lm_head")],
+            None,
+            strat_r2,
+            52,
+            [0],
+            None,
+            {"lm_head": {}},
+            None,
+        )
+        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_r2)
+        assert calls == {"ql": 4, "save": 4}
+        assert (w2 / "qtensors/lm_head.safetensors").read_bytes() != (
+            w1 / "qtensors/lm_head.safetensors"
+        ).read_bytes()
+
+        # 3. Changing a single weight element on vision_adapter invalidates blake2b cache key.
+        w_adapter_mod = w_adapter.clone()
+        w_adapter_mod[0, 0] = w_adapter_mod[0, 0] + 1.0
+        w3 = tmp_path / "w3"
+        args_r3 = {**args_r2, "work_dir": str(w3)}
+        cmod.quantize_linears_single(
+            args_r3,
+            [SimpleNamespace(key="model.vision_adapter", weight=w_adapter_mod)],
+            None,
+            strat_r2,
+            0,
+            [0],
+            None,
+            None,
+            None,
+        )
+        cmod.save_tensor({}, "qtensors/model.vision_adapter.safetensors", args_r3)
+        assert calls == {"ql": 5, "save": 5}
+
+        # 4. Changing cal_data / hess_dir / sigma_reg / hreg invalidates _reusable_fingerprint_suffix.
+        fp_base = f2s._reusable_fingerprint_suffix(
+            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.1}
+        )
+        assert fp_base != f2s._reusable_fingerprint_suffix(
+            {"in_dir": str(in_a), "cal_data": "c2.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.1}
+        )
+        assert fp_base != f2s._reusable_fingerprint_suffix(
+            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h2", "sigma_reg": 0.025, "hreg": 0.1}
+        )
+        assert fp_base != f2s._reusable_fingerprint_suffix(
+            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.05, "hreg": 0.1}
+        )
+        assert fp_base != f2s._reusable_fingerprint_suffix(
+            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.2}
+        )
+
+        # 5. Decoder layer is NEVER cached across rungs.
         cmod.quantize_linears_single(
             args_r2,
             [SimpleNamespace(key="model.layers.0.self_attn.q_proj")],
@@ -255,26 +355,6 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
             [0],
         )
         cmod.save_tensor({}, "qtensors/model.layers.0.safetensors", args_r2)
-        assert calls == {"ql": 4, "save": 4}
-
-        # Different head_bits (8 vs 6) MUST cache-miss and quantize fresh.
-        w3 = tmp_path / "w3"
-        args_hb8 = {**args_r2, "work_dir": str(w3), "head_bits": 8}
-        strat_hb8 = {**strat_r2, "lm_head": 8.0}
-        cmod.quantize_linears_single(
-            args_hb8, [SimpleNamespace(key="lm_head")], None, strat_hb8, 52, [0], None, {"lm_head": {}}, [0]
-        )
-        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_hb8)
-        assert calls == {"ql": 5, "save": 5}
-        assert (w3 / "qtensors/lm_head.safetensors").read_bytes() != (w1 / "qtensors/lm_head.safetensors").read_bytes()
-
-        # Different model in_dir MUST cache-miss even with identical head_bits=6.
-        w4 = tmp_path / "w4"
-        args_other_model = {**args_r2, "in_dir": str(in_b), "work_dir": str(w4)}
-        cmod.quantize_linears_single(
-            args_other_model, [SimpleNamespace(key="lm_head")], None, strat_r2, 52, [0], None, {"lm_head": {}}, [0]
-        )
-        cmod.save_tensor({}, "qtensors/lm_head.safetensors", args_other_model)
         assert calls == {"ql": 6, "save": 6}
     finally:
         f2s.remove_fast_2sided_hooks(handle)
@@ -288,6 +368,18 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
     a = torch.randn((n, n), dtype=torch.float32) * 0.2
     h_out = a @ a.T + torch.eye(n)
     sv = torch.ones((n,), dtype=torch.float32)
+
+    # Changing a single off-diagonal entry of dense H_out MUST invalidate _lout_fingerprint.
+    h_out_off = h_out.clone()
+    h_out_off[3, 19] += 1e-4
+    h_out_off[19, 3] += 1e-4
+    fp_orig = f2s._lout_fingerprint("model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out)
+    fp_off = f2s._lout_fingerprint("model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out_off)
+    assert fp_orig != fp_off
+    # Different in_dir also invalidates _lout_fingerprint.
+    assert fp_orig != f2s._lout_fingerprint(
+        "model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out, in_dir=tmp_path / "m_other"
+    )
 
     ldl_calls = {"n": 0}
 
@@ -317,26 +409,32 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
         assert ldl_calls["n"] == 1
         assert len(list(lout_dir.glob("*.safetensors"))) == 1
 
-        # Same key + hreg: cache HIT, zero block_ldl calls, bit-exact L_out!
+        # Same key + hreg + exact H_out: cache HIT, zero block_ldl calls, bit-exact L_out!
         L2, H2 = qmod.prepare_H_out(h_out, sv, qa_a, False, torch.device("cpu"))
         assert H2 is None
         assert ldl_calls["n"] == 1
         assert torch.equal(L1, L2)
 
+        # Perturbed off-diagonal entry in H_out: cache MISS!
+        L_off, _ = qmod.prepare_H_out(h_out_off, sv, qa_a, False, torch.device("cpu"))
+        assert ldl_calls["n"] == 2
+        assert not torch.equal(L1, L_off)
+        assert len(list(lout_dir.glob("*.safetensors"))) == 2
+
         # Different hreg: cache MISS!
         qa_b = {"key": "model.layers.0.mlp.down_proj", "sigma_reg_out": 0.05, "K": 3.5}
         L3, _ = qmod.prepare_H_out(h_out, sv, qa_b, False, torch.device("cpu"))
-        assert ldl_calls["n"] == 2
+        assert ldl_calls["n"] == 3
         assert not torch.equal(L1, L3)
-        assert len(list(lout_dir.glob("*.safetensors"))) == 2
+        assert len(list(lout_dir.glob("*.safetensors"))) == 3
 
         # Low free disk (< 50 GB): skips saving to disk but still returns exact L_out.
         monkeypatch.setattr(f2s, "_free_disk_gb", lambda _p: 25.0)
         qa_c = {"key": "model.layers.1.mlp.down_proj", "sigma_reg_out": 0.10, "K": 3.5}
         L4, _ = qmod.prepare_H_out(h_out, sv, qa_c, False, torch.device("cpu"))
-        assert ldl_calls["n"] == 3
+        assert ldl_calls["n"] == 4
         assert torch.equal(L1, L4)
-        assert len(list(lout_dir.glob("*.safetensors"))) == 2
+        assert len(list(lout_dir.glob("*.safetensors"))) == 3
     finally:
         f2s.remove_fast_2sided_hooks(handle)
 
