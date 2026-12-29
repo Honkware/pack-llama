@@ -862,3 +862,83 @@ def test_reg_high2_store_state_cumulative_bytes_and_oom_fallback() -> None:
             assert handle["gpu_state_stats"]["cpu_fallbacks"] == 1
     finally:
         remove_fast_2sided_hooks(handle)
+
+
+def test_reg_inference_mode_hooks_and_ldlq() -> None:
+    """Ensure hooks, LDLQ, jagged, and kron refit work cleanly inside torch.inference_mode()."""
+    calls = {"unrot": 0}
+
+    def _orig_unrotate(h: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
+        calls["unrot"] += 1
+        return h * su.unsqueeze(0)
+
+    qmod = _make_mock_quant_mod()
+    qmod.unrotate_H = _orig_unrotate
+    handle = install_fast_2sided_hooks(qmod, None)
+    try:
+        k, n = 128, 128
+        w_ext = torch.randn((k, n), dtype=torch.float32) * 0.3
+        l_in_ext = _make_block_ldl(k, seed=71)
+        l_out_ext = _make_block_ldl(n, seed=72)
+        h_ext = torch.eye(k, dtype=torch.float32)
+        su_ext = torch.ones((k,), dtype=torch.float32)
+        sv_ext = torch.ones((n,), dtype=torch.float32)
+        h_out_ext = torch.ones((n,), dtype=torch.float32)
+
+        with torch.inference_mode():
+            # Inference tensors created inside inference_mode
+            h_inf = torch.randn((64, 64), dtype=torch.float32)
+            su_inf = torch.ones((64,), dtype=torch.float32)
+            out1 = qmod.unrotate_H(h_inf, su_inf)
+            out2 = qmod.unrotate_H(h_inf, su_inf)
+            assert out1.shape == (64, 64) and out2.shape == (64, 64)
+            assert calls["unrot"] == 2  # bypassed _version cache safely
+
+            # Normal tensors inside inference_mode (cached cleanly)
+            out3 = qmod.unrotate_H(h_ext, su_ext)
+            out4 = qmod.unrotate_H(h_ext, su_ext)
+            assert torch.equal(out3, out4)
+            assert calls["unrot"] == 3
+
+            # ribbon_ldlq_2hess (2D push & staircase) + jagged on inference tensors
+            w_inf = torch.randn((k, n), dtype=torch.float32) * 0.3
+            li_inf = _make_block_ldl(k, seed=81)
+            lo_inf = _make_block_ldl(n, seed=82)
+            wq_2d, enc_2d = ribbon_ldlq_2hess(
+                w_inf, li_inf, lo_inf, {"devices": [0]}, quant_mod=qmod, ribbon_width=4
+            )
+            wq_st, enc_st = ribbon_ldlq_2hess(
+                w_inf,
+                li_inf,
+                lo_inf,
+                {"devices": [0]},
+                quant_mod=qmod,
+                ribbon_width=4,
+                use_2d_push=False,
+            )
+            assert torch.equal(wq_2d, wq_st) and torch.equal(enc_2d, enc_st)
+            wq_j, enc_j = ldlq_2hess_jagged(
+                [w_inf], [li_inf], [lo_inf], [{"devices": [0]}], quant_mod=qmod, ribbon_width=4
+            )
+            assert torch.equal(wq_j[0], wq_st) and torch.equal(enc_j[0], enc_st)
+
+            # Normal tensors created outside inference_mode passed into LDLQ
+            wq_e, enc_e = ribbon_ldlq_2hess(
+                w_ext, l_in_ext, l_out_ext, {"devices": [0]}, quant_mod=qmod, ribbon_width=4
+            )
+            assert torch.isfinite(wq_e).all() and enc_e.dtype == torch.short
+
+            # refit_scales_kronecker_fp16 inside inference_mode
+            su_r, sv_r = refit_scales_kronecker_fp16(
+                w_ext,
+                wq_e,
+                h_ext,
+                h_out_ext,
+                su_ext,
+                sv_ext,
+                rounds=1,
+                enable_ulp_quadratic_refit=False,
+            )
+            assert torch.isfinite(su_r).all() and torch.isfinite(sv_r).all()
+    finally:
+        remove_fast_2sided_hooks(handle)

@@ -2059,6 +2059,8 @@ def install_fast_2sided_hooks(
         orig_unrotate_H = exl3_quant_mod.unrotate_H
 
         def _fast_unrotate_H(H: torch.Tensor, su: torch.Tensor):
+            if H.is_inference() or su.is_inference():
+                return orig_unrotate_H(H, su)
             dev_idx = H.device.index if H.device.type == "cuda" else -1
             h_ver = int(getattr(H, "_version", 0))
             ckey = (id(su), id(H), h_ver, tuple(H.shape), dev_idx)
