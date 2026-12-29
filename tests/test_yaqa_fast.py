@@ -818,3 +818,159 @@ def test_collect_yaqa_partial_ckpt_mismatch_corrupt_and_no_resume(
     )
     assert seen_models[-1].forward_calls == 4
     assert not valid_ckpt.exists()
+
+
+def test_collect_yaqa_diag_only_suffixes_closure_bug(tmp_path: Path, monkeypatch) -> None:
+    """Verify diag_only_suffixes classifies each target independently even when down_proj is last."""
+    import types
+
+    from safetensors.torch import load_file
+
+    import pack_llama.yaqa as yf
+    import pack_llama.yaqa.collector as yf_col
+
+    class _MLP(torch.nn.Module):
+        def __init__(self, d: int, inter: int) -> None:
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(d, inter, bias=False)
+            self.up_proj = torch.nn.Linear(d, inter, bias=False)
+            # Registered last so the old default-arg bug marked all targets non-diag-only.
+            self.down_proj = torch.nn.Linear(inter, d, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _Block(torch.nn.Module):
+        def __init__(self, d: int, inter: int) -> None:
+            super().__init__()
+            self.mlp = _MLP(d, inter)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.mlp(x)
+
+    class _LM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(32, 8)
+            self.layers = torch.nn.ModuleList([_Block(8, 12)])
+            self.lm_head = torch.nn.Linear(8, 32, bias=False)
+
+        def get_input_embeddings(self) -> torch.nn.Module:
+            return self.embed_tokens
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> _DummyCausalOut:
+            _ = use_cache
+            h = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            return _DummyCausalOut(self.lm_head(h))
+
+    torch.manual_seed(29)
+    model = _LM()
+    cal_rows = [torch.randint(0, 32, (6,), dtype=torch.long) for _ in range(4)]
+
+    def _find_targets(_ns, m):
+        targets = {
+            "layers.0.mlp.gate_proj": ("model.layers.0.mlp.gate_proj", m.layers[0].mlp.gate_proj),
+            "layers.0.mlp.up_proj": ("model.layers.0.mlp.up_proj", m.layers[0].mlp.up_proj),
+            "layers.0.mlp.down_proj": ("model.layers.0.mlp.down_proj", m.layers[0].mlp.down_proj),
+        }
+        return targets, m.layers[0], m.layers[-1], m.lm_head
+
+    fake_yh = types.SimpleNamespace(
+        load_rows=lambda _ns: [r.clone() for r in cal_rows],
+        load_model=lambda _ns, _d: model,
+        find_targets=_find_targets,
+    )
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", lambda: fake_yh)
+
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    cal_file = tmp_path / "c.safetensors"
+    cal_file.write_bytes(b"dummy")
+    out_dir = tmp_path / "hess"
+
+    yf.collect_yaqa_1pass(
+        model_dir,
+        cal_file,
+        out_dir,
+        devices=[],
+        rows=4,
+        cols=6,
+        flush_rows=2,
+        samples=1,
+        seed=0,
+        tf32=False,
+        grad_ckpt=False,
+        resume=False,
+        save_workers=1,
+        max_ram_gb=8.0,
+        backend="hf",
+        diag_only_suffixes=(".mlp.gate_proj", ".mlp.up_proj"),
+    )
+
+    for sfx in ("gate_proj", "up_proj"):
+        d = load_file(str(out_dir / f"model.layers.0.mlp.{sfx}.safetensors"), device="cpu")
+        assert "hout_diag" in d
+        assert "hout" not in d
+        assert d["hout_diag"].shape == (12,)
+        assert float(d["hout_diag"].abs().sum().item()) > 0.0
+
+    dn = load_file(str(out_dir / "model.layers.0.mlp.down_proj.safetensors"), device="cpu")
+    assert "hout" in dn and "hout_diag" in dn
+    assert dn["hout"].shape == (8 * 9 // 2,)
+    assert dn["hout_diag"].shape == (8,)
+    assert float(dn["hout_diag"].abs().sum().item()) > 0.0
+
+
+def test_core_pool_cache_unicode_line_separators(tmp_path: Path) -> None:
+    """Verify cached pool JSONL survives U+2028/U+2029 Unicode line separators."""
+    from pack_llama.calibration.pools import load_core_cal_pools
+
+    sample_a = "First line\u2028second line\u2029third line. " + ("alpha beta gamma " * 14)
+    sample_b = "Plain text record. " + ("delta epsilon zeta " * 14)
+    calls = {"n": 0}
+
+    def _loader(*_a, **_kw):
+        calls["n"] += 1
+        return [{"text": sample_a}, {"text": sample_b}]
+
+    first = load_core_cal_pools(
+        pool_names=("web_prose",),
+        max_samples_per_pool=2,
+        cache_dir=tmp_path,
+        use_cache=True,
+        dataset_loader=_loader,
+    )
+    calls_after_first = calls["n"]
+    second = load_core_cal_pools(
+        pool_names=("web_prose",),
+        max_samples_per_pool=2,
+        cache_dir=tmp_path,
+        use_cache=True,
+        dataset_loader=_loader,
+    )
+    assert calls_after_first >= 1 and calls["n"] == calls_after_first
+    assert first["web_prose"] == second["web_prose"]
+    assert sample_a in second["web_prose"]
+    cpath = tmp_path / "web_prose_n2.jsonl"
+    raw_txt = cpath.read_text(encoding="utf-8")
+    assert "\u2028" not in raw_txt and "\u2029" not in raw_txt
+    # Also verify reloading a legacy cache written with ensure_ascii=False succeeds.
+    import json
+
+    cpath.write_text(
+        json.dumps({"text": sample_a}, ensure_ascii=False)
+        + "\n"
+        + json.dumps({"text": sample_b}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    reloaded = load_core_cal_pools(
+        pool_names=("web_prose",),
+        max_samples_per_pool=2,
+        cache_dir=tmp_path,
+        use_cache=True,
+        dataset_loader=_loader,
+    )
+    assert reloaded["web_prose"] == [sample_a, sample_b]

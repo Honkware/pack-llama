@@ -471,11 +471,8 @@ def load_core_cal_pools(
             raise ValueError(f"Unknown core calibration pool '{name}'")
         cpath = cdir / f"{name}_n{int(max_samples_per_pool)}.jsonl"
         if use_cache and cpath.is_file():
-            cached = [
-                json.loads(line)["text"]
-                for line in cpath.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
+            with cpath.open("r", encoding="utf-8") as f:
+                cached = [json.loads(line)["text"] for line in f if line.strip()]
             if cached:
                 out[name] = cached[:max_samples_per_pool]
                 continue
@@ -489,7 +486,7 @@ def load_core_cal_pools(
             cpath.parent.mkdir(parents=True, exist_ok=True)
             with cpath.open("w", encoding="utf-8") as f:
                 for text in texts:
-                    f.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+                    f.write(json.dumps({"text": text}, ensure_ascii=True) + "\n")
         out[name] = texts
     return out
 

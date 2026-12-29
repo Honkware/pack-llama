@@ -387,8 +387,18 @@ def collect_yaqa_1pass(
         if (max_ram_gb is not None and max_ram_gb > 0)
         else _detect_available_ram_bytes()
     )
+    diag_only_sfx = tuple(str(s) for s in (diag_only_suffixes or ()) if s)
+    plan_dims = [
+        (
+            name,
+            1
+            if (diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx))
+            else int(mod.out_features),
+        )
+        for name, (key, mod) in pending_targets.items()
+    ]
     pass_batches, eff_flush_rows = plan_yaqa_ram_batches(
-        [(name, int(mod.out_features)) for name, (_k, mod) in pending_targets.items()],
+        plan_dims,
         seq_len=max_seq_len,
         avail_ram_bytes=avail_bytes,
         requested_flush_rows=flush_rows,
@@ -442,9 +452,18 @@ def collect_yaqa_1pass(
                 )
                 for d in cuda_devs
             }
+            diag_only_keys: set[str] = {
+                key
+                for _n, (key, _m) in batch_targets.items()
+                if diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx)
+            }
             gpu_accum_devs: set[int] = set()
             for d in cuda_devs:
-                dev_dims = [(key, int(mod.out_features)) for _n, key, mod in by_dev.get(d, [])]
+                dev_dims = [
+                    (key, int(mod.out_features))
+                    for _n, key, mod in by_dev.get(d, [])
+                    if key not in diag_only_keys
+                ]
                 if not dev_dims:
                     continue
                 try:
@@ -462,8 +481,6 @@ def collect_yaqa_1pass(
                         flush=True,
                     )
 
-            diag_only_sfx = tuple(str(s) for s in (diag_only_suffixes or ()) if s)
-            diag_only_keys: set[str] = set()
             hout_packed: dict[str, torch.Tensor] = {}
             hout_diag: dict[str, torch.Tensor] = {}
             tok_counts: dict[str, int] = {}
@@ -482,8 +499,7 @@ def collect_yaqa_1pass(
                     n = int(mod.out_features)
                     out_dims[key] = n
                     key_dev[key] = dev_idx
-                    if diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx):
-                        diag_only_keys.add(key)
+                    if key in diag_only_keys:
                         hout_packed[key] = torch.zeros((0,), dtype=torch.float32, device="cpu")
                     else:
                         hout_packed[key] = torch.zeros(
@@ -559,11 +575,13 @@ def collect_yaqa_1pass(
                 _seen_lock=seen_lock,
                 _d_buffers=d_buffers,
                 _slab_pools=slab_pools,
-                _diag_only=key in diag_only_keys,
+                _diag_only_keys=diag_only_keys,
                 _hout_diag=hout_diag,
                 _tok_counts=tok_counts,
                 _tok_w_sums=tok_weight_sums,
             ):
+                is_diag_only = key in _diag_only_keys
+
                 def _fwd(_mod, _inp, mod_out):
                     if mod_out.requires_grad:
                         rw_snap = _cur_row_w[0]
@@ -584,7 +602,7 @@ def collect_yaqa_1pass(
                             else:
                                 w_sum = float(n_g)
                             _tok_w_sums[key] += w_sum
-                            if _diag_only:
+                            if is_diag_only:
                                 d_acc = g2.float().square().sum(dim=0)
                                 _hout_diag[key].add_(d_acc.to(_hout_diag[key].device))
                                 _tok_counts[key] += n_g
@@ -735,9 +753,14 @@ def collect_yaqa_1pass(
                         bufs = _d_buffers[key]
                         if not bufs:
                             continue
-                        _tok_counts[key] += accumulate_hessian_from_buffers(
-                            bufs, _hout_packed[key], _hout_diag[key]
-                        )
+                        if _hout_packed[key].numel() == 0:
+                            for buf in bufs:
+                                _hout_diag[key].add_(buf.float().square().sum(dim=0))
+                                _tok_counts[key] += int(buf.shape[0])
+                        else:
+                            _tok_counts[key] += accumulate_hessian_from_buffers(
+                                bufs, _hout_packed[key], _hout_diag[key]
+                            )
                         bufs.clear()
                     return
                 dev = torch.device(f"cuda:{dev_idx}")
@@ -746,15 +769,32 @@ def collect_yaqa_1pass(
                 items = _by_dev.get(dev_idx, [])
                 if not items:
                     return
-                max_n = max(_out_dims[key] for _, key, _ in items)
-                scratch = torch.empty((max_n, max_n), dtype=torch.float32, device=dev)
-                f32_stage = torch.empty((2048, max_n), dtype=torch.float32, device=dev)
+                full_dims = [_out_dims[key] for _, key, _ in items if _hout_packed[key].numel() > 0]
+                max_n = max(full_dims, default=0)
+                scratch: torch.Tensor | None = (
+                    torch.empty((max_n, max_n), dtype=torch.float32, device=dev)
+                    if max_n > 0
+                    else None
+                )
+                f32_stage: torch.Tensor | None = (
+                    torch.empty((2048, max_n), dtype=torch.float32, device=dev)
+                    if max_n > 0
+                    else None
+                )
                 use_gpu_acc = dev_idx in _gpu_accum_devs
                 try:
                     if use_gpu_acc:
                         for _name, key, _mod in items:
                             bufs = _d_buffers[key]
                             if not bufs:
+                                continue
+                            if _hout_packed[key].numel() == 0:
+                                for buf in bufs:
+                                    sub = buf.to(dev, non_blocking=True)
+                                    _hout_diag[key].add_(
+                                        sub.float().square().sum(dim=0).to(_hout_diag[key].device)
+                                    )
+                                    _tok_counts[key] += int(sub.shape[0])
                                 continue
                             _tok_counts[key] += accumulate_hessian_from_buffers(
                                 bufs,
@@ -774,6 +814,13 @@ def collect_yaqa_1pass(
                             bufs = _d_buffers[key]
                             if not bufs:
                                 continue
+                            if _hout_packed[key].numel() == 0:
+                                for buf in bufs:
+                                    sub = buf.to(dev, non_blocking=True)
+                                    _hout_diag[key].add_(sub.float().square().sum(dim=0).cpu())
+                                    _tok_counts[key] += int(sub.shape[0])
+                                continue
+                            assert scratch is not None and f32_stage is not None
                             n = _out_dims[key]
                             mat = scratch[:n, :n]
                             mat.zero_()
@@ -798,7 +845,10 @@ def collect_yaqa_1pass(
                     pool = _slab_pools.get(dev_idx)
                     if pool is not None:
                         pool.reset()
-                    del scratch, f32_stage
+                    if scratch is not None:
+                        del scratch
+                    if f32_stage is not None:
+                        del f32_stage
                     if not use_gpu_acc:
                         torch.cuda.empty_cache()
 
