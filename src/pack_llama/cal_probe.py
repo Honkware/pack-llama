@@ -10,10 +10,14 @@ Tier 2 module: may import only Tier 0-2 modules (``calibrate``, ``yaqa_fast``).
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
+import hashlib
 import importlib.util
 import inspect
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +26,65 @@ import torch
 
 from .calibrate import solve_optimal_cal_mix
 from .yaqa_fast import is_gdn_recurrent_in_key
+
+_OPENBLAS_THREAD_FNS: list[tuple[Any, Any]] | None = None
+
+
+def _get_openblas_thread_fns() -> list[tuple[Any, Any]]:
+    global _OPENBLAS_THREAD_FNS
+    if _OPENBLAS_THREAD_FNS is not None:
+        return _OPENBLAS_THREAD_FNS
+    fns: list[tuple[Any, Any]] = []
+    try:
+        site_dir = Path(np.__file__).resolve().parent.parent
+        cand_dirs = [site_dir / "numpy.libs", site_dir / "scipy.libs"]
+        for d in cand_dirs:
+            if not d.is_dir():
+                continue
+            for so_path in sorted(d.glob("*openblas*.so*")):
+                try:
+                    lib = ctypes.CDLL(str(so_path))
+                except OSError:
+                    continue
+                for g_name, s_name in (
+                    ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+                    ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+                    ("openblas_get_num_threads", "openblas_set_num_threads"),
+                ):
+                    g_fn = getattr(lib, g_name, None)
+                    s_fn = getattr(lib, s_name, None)
+                    if g_fn is not None and s_fn is not None:
+                        g_fn.restype = ctypes.c_int
+                        s_fn.argtypes = [ctypes.c_int]
+                        fns.append((g_fn, s_fn))
+                        break
+    except Exception:
+        fns = []
+    _OPENBLAS_THREAD_FNS = fns
+    return fns
+
+
+@contextlib.contextmanager
+def _single_thread_blas_for_small_rank(rank: int) -> Iterator[None]:
+    """Avoid multi-thread OpenBLAS futex thrashing on repeated <=256x256 Cholesky/eigh calls."""
+    if int(rank) > 256:
+        yield
+        return
+    fns = _get_openblas_thread_fns()
+    if not fns:
+        yield
+        return
+    saved: list[tuple[Any, int]] = []
+    try:
+        for g_fn, s_fn in fns:
+            prev = int(g_fn())
+            if prev > 1:
+                saved.append((s_fn, prev))
+                s_fn(1)
+        yield
+    finally:
+        for s_fn, prev in saved:
+            s_fn(prev)
 
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h)\.(\d+)(?:\.|$)")
 _GDN_LAYER_TOKENS = ("linear", "gdn", "recurrent", "deltanet", "ssm", "mamba")
@@ -218,7 +281,7 @@ def _is_excluded_non_text_module(name: str) -> bool:
 
 
 def _is_target_probe_linear(name: str, mod: torch.nn.Module) -> str | None:
-    """Return 'attn_o' or 'mlp' for hooked linear projections, else None."""
+    """Return 'attn_o', 'mlp_in', or 'mlp_down' for hooked linear projections, else None."""
     if not isinstance(mod, torch.nn.Linear):
         return None
     if _is_excluded_non_text_module(name):
@@ -230,16 +293,42 @@ def _is_target_probe_linear(name: str, mod: torch.nn.Module) -> str | None:
     low = name.strip().lower()
     leaf = low.rsplit(".", 1)[-1]
     if leaf in ("o_proj", "out_proj") and (
-        "self_attn" in low or ".attn." in low or "attention" in low
+        "self_attn" in low or ".attn." in low or "attention" in low or low.startswith("attn.")
     ):
         return "attn_o"
     if leaf == "out_proj" and ("linear_attn" in low or "gdn" in low):
         return "attn_o"
-    if leaf in ("down_proj", "gate_proj", "up_proj", "fc1", "fc2", "w1", "w2", "w3") and (
-        "mlp" in low or "ffn" in low or "feed_forward" in low or "shared_expert" in low
+    if leaf in ("mlp", "ffn", "feed_forward"):
+        return "mlp_down"
+    if (
+        "mlp" in low
+        or "ffn" in low
+        or "feed_forward" in low
+        or "shared_expert" in low
     ):
-        return "mlp"
+        if leaf in ("down_proj", "fc2", "w2"):
+            return "mlp_down"
+        if leaf in ("gate_proj", "fc1", "w1", "gate_up_proj"):
+            return "mlp_in"
     return None
+
+
+def _build_countsketch_cpu(
+    mod_name: str,
+    side: str,
+    dim: int,
+    sketch_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build deterministic stratified CountSketch (bucket_idx[dim], sign[dim]) on CPU."""
+    key = f"{mod_name}|{side}|{dim}|{sketch_dim}".encode()
+    digest = hashlib.blake2b(key, digest_size=8).digest()
+    seed = int.from_bytes(digest, byteorder="little", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    base = torch.arange(dim, dtype=torch.long) % int(sketch_dim)
+    bucket_idx = base[torch.randperm(dim, generator=gen)]
+    sign_bits = torch.randint(0, 2, (dim,), generator=gen, dtype=torch.int8)
+    sign = sign_bits.to(dtype=torch.float32).mul_(2.0).sub_(1.0)
+    return bucket_idx, sign
 
 
 def _infer_num_layers(model: torch.nn.Module) -> int:
@@ -459,7 +548,7 @@ def _finalize_cov(
 ) -> np.ndarray:
     if sum_mat is None or weight_sum <= 1e-18:
         return np.eye(dim, dtype=np.float64) * 1e-6
-    cov = (sum_mat / float(weight_sum)).detach().cpu().to(torch.float64).numpy()
+    cov = (sum_mat.detach().cpu().to(torch.float64) / float(weight_sum)).numpy()
     cov = 0.5 * (cov + cov.T)
     return cov
 
@@ -592,6 +681,7 @@ def run_activation_vjp_probe(
     max_rows_per_bucket: int = 16,
     max_seq_len: int = 1024,
     subspace_rank: int = 256,
+    max_cov_dim: int = 1024,
     device: torch.device | str | None = None,
     layer_types: Sequence[str] | None = None,
     total_cal_tokens: float = 262144.0,
@@ -601,17 +691,24 @@ def run_activation_vjp_probe(
     """Run an activation-only VJP probe and solve the optimal calibration mix.
 
     Freezes every model parameter (``requires_grad_(False)``), enables
-    ``inputs_embeds.requires_grad_(True)``, hooks ``attn_o`` and shared ``mlp`` on
-    6-8 stratified probe layers (excluding GDN ``in_proj_qkv`` / ``in_proj_z``),
-    attaches zero-FLOP MoE router forward hooks across all MoE layers, runs
-    1-sample real-FIM Sketch A, downweights visual patch tokens by ``alpha_vis``,
-    projects covariances to the top-``subspace_rank`` common subspace with exact
-    isotropic tail scalars, and delegates to ``calibrate.solve_optimal_cal_mix``.
+    ``inputs_embeds.requires_grad_(True)``, hooks ``attn_o``, ``mlp_in`` (``H_in``
+    only), and ``mlp_down`` (``H_in`` and ``H_out``) on 6-8 stratified probe layers
+    (excluding GDN ``in_proj_qkv`` / ``in_proj_z`` and redundant ``up_proj``),
+    applies a deterministic shared CountSketch whenever feature dimension exceeds
+    ``max_cov_dim``, attaches zero-FLOP MoE router forward hooks across all MoE
+    layers, runs 1-sample real-FIM Sketch A, downweights visual patch tokens by
+    ``alpha_vis``, projects covariances to the top-``subspace_rank`` common
+    subspace with exact isotropic tail scalars, and delegates to
+    ``calibrate.solve_optimal_cal_mix``.
     """
     if not pool_batches:
         raise ValueError("pool_batches must be non-empty")
     if not probe_batches:
         raise ValueError("probe_batches must be non-empty")
+
+    eff_max_dim: int | None = (
+        max(int(max_cov_dim), int(subspace_rank), 64) if int(max_cov_dim) > 0 else None
+    )
 
     owns_model = isinstance(model_or_dir, (str, Path))
     if owns_model:
@@ -637,6 +734,39 @@ def run_activation_vjp_probe(
     was_training = bool(model.training)
     model.eval()
 
+    hooked_specs: list[tuple[int, str, str, torch.nn.Module]] = []
+    routers: list[tuple[int, str, torch.nn.Module]] = []
+    embed_mod: torch.nn.Module | None = None
+    _run_bucket: Any = None
+    sketch_cpu_cache: dict[tuple[str, str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+    sketch_dev_cache: dict[
+        tuple[str, str, int, int, torch.device, torch.dtype],
+        tuple[torch.Tensor, torch.Tensor],
+    ] = {}
+
+    def _get_device_countsketch(
+        mod_name: str,
+        side: str,
+        dim: int,
+        sketch_dim: int,
+        dev: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dev_key = (mod_name, side, dim, sketch_dim, dev, dtype)
+        cached = sketch_dev_cache.get(dev_key)
+        if cached is not None:
+            return cached
+        cpu_key = (mod_name, side, dim, sketch_dim)
+        cpu_pair = sketch_cpu_cache.get(cpu_key)
+        if cpu_pair is None:
+            cpu_pair = _build_countsketch_cpu(mod_name, side, dim, sketch_dim)
+            sketch_cpu_cache[cpu_key] = cpu_pair
+        b_idx = cpu_pair[0].to(device=dev)
+        b_sign = cpu_pair[1].to(device=dev, dtype=dtype)
+        pair = (b_idx, b_sign)
+        sketch_dev_cache[dev_key] = pair
+        return pair
+
     try:
         num_layers = _infer_num_layers(model)
         eff_layer_types = layer_types if layer_types is not None else _infer_layer_types(model, num_layers)
@@ -644,7 +774,6 @@ def run_activation_vjp_probe(
         probe_layers = select_probe_layers(arch, num_layers, layer_types=eff_layer_types)
         probe_layer_set = set(probe_layers)
 
-        hooked_specs: list[tuple[int, str, str, torch.nn.Module]] = []
         for mod_name, mod in model.named_modules():
             role = _is_target_probe_linear(mod_name, mod)
             if role is None:
@@ -664,7 +793,7 @@ def run_activation_vjp_probe(
                     and not is_gdn_recurrent_in_key(mod_name)
                     and not _is_excluded_non_text_module(mod_name)
                 ):
-                    hooked_specs.append((0, "mlp", mod_name, mod))
+                    hooked_specs.append((0, "mlp_down", mod_name, mod))
             probe_layers = [0]
 
         active_layers = sorted({l_idx for l_idx, _role, _nm, _m in hooked_specs})
@@ -708,65 +837,102 @@ def run_activation_vjp_probe(
                         )
                     )
 
-            # Per-layer accumulators aggregated across attn_o + mlp hooks at each probe layer.
-            # Keep per-layer-module covariances separate first (dimensions can differ between attn_o and mlp).
+            # Per-module on-device accumulators transferred to CPU once at bucket end.
             h_in_sum: dict[str, torch.Tensor] = {}
-            h_in_w: dict[str, float] = {}
+            h_in_w_t: dict[str, torch.Tensor] = {}
             h_in_cnt: dict[str, int] = {}
             h_in_dim: dict[str, int] = {}
 
             h_out_sum: dict[str, torch.Tensor] = {}
-            h_out_w: dict[str, float] = {}
+            h_out_w_t: dict[str, torch.Tensor] = {}
             h_out_cnt: dict[str, int] = {}
             h_out_dim: dict[str, int] = {}
 
-            router_counts: dict[str, np.ndarray] = {}
+            router_counts_t: dict[str, torch.Tensor] = {}
             visual_tokens = 0
             total_tokens = 0
             cur_tok_w: list[torch.Tensor | None] = [None]
 
-            def _make_probe_hook(mod_name: str):
+            def _accum_gram(
+                raw_t: torch.Tensor,
+                tw_flat: torch.Tensor | None,
+                mod_name: str,
+                side: str,
+                sum_dict: dict[str, torch.Tensor],
+                w_dict: dict[str, torch.Tensor],
+                cnt_dict: dict[str, int],
+                dim_dict: dict[str, int],
+            ) -> None:
+                d_orig = int(raw_t.shape[-1])
+                x2d = raw_t.detach().reshape(-1, d_orig)
+                n_t = int(x2d.shape[0])
+                use_sketch = eff_max_dim is not None and d_orig > eff_max_dim
+                acc_dtype = (
+                    torch.float32
+                    if (use_sketch or x2d.device.type != "cpu")
+                    else torch.float64
+                )
+                x = x2d.to(dtype=acc_dtype)
+                if tw_flat is not None and tw_flat.numel() == n_t:
+                    w_vec = tw_flat.to(device=x.device, dtype=acc_dtype).clamp(min=0.0)
+                else:
+                    w_vec = torch.ones((n_t,), device=x.device, dtype=acc_dtype)
+                w_sum = w_vec.sum()
+                xw = x * torch.sqrt(w_vec).unsqueeze(-1)
+                if use_sketch:
+                    assert eff_max_dim is not None
+                    m_dim = eff_max_dim
+                    b_idx, b_sign = _get_device_countsketch(
+                        mod_name, side, d_orig, m_dim, x.device, acc_dtype
+                    )
+                    xw_s = torch.zeros((n_t, m_dim), device=x.device, dtype=acc_dtype)
+                    xw_s.index_add_(1, b_idx, xw * b_sign)
+                    gram = xw_s.T @ xw_s
+                    cov_dim = m_dim
+                else:
+                    gram = xw.T @ xw
+                    cov_dim = d_orig
+
+                if mod_name not in sum_dict:
+                    sum_dict[mod_name] = gram
+                    w_dict[mod_name] = w_sum.to(dtype=torch.float64)
+                    cnt_dict[mod_name] = n_t
+                    dim_dict[mod_name] = cov_dim
+                else:
+                    sum_dict[mod_name].add_(gram)
+                    w_dict[mod_name].add_(w_sum.to(dtype=torch.float64))
+                    cnt_dict[mod_name] += n_t
+
+            def _make_probe_hook(mod_name: str, *, capture_out: bool):
                 def _fwd(_mod: torch.nn.Module, inp: tuple[Any, ...], out: Any) -> None:
                     tw_flat = cur_tok_w[0]
                     if inp and isinstance(inp[0], torch.Tensor):
-                        x = inp[0].detach().reshape(-1, int(inp[0].shape[-1])).to(torch.float64)
-                        n_t, d_in = int(x.shape[0]), int(x.shape[1])
-                        if tw_flat is not None and tw_flat.numel() == n_t:
-                            w_vec = tw_flat.to(device=x.device, dtype=torch.float64).clamp(min=0.0)
-                        else:
-                            w_vec = torch.ones((n_t,), device=x.device, dtype=torch.float64)
-                        xw = x * torch.sqrt(w_vec).unsqueeze(-1)
-                        gram = xw.T @ xw
-                        if mod_name not in h_in_sum:
-                            h_in_sum[mod_name] = gram.cpu()
-                            h_in_w[mod_name] = float(w_vec.sum().item())
-                            h_in_cnt[mod_name] = n_t
-                            h_in_dim[mod_name] = d_in
-                        else:
-                            h_in_sum[mod_name].add_(gram.cpu())
-                            h_in_w[mod_name] += float(w_vec.sum().item())
-                            h_in_cnt[mod_name] += n_t
+                        _accum_gram(
+                            inp[0],
+                            tw_flat,
+                            mod_name,
+                            "in",
+                            h_in_sum,
+                            h_in_w_t,
+                            h_in_cnt,
+                            h_in_dim,
+                        )
 
+                    if not capture_out:
+                        return
                     y = out[0] if isinstance(out, tuple) else out
                     if isinstance(y, torch.Tensor) and y.requires_grad:
                         def _bwd(grad: torch.Tensor) -> None:
-                            g = grad.detach().reshape(-1, int(grad.shape[-1])).to(torch.float64)
-                            n_t, d_out = int(g.shape[0]), int(g.shape[1])
-                            if tw_flat is not None and tw_flat.numel() == n_t:
-                                w_vec = tw_flat.to(device=g.device, dtype=torch.float64).clamp(min=0.0)
-                            else:
-                                w_vec = torch.ones((n_t,), device=g.device, dtype=torch.float64)
-                            gw = g * torch.sqrt(w_vec).unsqueeze(-1)
-                            gram = gw.T @ gw
-                            if mod_name not in h_out_sum:
-                                h_out_sum[mod_name] = gram.cpu()
-                                h_out_w[mod_name] = float(w_vec.sum().item())
-                                h_out_cnt[mod_name] = n_t
-                                h_out_dim[mod_name] = d_out
-                            else:
-                                h_out_sum[mod_name].add_(gram.cpu())
-                                h_out_w[mod_name] += float(w_vec.sum().item())
-                                h_out_cnt[mod_name] += n_t
+                            _accum_gram(
+                                grad,
+                                tw_flat,
+                                mod_name,
+                                "out",
+                                h_out_sum,
+                                h_out_w_t,
+                                h_out_cnt,
+                                h_out_dim,
+                            )
 
                         y.register_hook(_bwd)
 
@@ -780,16 +946,15 @@ def run_activation_vjp_probe(
                     n_t = int(tk.shape[0])
                     tw_flat = cur_tok_w[0]
                     if tw_flat is not None and tw_flat.numel() == n_t:
-                        w_tok = tw_flat.detach().cpu().to(torch.float64).clamp(min=0.0).numpy()
+                        w_tok = tw_flat.detach().to(device=tk.device, dtype=torch.float64).clamp(min=0.0)
                     else:
-                        w_tok = np.ones((n_t,), dtype=np.float64)
-                    counts = router_counts.get(router_name)
-                    if counts is None or counts.size != n_e:
-                        counts = np.zeros((n_e,), dtype=np.float64)
-                        router_counts[router_name] = counts
-                    tk_np = tk.detach().cpu().numpy()
-                    for slot in range(tk_np.shape[1]):
-                        np.add.at(counts, tk_np[:, slot], w_tok)
+                        w_tok = torch.ones((n_t,), device=tk.device, dtype=torch.float64)
+                    counts = router_counts_t.get(router_name)
+                    if counts is None or int(counts.numel()) != n_e:
+                        counts = torch.zeros((n_e,), device=tk.device, dtype=torch.float64)
+                        router_counts_t[router_name] = counts
+                    for slot in range(int(tk.shape[1])):
+                        counts.index_add_(0, tk[:, slot].reshape(-1), w_tok)
 
                 return _rhook
 
@@ -803,8 +968,12 @@ def run_activation_vjp_probe(
                 return out
 
             handles: list[Any] = []
-            for _l_idx, _role, mod_name, mod in hooked_specs:
-                handles.append(mod.register_forward_hook(_make_probe_hook(mod_name)))
+            for _l_idx, role, mod_name, mod in hooked_specs:
+                handles.append(
+                    mod.register_forward_hook(
+                        _make_probe_hook(mod_name, capture_out=(role != "mlp_in"))
+                    )
+                )
             for _l_idx, r_name, r_mod in routers:
                 handles.append(r_mod.register_forward_hook(_make_router_hook(r_name)))
 
@@ -875,19 +1044,28 @@ def run_activation_vjp_probe(
                 for h in handles:
                     h.remove()
 
-            # Aggregate per-bucket module covariances in deterministic hooked order.
+            # Transfer on-device accumulators to CPU float64 once per bucket in hooked order.
             mod_names = [nm for _li, _rl, nm, _m in hooked_specs]
+            h_in_w = {nm: float(t.detach().cpu().item()) for nm, t in h_in_w_t.items()}
+            h_out_w = {nm: float(t.detach().cpu().item()) for nm, t in h_out_w_t.items()}
+            router_counts = {
+                rn: t.detach().cpu().numpy() for rn, t in router_counts_t.items()
+            }
+            h_in_keys = [nm for nm in mod_names if nm in h_in_sum]
             h_in_covs = [
                 _finalize_cov(h_in_sum.get(nm), h_in_w.get(nm, 0.0), h_in_dim.get(nm, 1))
-                for nm in mod_names
-                if nm in h_in_sum
+                for nm in h_in_keys
             ]
-            h_in_keys = [nm for nm in mod_names if nm in h_in_sum]
             h_out_keys = [nm for nm in mod_names if nm in h_out_sum]
             h_out_covs = [
                 _finalize_cov(h_out_sum.get(nm), h_out_w.get(nm, 0.0), h_out_dim.get(nm, 1))
                 for nm in h_out_keys
             ]
+            h_in_sum.clear()
+            h_in_w_t.clear()
+            h_out_sum.clear()
+            h_out_w_t.clear()
+            router_counts_t.clear()
 
             return {
                 "bucket": bucket_name,
@@ -936,6 +1114,7 @@ def run_activation_vjp_probe(
             set.intersection(*(set(pool_res[k]["h_out_keys"]) for k in pool_names))
             & set.intersection(*(set(probe_res[m]["h_out_keys"]) for m in probe_names))
         )
+        common_out_set = set(common_out_keys)
 
         # Compute explicit top-r common subspace projections and exact tail scalars per hooked module.
         subspace_tail_scalars: dict[str, dict[str, float]] = {}
@@ -956,12 +1135,23 @@ def run_activation_vjp_probe(
 
         pool_hout_covs: dict[str, list[np.ndarray]] | None = None
         probe_hout_covs: dict[str, list[np.ndarray]] | None = None
-        if common_out_keys and common_out_keys == common_in_keys:
+        if common_out_set:
+            # Neutral 1x1 unit covariance for H_in-only modules (e.g. mlp_in gate_proj)
+            # preserves full 2-sided Kronecker solving on attn_o and mlp_down modules.
+            unit_hout = np.ones((1, 1), dtype=np.float64)
             pool_hout_covs = {
-                k: [pool_res[k]["h_out_covs"][mk] for mk in common_out_keys] for k in pool_names
+                k: [
+                    pool_res[k]["h_out_covs"][mk] if mk in common_out_set else unit_hout
+                    for mk in common_in_keys
+                ]
+                for k in pool_names
             }
             probe_hout_covs = {
-                m: [probe_res[m]["h_out_covs"][mk] for mk in common_out_keys] for m in probe_names
+                m: [
+                    probe_res[m]["h_out_covs"][mk] if mk in common_out_set else unit_hout
+                    for mk in common_in_keys
+                ]
+                for m in probe_names
             }
 
         # Aggregate MoE router counts across all MoE layers if present.
@@ -1000,18 +1190,19 @@ def run_activation_vjp_probe(
                 else:
                     pool_expert_counts = None
 
-        opt_weights, solver_diag = solve_optimal_cal_mix(
-            pool_covs,
-            probe_covs,
-            pool_hout_covs=pool_hout_covs,
-            probe_hout_covs=probe_hout_covs,
-            pool_expert_counts=pool_expert_counts,
-            probe_expert_weights=probe_expert_weights,
-            total_cal_tokens=total_cal_tokens,
-            prior_weights=prior_weights,
-            subspace_rank=subspace_rank,
-            **solver_kwargs,
-        )
+        with _single_thread_blas_for_small_rank(subspace_rank):
+            opt_weights, solver_diag = solve_optimal_cal_mix(
+                pool_covs,
+                probe_covs,
+                pool_hout_covs=pool_hout_covs,
+                probe_hout_covs=probe_hout_covs,
+                pool_expert_counts=pool_expert_counts,
+                probe_expert_weights=probe_expert_weights,
+                total_cal_tokens=total_cal_tokens,
+                prior_weights=prior_weights,
+                subspace_rank=subspace_rank,
+                **solver_kwargs,
+            )
 
         vis_total = sum(pool_res[k]["visual_tokens"] for k in pool_names) + sum(
             probe_res[m]["visual_tokens"] for m in probe_names
@@ -1019,12 +1210,20 @@ def run_activation_vjp_probe(
         tok_total = sum(pool_res[k]["total_tokens"] for k in pool_names) + sum(
             probe_res[m]["total_tokens"] for m in probe_names
         )
+        ref_pool = pool_names[0]
         diagnostics: dict[str, Any] = {
             "solver_diag": solver_diag,
             "probe_layers": active_layers,
             "selected_probe_layers": probe_layers,
             "hooked_modules": [nm for _li, _rl, nm, _m in hooked_specs],
+            "hooked_module_roles": {nm: rl for _li, rl, nm, _m in hooked_specs},
             "num_moe_layers_hooked": len(routers),
+            "h_in_cov_shapes": {
+                mk: list(pool_res[ref_pool]["h_in_covs"][mk].shape) for mk in common_in_keys
+            },
+            "h_out_cov_shapes": {
+                mk: list(pool_res[ref_pool]["h_out_covs"][mk].shape) for mk in common_out_keys
+            },
             "h_in_counts": {
                 **{f"pool:{k}": pool_res[k]["h_in_counts"] for k in pool_names},
                 **{f"probe:{m}": probe_res[m]["h_in_counts"] for m in probe_names},
@@ -1046,6 +1245,8 @@ def run_activation_vjp_probe(
                 **{f"probe:{m}": probe_res[m]["router_counts"] for m in probe_names},
             },
             "subspace_rank": int(subspace_rank),
+            "max_cov_dim": int(max_cov_dim),
+            "effective_max_cov_dim": int(eff_max_dim) if eff_max_dim is not None else 0,
             "subspace_tail_scalars": subspace_tail_scalars,
             "alpha_vis": float(alpha_vis),
             "visual_token_count": int(vis_total),
@@ -1054,16 +1255,25 @@ def run_activation_vjp_probe(
         }
         return opt_weights, diagnostics
     finally:
-        for p, was_rg in orig_req_grad:
-            p.requires_grad_(was_rg)
-            if p.grad is not None:
-                p.grad = None
-        if was_training:
-            model.train()
+        sketch_dev_cache.clear()
+        sketch_cpu_cache.clear()
         if owns_model:
+            orig_req_grad.clear()
+            hooked_specs.clear()
+            routers.clear()
+            embed_mod = None
+            _run_bucket = None
             del model
+            gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+        else:
+            for p, was_rg in orig_req_grad:
+                p.requires_grad_(was_rg)
+                if p.grad is not None:
+                    p.grad = None
+            if was_training:
+                model.train()
 
 
 __all__ = [

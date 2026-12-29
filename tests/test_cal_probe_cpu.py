@@ -495,3 +495,275 @@ def test_composite_vlm_text_config_layers_vision_exclusion_and_pixel_values_vjp(
     for p in vlm.parameters():
         assert p.grad is None
         assert p.requires_grad is True
+
+
+class _WideSwiGLULM(nn.Module):
+    """Wide SwiGLU decoder mock (d_in=4096 on down_proj, d_out=2048) with disjoint domain subspaces."""
+
+    def __init__(
+        self,
+        vocab: int = 96,
+        d_hidden: int = 2048,
+        d_inter: int = 4096,
+    ) -> None:
+        super().__init__()
+        self.config = types.SimpleNamespace(num_hidden_layers=1)
+        self.embed_tokens = nn.utils.skip_init(nn.Embedding, vocab, d_hidden)
+        self.layers = nn.ModuleList(
+            [
+                nn.ModuleDict(
+                    {
+                        "self_attn": nn.ModuleDict(
+                            {
+                                "o_proj": nn.utils.skip_init(
+                                    nn.Linear, d_hidden, d_hidden, bias=False
+                                )
+                            }
+                        ),
+                        "mlp": nn.ModuleDict(
+                            {
+                                "gate_proj": nn.utils.skip_init(
+                                    nn.Linear, d_hidden, d_inter, bias=False
+                                ),
+                                "up_proj": nn.utils.skip_init(
+                                    nn.Linear, d_hidden, d_inter, bias=False
+                                ),
+                                "down_proj": nn.utils.skip_init(
+                                    nn.Linear, d_inter, d_hidden, bias=False
+                                ),
+                            }
+                        ),
+                    }
+                )
+            ]
+        )
+        self.lm_head = nn.utils.skip_init(nn.Linear, d_hidden, vocab, bias=False)
+        self._init_domain_blocks(vocab, d_hidden, d_inter)
+
+    def _init_domain_blocks(self, vocab: int, d_hidden: int, d_inter: int) -> None:
+        gen = torch.Generator(device="cpu").manual_seed(1234)
+        with torch.no_grad():
+            self.embed_tokens.weight.zero_()
+            self.lm_head.weight.zero_()
+            lyr = self.layers[0]
+            o_w = lyr["self_attn"]["o_proj"].weight
+            g_w = lyr["mlp"]["gate_proj"].weight
+            u_w = lyr["mlp"]["up_proj"].weight
+            d_w = lyr["mlp"]["down_proj"].weight
+            o_w.zero_()
+            g_w.zero_()
+            u_w.zero_()
+            d_w.zero_()
+
+            # Three disjoint token/channel domains (0: code, 1: prose, 2: math).
+            tok_span = vocab // 3
+            h_span = 256
+            i_span = 512
+            for dom in range(3):
+                t0, t1 = dom * tok_span, (dom + 1) * tok_span
+                h0, h1 = dom * h_span, (dom + 1) * h_span
+                i0, i1 = dom * i_span, (dom + 1) * i_span
+                assert h1 <= d_hidden and i1 <= d_inter
+
+                self.embed_tokens.weight[t0:t1, h0:h1] = torch.randn(
+                    (t1 - t0, h_span), generator=gen
+                )
+                self.lm_head.weight[t0:t1, h0:h1] = (
+                    torch.randn((t1 - t0, h_span), generator=gen) * 0.25
+                )
+                o_w[h0:h1, h0:h1] = torch.eye(h_span) * 0.5
+                g_w[i0:i1, h0:h1] = torch.randn((i_span, h_span), generator=gen) / math.sqrt(h_span)
+                u_w[i0:i1, h0:h1] = torch.randn((i_span, h_span), generator=gen) / math.sqrt(h_span)
+                d_w[h0:h1, i0:i1] = torch.randn((h_span, i_span), generator=gen) / math.sqrt(i_span)
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.embed_tokens
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool = False,
+    ) -> types.SimpleNamespace:
+        _ = use_cache
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
+        for lyr in self.layers:
+            h = h + lyr["self_attn"]["o_proj"](h)
+            gate = torch.nn.functional.silu(lyr["mlp"]["gate_proj"](h))
+            up = lyr["mlp"]["up_proj"](h)
+            h = h + lyr["mlp"]["down_proj"](gate * up)
+        return types.SimpleNamespace(logits=self.lm_head(h))
+
+
+def test_wide_linear_countsketch_bounds_cov_dim_skips_up_proj_and_solves_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import pack_llama.cal_probe as cp_mod
+
+    model = _WideSwiGLULM(vocab=96, d_hidden=2048, d_inter=4096)
+    for p in model.parameters():
+        p.requires_grad_(True)
+        p.grad = None
+
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    pool_batches = {
+        "code": [torch.randint(0, 32, (16,), generator=gen, dtype=torch.long) for _ in range(3)],
+        "prose": [torch.randint(32, 64, (16,), generator=gen, dtype=torch.long) for _ in range(3)],
+        "math": [torch.randint(64, 96, (16,), generator=gen, dtype=torch.long) for _ in range(3)],
+    }
+    probe_batches = {
+        "p_code": [torch.randint(0, 32, (16,), generator=gen, dtype=torch.long) for _ in range(3)],
+    }
+
+    captured_solver_shapes: dict[str, list[tuple[int, ...]]] = {}
+    orig_solver = cp_mod.solve_optimal_cal_mix
+
+    def _spy_solver(pool_covs, probe_covs, **kwargs):
+        captured_solver_shapes["pool_in"] = [m.shape for m in next(iter(pool_covs.values()))]
+        captured_solver_shapes["probe_in"] = [m.shape for m in next(iter(probe_covs.values()))]
+        p_hout = kwargs.get("pool_hout_covs")
+        if p_hout is not None:
+            captured_solver_shapes["pool_out"] = [m.shape for m in next(iter(p_hout.values()))]
+        return orig_solver(pool_covs, probe_covs, **kwargs)
+
+    monkeypatch.setattr(cp_mod, "solve_optimal_cal_mix", _spy_solver)
+
+    t0 = time.perf_counter()
+    opt_w, diag = run_activation_vjp_probe(
+        model,
+        pool_batches,
+        probe_batches,
+        arch="dense",
+        max_rows_per_bucket=3,
+        max_seq_len=32,
+        max_cov_dim=256,
+        subspace_rank=64,
+        device="cpu",
+    )
+    elapsed_s = time.perf_counter() - t0
+
+    # (b) Fast offline CPU runtime (< 2s), zero parameter grads, and clean domain identification.
+    assert elapsed_s < 2.0, f"Expected < 2.0s on CPU, took {elapsed_s:.3f}s"
+    assert diag["params_with_grad"] == 0
+    for p in model.parameters():
+        assert p.grad is None
+        assert p.requires_grad is True
+    assert math.isclose(sum(opt_w.values()), 1.0, abs_tol=1e-4)
+    assert opt_w["code"] > 0.60, f"Expected code pool to dominate, got {opt_w}"
+    assert opt_w["code"] > opt_w["prose"] and opt_w["code"] > opt_w["math"]
+
+    # (c) up_proj skipped; gate_proj captures H_in only; down_proj and o_proj capture H_in + H_out.
+    hooked = diag["hooked_modules"]
+    roles = diag["hooked_module_roles"]
+    assert not any("up_proj" in nm for nm in hooked)
+    assert "layers.0.self_attn.o_proj" in hooked
+    assert "layers.0.mlp.gate_proj" in hooked
+    assert "layers.0.mlp.down_proj" in hooked
+    assert roles["layers.0.self_attn.o_proj"] == "attn_o"
+    assert roles["layers.0.mlp.gate_proj"] == "mlp_in"
+    assert roles["layers.0.mlp.down_proj"] == "mlp_down"
+
+    for bucket_in in diag["h_in_counts"].values():
+        assert "layers.0.self_attn.o_proj" in bucket_in
+        assert "layers.0.mlp.gate_proj" in bucket_in
+        assert "layers.0.mlp.down_proj" in bucket_in
+        assert not any("up_proj" in k for k in bucket_in)
+
+    for bucket_out in diag["h_out_counts"].values():
+        assert "layers.0.self_attn.o_proj" in bucket_out
+        assert "layers.0.mlp.down_proj" in bucket_out
+        assert "layers.0.mlp.gate_proj" not in bucket_out
+        assert not any("up_proj" in k for k in bucket_out)
+
+    # (a) Every captured covariance is CountSketched to 256 x 256 (<< 4096 x 4096).
+    assert diag["effective_max_cov_dim"] == 256
+    for shape in diag["h_in_cov_shapes"].values():
+        assert shape == [256, 256]
+    for shape in diag["h_out_cov_shapes"].values():
+        assert shape == [256, 256]
+    assert captured_solver_shapes["pool_in"] == [(256, 256), (256, 256), (256, 256)]
+    assert captured_solver_shapes["probe_in"] == [(256, 256), (256, 256), (256, 256)]
+    # Sorted common_in_keys: down_proj (256x256), gate_proj (1x1 neutral H_out), o_proj (256x256).
+    assert captured_solver_shapes["pool_out"] == [(256, 256), (1, 1), (256, 256)]
+    assert diag["solver_diag"]["two_sided"] is True
+
+
+def test_fc1_fc2_fallback_and_owns_model_gc_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import weakref
+
+    import pack_llama.cal_probe as cp_mod
+
+    class _Fc1Fc2TinyLM(nn.Module):
+        def __init__(self, vocab: int = 24, d: int = 10) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(num_hidden_layers=1)
+            self.emb = nn.Embedding(vocab, d)
+            self.layers = nn.ModuleList(
+                [
+                    nn.ModuleDict(
+                        {
+                            "mlp": nn.ModuleDict(
+                                {
+                                    "fc1": nn.Linear(d, d * 2, bias=False),
+                                    "fc2": nn.Linear(d * 2, d, bias=False),
+                                }
+                            )
+                        }
+                    )
+                ]
+            )
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.emb
+
+        def forward(
+            self,
+            input_ids: torch.Tensor | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            h = inputs_embeds if inputs_embeds is not None else self.emb(input_ids)
+            h = h + self.layers[0]["mlp"]["fc2"](torch.relu(self.layers[0]["mlp"]["fc1"](h)))
+            return self.lm_head(h)
+
+    model_ref_holder: list[weakref.ReferenceType[nn.Module]] = []
+
+    def _fake_loader(_model_dir, _dev) -> nn.Module:
+        m = _Fc1Fc2TinyLM()
+        model_ref_holder.append(weakref.ref(m))
+        return m
+
+    monkeypatch.setattr(cp_mod, "_load_model_from_dir", _fake_loader)
+
+    pools = {
+        "a": [torch.randint(0, 24, (6,), dtype=torch.long) for _ in range(2)],
+        "b": [torch.randint(0, 24, (6,), dtype=torch.long) for _ in range(2)],
+    }
+    probes = {"p": [torch.randint(0, 24, (6,), dtype=torch.long) for _ in range(2)]}
+
+    opt_w, diag = run_activation_vjp_probe(
+        "/tmp/fake_owned_model_dir",
+        pools,
+        probes,
+        arch="dense",
+        subspace_rank=4,
+        device="cpu",
+    )
+    assert math.isclose(sum(opt_w.values()), 1.0, abs_tol=1e-4)
+    assert diag["hooked_module_roles"] == {
+        "layers.0.mlp.fc1": "mlp_in",
+        "layers.0.mlp.fc2": "mlp_down",
+    }
+    assert "layers.0.mlp.fc1" in diag["h_in_counts"]["pool:a"]
+    assert "layers.0.mlp.fc1" not in diag["h_out_counts"]["pool:a"]
+    assert "layers.0.mlp.fc2" in diag["h_in_counts"]["pool:a"]
+    assert "layers.0.mlp.fc2" in diag["h_out_counts"]["pool:a"]
+    assert diag["solver_diag"]["two_sided"] is True
+    # Confirm owns_model=True broke all local closure/parameter cycles and ran gc.collect().
+    assert len(model_ref_holder) == 1
+    assert model_ref_holder[0]() is None
+
