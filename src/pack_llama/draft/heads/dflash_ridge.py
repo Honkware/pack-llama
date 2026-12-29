@@ -467,7 +467,7 @@ def _find_svh_shards(out_dir: Path) -> dict[str, Path]:
             for k in header:
                 if k.endswith(".svh"):
                     out[k] = sf
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError):
             continue
     return out
 

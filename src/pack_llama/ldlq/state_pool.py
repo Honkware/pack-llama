@@ -22,7 +22,7 @@ def _cuda_free_bytes(device: Any = None) -> int:
             return 0
         free, _total = torch.cuda.mem_get_info(dev)
         return int(free)
-    except Exception:
+    except (RuntimeError, ValueError, TypeError, AssertionError):
         return 0
 
 

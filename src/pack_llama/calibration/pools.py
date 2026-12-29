@@ -385,28 +385,6 @@ def default_pool_cache_dir() -> Path:
     return Path.home() / ".cache" / "pack_llama" / "cal_pools"
 
 
-def _cache_file_for_pool(cache_dir: Path, pool_name: str, max_samples: int) -> Path:
-    return cache_dir / f"{pool_name}_n{int(max_samples)}.jsonl"
-
-
-def _read_cached_pool(path: Path) -> list[str] | None:
-    if not path.is_file():
-        return None
-    lines = [
-        json.loads(line)["text"]
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return lines if lines else None
-
-
-def _write_cached_pool(path: Path, texts: Sequence[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for text in texts:
-            f.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
-
-
 def _load_single_pool_live(
     pool_name: str,
     specs: Sequence[PoolSourceSpec],
@@ -491,10 +469,14 @@ def load_core_cal_pools(
             continue
         if name not in CORE_POOL_SPECS:
             raise ValueError(f"Unknown core calibration pool '{name}'")
-        cpath = _cache_file_for_pool(cdir, name, max_samples_per_pool)
-        if use_cache:
-            cached = _read_cached_pool(cpath)
-            if cached is not None:
+        cpath = cdir / f"{name}_n{int(max_samples_per_pool)}.jsonl"
+        if use_cache and cpath.is_file():
+            cached = [
+                json.loads(line)["text"]
+                for line in cpath.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if cached:
                 out[name] = cached[:max_samples_per_pool]
                 continue
         texts = _load_single_pool_live(
@@ -504,27 +486,12 @@ def load_core_cal_pools(
             dataset_loader=dataset_loader,
         )
         if use_cache:
-            _write_cached_pool(cpath, texts)
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            with cpath.open("w", encoding="utf-8") as f:
+                for text in texts:
+                    f.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
         out[name] = texts
     return out
-
-
-def _vlm_cache_dir_for_pool(cache_dir: Path, pool_name: str, max_samples: int) -> Path:
-    return cache_dir / f"vlm_{pool_name}_n{int(max_samples)}"
-
-
-def _serialize_vlm_image_item(
-    item: Any, pool_dir: Path, row_idx: int, img_idx: int
-) -> dict[str, Any]:
-    if hasattr(item, "save") and hasattr(item, "size"):
-        rel = f"img_{row_idx}_{img_idx}.png"
-        item.save(pool_dir / rel, format="PNG")
-        return {"__vlm_image_file__": rel}
-    if isinstance(item, (bytes, bytearray)):
-        rel = f"img_{row_idx}_{img_idx}.bin"
-        (pool_dir / rel).write_bytes(bytes(item))
-        return {"__vlm_bytes_file__": rel}
-    return {"__vlm_json__": item}
 
 
 def _deserialize_vlm_image_item(entry: dict[str, Any], pool_dir: Path) -> Any:
@@ -575,10 +542,18 @@ def _write_cached_vlm_pool(pool_dir: Path, rows: Sequence[dict[str, Any]]) -> No
                 if isinstance(raw_imgs, list)
                 else ([raw_imgs] if raw_imgs is not None else [])
             )
-            encoded = [
-                _serialize_vlm_image_item(img, pool_dir, row_idx, img_idx)
-                for img_idx, img in enumerate(img_list)
-            ]
+            encoded: list[dict[str, Any]] = []
+            for img_idx, img in enumerate(img_list):
+                if hasattr(img, "save") and hasattr(img, "size"):
+                    rel = f"img_{row_idx}_{img_idx}.png"
+                    img.save(pool_dir / rel, format="PNG")
+                    encoded.append({"__vlm_image_file__": rel})
+                elif isinstance(img, (bytes, bytearray)):
+                    rel = f"img_{row_idx}_{img_idx}.bin"
+                    (pool_dir / rel).write_bytes(bytes(img))
+                    encoded.append({"__vlm_bytes_file__": rel})
+                else:
+                    encoded.append({"__vlm_json__": img})
             rec = {
                 "pool": row["pool"],
                 "text": row["text"],
@@ -657,7 +632,7 @@ def load_vlm_cal_pools(
             continue
         if name not in VLM_POOL_SPECS:
             raise ValueError(f"Unknown VLM calibration pool '{name}'")
-        pdir = _vlm_cache_dir_for_pool(cdir, name, max_samples_per_pool)
+        pdir = cdir / f"vlm_{name}_n{int(max_samples_per_pool)}"
         if use_cache:
             cached = _read_cached_vlm_pool(pdir)
             if cached is not None:

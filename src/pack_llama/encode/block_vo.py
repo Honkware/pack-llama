@@ -177,7 +177,7 @@ def _load_o_hin(in_args: Any, linears: list[Any]) -> tuple[str, torch.Tensor] | 
     if n <= 0:
         return None
     try:
-        from safetensors import safe_open
+        from safetensors import SafetensorError, safe_open
 
         with safe_open(path, framework="pt", device="cpu") as f:
             if "hin" not in f.keys():  # noqa: SIM118
@@ -186,7 +186,7 @@ def _load_o_hin(in_args: Any, linears: list[Any]) -> tuple[str, torch.Tensor] | 
             if unpacked is None:
                 return None
             return str(o_lin.key), unpacked
-    except Exception:
+    except (OSError, ValueError, KeyError, RuntimeError, SafetensorError):
         return None
 
 
@@ -205,7 +205,7 @@ def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
     if not os.path.isfile(path):
         return None
     try:
-        from safetensors import safe_open
+        from safetensors import SafetensorError, safe_open
 
         with safe_open(path, framework="pt", device="cpu") as f:
             keys = set(f.keys())  # noqa: SIM118
@@ -222,6 +222,6 @@ def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
                     unpacked = _unpack_sym_triu(f.get_tensor("hout"), m)
                     if unpacked is not None:
                         return torch.diagonal(unpacked).clone()
-    except Exception:
+    except (OSError, ValueError, KeyError, RuntimeError, SafetensorError):
         return None
     return None

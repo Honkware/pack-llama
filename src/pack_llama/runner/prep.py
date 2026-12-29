@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 import math
+import pickle
 import re
 import sys
 from collections.abc import Sequence
@@ -87,7 +88,7 @@ def _hout_cache_valid(hout_dir: Path, expected_cal_key: str) -> bool:
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         return meta.get("cal_key") == expected_cal_key and int(meta.get("count", 0)) > 0
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError):
         return False
 
 
@@ -148,7 +149,7 @@ def estimate_model_footprint(
     for shard in existing_shards:
         try:
             header, _ = read_safetensors_header(shard)
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError):
             continue
         for key, meta in header.items():
             if key == "__metadata__" or key in seen_keys:
@@ -620,7 +621,7 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
                 "hgemm_recon",
             ):
                 ext_symbols[sym] = hasattr(ext_mod, sym)
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             print(f"[pack-llama] warn: could not import exllamav3_ext: {exc}", file=sys.stderr)
 
     ram_avail_gb = profile.ram_gb
@@ -636,7 +637,9 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
     cuda_ver = torch.version.cuda or "cpu"
     warnings: list[str] = []
     if not has_exllamav3:
-        warnings.append("exllamav3 is not installed; quant/draft/mtp subcommands require it")
+        warnings.append(
+            "exllamav3 is not installed; quant/ladder/polish/draft subcommands require it"
+        )
     if not torch.cuda.is_available():
         warnings.append("CUDA is not available; GPU quantization and parity tests are unavailable")
     if ram_avail_gb < 16.0:
@@ -811,7 +814,7 @@ def _build_two_level_from_cached_prep(
                 if isinstance(loaded_f, dict):
                     fisher_map = {str(k): float(v) for k, v in loaded_f.items()}
                     break
-            except Exception:
+            except (OSError, ValueError, TypeError):
                 continue
     hin_map: dict[str, torch.Tensor] = {}
     if not fisher_map:
@@ -821,7 +824,7 @@ def _build_two_level_from_cached_prep(
                 if isinstance(loaded, dict):
                     hin_map = {str(k): v for k, v in loaded.items() if isinstance(v, torch.Tensor)}
                     break
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError, pickle.UnpicklingError):
                 continue
 
     tensor_fisher_sens: dict[str, float] = {}

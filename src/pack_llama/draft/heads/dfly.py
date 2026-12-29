@@ -853,7 +853,7 @@ def _load_hess_meta(hess_dir: Path | None) -> dict[str, Any]:
     try:
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return {}
 
 
@@ -874,6 +874,6 @@ def _hess_dir_has_hout_diag(hess_dir: Path | None) -> bool:
             header, _ = read_safetensors_header(sf)
             if "hout_diag" in header or "hout" in header:
                 return True
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError):
             continue
     return False

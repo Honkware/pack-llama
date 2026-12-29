@@ -713,7 +713,7 @@ def _detect_existing_convert_ckpt(work_dir: Path) -> bool:
             data = json.loads(job_path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and int(data.get("next_module_idx", 0)) > 0:
                 return True
-        except Exception:
+        except (OSError, ValueError, TypeError):
             continue
     return False
 

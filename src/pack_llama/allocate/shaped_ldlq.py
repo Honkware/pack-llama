@@ -849,7 +849,7 @@ def measure_shaped_noise_sensitivities(
                         if not q_fallback and L_mat is not None and su_vec is not None:
                             factors_by_qmap[str(qmap)] = (L_mat, su_vec)
                         del _H, _H_diag, h_data
-                    except Exception:
+                    except (RuntimeError, ValueError, TypeError, ArithmeticError):
                         continue
                 factors: dict[int, tuple[Any, Any]] = {}
                 for lin in uniq_linears:

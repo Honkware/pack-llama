@@ -412,39 +412,6 @@ def compute_l2_slice_cols(
     return max(128, min(int(max_slice_cols), int(raw_cols)))
 
 
-def _resolve_bilateral_slice_cols(slice_cols: int, k_dim: int, device: torch.device) -> int:
-    env_raw = os.environ.get("PACK_LLAMA_SLICE_COLS", "").strip()
-    if env_raw:
-        return compute_l2_slice_cols(k_dim, device=device)
-    l2_cols = compute_l2_slice_cols(k_dim, device=device)
-    if slice_cols <= 0:
-        return l2_cols
-    return min(int(slice_cols), l2_cols)
-
-
-def _get_fwd_w_buf(device: torch.device, numel: int) -> torch.Tensor:
-    key = (device.index if device.index is not None else 0, numel)
-    buf = _EXT_SCRATCH_FWD.get(key)
-    if buf is None or buf.device != device:
-        buf = torch.empty((numel,), dtype=torch.float16, device=device)
-        _EXT_SCRATCH_FWD[key] = buf
-    return buf
-
-
-def _get_bwd_scratch(
-    device: torch.device, k_dim: int, max_slice: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    key = (device.index if device.index is not None else 0, k_dim, max_slice)
-    entry = _EXT_SCRATCH_BWD.get(key)
-    if entry is None or entry[0].device != device:
-        ones_k = torch.ones((k_dim,), dtype=torch.float16, device=device)
-        ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=device)
-        w_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=device)
-        entry = (ones_k, ones_buf, w_buf)
-        _EXT_SCRATCH_BWD[key] = entry
-    return entry
-
-
 def _get_bwd_work_bufs(
     device: torch.device,
     tile_r: int,
@@ -510,7 +477,11 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         if svh.ndim != 1 or svh.shape[0] != n_dim:
             raise ValueError(f"svh must be 1D of length {n_dim}, got {tuple(svh.shape)}")
 
-        eff_slice_cols = _resolve_bilateral_slice_cols(slice_cols, k_dim, x.device)
+        l2_cols = compute_l2_slice_cols(k_dim, device=x.device)
+        if os.environ.get("PACK_LLAMA_SLICE_COLS", "").strip() or slice_cols <= 0:
+            eff_slice_cols = l2_cols
+        else:
+            eff_slice_cols = min(int(slice_cols), l2_cols)
         suh_f16 = suh.detach().contiguous().half()
         svh_f16 = svh.detach().contiguous().half()
         eff_k_bits = (
@@ -532,7 +503,12 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             # no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
             x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
             y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
-            w_buf = _get_fwd_w_buf(x.device, k_dim * min(eff_slice_cols, n_dim))
+            fwd_numel = k_dim * min(eff_slice_cols, n_dim)
+            fwd_key = (x.device.index if x.device.index is not None else 0, fwd_numel)
+            w_buf = _EXT_SCRATCH_FWD.get(fwd_key)
+            if w_buf is None or w_buf.device != x.device:
+                w_buf = torch.empty((fwd_numel,), dtype=torch.float16, device=x.device)
+                _EXT_SCRATCH_FWD[fwd_key] = w_buf
             for n_offset in range(0, n_dim, eff_slice_cols):
                 n_slice = min(eff_slice_cols, n_dim - n_offset)
                 w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
@@ -620,7 +596,16 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             max_slice = min(slice_cols, n_dim)
             n_rows_total = int(dy_flat.shape[0])
             tile_r = min(2048, max(1, n_rows_total))
-            ones_k, ones_buf, w_buf = _get_bwd_scratch(x.device, k_dim, max_slice)
+            bwd_key = (x.device.index if x.device.index is not None else 0, k_dim, max_slice)
+            bwd_entry = _EXT_SCRATCH_BWD.get(bwd_key)
+            if bwd_entry is None or bwd_entry[0].device != x.device:
+                bwd_entry = (
+                    torch.ones((k_dim,), dtype=torch.float16, device=x.device),
+                    torch.ones((max_slice,), dtype=torch.float16, device=x.device),
+                    torch.empty((k_dim * max_slice,), dtype=torch.float16, device=x.device),
+                )
+                _EXT_SCRATCH_BWD[bwd_key] = bwd_entry
+            ones_k, ones_buf, w_buf = bwd_entry
             work_bufs = _get_bwd_work_bufs(x.device, tile_r, k_dim, max_slice)
             k_scale_bwd = suh_f16 if fuse_suh_bwd else ones_k
             use_hgemm = _can_use_hgemm(x.device, ext_mod=exllamav3_ext)

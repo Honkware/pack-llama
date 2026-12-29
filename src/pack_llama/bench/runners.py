@@ -97,7 +97,7 @@ def lazy_load_exl3_backend() -> Any | None:
     """Lazily import ExLlamaV3 only when live GPU evaluation is requested."""
     try:
         import exllamav3
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None
     return exllamav3
 
