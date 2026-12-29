@@ -28,8 +28,23 @@ class DFlyHeadAdapter:
 
     def run(self, out_dir: Path | str, ref_dir: Path | str, **kwargs: Any) -> dict[str, Any]:
         from .mtp import run_mtp_job
+        from .mtp_prompts import MtpQuantConfig
 
-        return run_mtp_job(out_dir=out_dir, target_dir=ref_dir, **kwargs)
+        cfg = kwargs.get("cfg")
+        if cfg is None:
+            model_src = Path(kwargs.get("in_dir") or ref_dir)
+            work_src = Path(kwargs.get("work_dir") or Path(out_dir).parent)
+            target_src = Path(ref_dir) if ref_dir else None
+            cfg = MtpQuantConfig(
+                model_dir=model_src,
+                work_dir=work_src,
+                out_file=Path(out_dir),
+                target_bpw=float(kwargs.get("bits", 4.0)),
+                target_quant_dir=target_src,
+                cal_data_path=Path(kwargs["cal_data"]) if kwargs.get("cal_data") else None,
+                dry_run=bool(kwargs.get("dry_run", False)),
+            )
+        return run_mtp_job(cfg)
 
 
 class MtpHeadAdapter:
@@ -38,12 +53,26 @@ class MtpHeadAdapter:
     name = "mtp"
 
     def run(self, out_dir: Path | str, ref_dir: Path | str, **kwargs: Any) -> dict[str, Any]:
-        from ..quant import quantize_qwen4_mtp
+        from ..quant import EmbeddedMTPQuantConfig, quantize_embedded_mtp
 
-        return quantize_qwen4_mtp(out_dir=out_dir, target_dir=ref_dir, **kwargs)
+        cfg = kwargs.get("cfg")
+        if cfg is None:
+            bf16_src = Path(kwargs.get("in_dir") or ref_dir)
+            work_src = Path(kwargs.get("work_dir") or Path(out_dir).parent)
+            cfg = EmbeddedMTPQuantConfig(
+                bf16_dir=bf16_src,
+                target_quant_dir=Path(ref_dir),
+                work_dir=work_src,
+                out_file=Path(out_dir),
+                cal_data_path=Path(kwargs["cal_data"]) if kwargs.get("cal_data") else None,
+                dry_run=bool(kwargs.get("dry_run", False)),
+            )
+        return quantize_embedded_mtp(cfg)
 
 
-def select_head_adapter(topo: ModelTopology) -> DFlashHeadAdapter | DFlyHeadAdapter | MtpHeadAdapter:
+def select_head_adapter(
+    topo: ModelTopology,
+) -> DFlashHeadAdapter | DFlyHeadAdapter | MtpHeadAdapter:
     """Select the speculative head adapter strictly from inspected ModelTopology traits."""
     if topo.is_dflash_draft or topo.has_dflash2:
         return DFlashHeadAdapter()

@@ -1,4 +1,4 @@
-"""Unit tests for Subsystem C (C1+C2+C3) in pack_llama.yaqa_fast."""
+"""Unit tests for Subsystem C (C1+C2+C3) in pack_llama.yaqa."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-import pack_llama.yaqa_fast as yf
-from pack_llama.fast_2sided import unpack_sym_fast
+import pack_llama.yaqa as yf
+import pack_llama.yaqa.ckpt as yf_ckpt
+import pack_llama.yaqa.moe_hout as yf_moe
+from pack_llama.core.sym_ops import unpack_sym_fast
 
 
 def test_pinned_slab_pool_reuse_bounds_and_threads() -> None:
@@ -168,7 +170,7 @@ def _sample_ckpt_fixture(
     tmp_path: Path, *, with_moe: bool = False
 ) -> tuple[dict, dict, dict[str, int], set[int]]:
     dims = {"model.layers.0.q_proj": 16, "model.layers.0.down_proj": 12}
-    meta = yf._build_partial_ckpt_meta(
+    meta = yf_ckpt._build_partial_ckpt_meta(
         model_dir=tmp_path,
         rows=8,
         seqlen=16,
@@ -177,7 +179,7 @@ def _sample_ckpt_fixture(
         temperature=1.0,
         seed=42,
         tf32=False,
-        targets_hash=yf._hash_targets(dims),
+        targets_hash=yf_ckpt._hash_targets(dims),
         moe_layers_hash="moe0" if with_moe else "",
         expert_gateup_full_hout=bool(with_moe),
         pass_index=1,
@@ -193,7 +195,7 @@ def _sample_ckpt_fixture(
     }
     expected_moe: set[int] = set()
     if with_moe:
-        st = yf._init_moe_accum_state(3, 12, 8, expert_gateup_full_hout=True)
+        st = yf_moe._init_moe_accum_state(3, 12, 8, expert_gateup_full_hout=True)
         st["down_packed"].normal_()
         st["down_diag"].normal_()
         st["gate_diag"].normal_()
@@ -218,7 +220,7 @@ def test_raw_ckpt_atomic_roundtrip_and_corruption_guard(
     assert yf._save_partial_ckpt(ckpt, payload)
     assert ckpt.is_file()
     assert not list(tmp_path.glob("*.tmp"))
-    assert yf._sniff_ckpt_format(ckpt) == "raw_safetensors"
+    assert yf_ckpt._sniff_ckpt_format(ckpt) == "raw_safetensors"
 
     # Bit-exact resume parity across dense + MoE accumulators.
     loaded = yf._load_partial_ckpt(ckpt, meta, dims, expected_moe_layers=expected_moe)
@@ -333,7 +335,7 @@ def test_async_ckpt_writer_double_buffer_and_sync_rollback(
         assert sync_writer.stats()["completed"] == 1
     finally:
         sync_writer.close()
-    assert yf._sniff_ckpt_format(legacy_ckpt) == "legacy_pt"
+    assert yf_ckpt._sniff_ckpt_format(legacy_ckpt) == "legacy_pt"
     loaded_legacy = yf._load_partial_ckpt(legacy_ckpt, meta, dims)
     assert loaded_legacy is not None
     assert loaded_legacy["completed_rows"] == 6
@@ -373,12 +375,12 @@ def _ref_nonzero_moe_pullback(
             continue
         g_e = g_mlp.index_select(0, tok_idx)
         r_e = topk_weights[tok_idx, slot_idx].unsqueeze(-1)
-        w_down = yf._get_expert_matrix(down_weights, e, layout=weight_layout).float()
+        w_down = yf_moe._get_expert_matrix(down_weights, e, layout=weight_layout).float()
         g_h = r_e * (g_e @ w_down)
         if gate_weights is not None and up_weights is not None:
             x_e = x_mlp.index_select(0, tok_idx)
-            w_gate = yf._get_expert_matrix(gate_weights, e, layout=weight_layout).float()
-            w_up = yf._get_expert_matrix(up_weights, e, layout=weight_layout).float()
+            w_gate = yf_moe._get_expert_matrix(gate_weights, e, layout=weight_layout).float()
+            w_up = yf_moe._get_expert_matrix(up_weights, e, layout=weight_layout).float()
             u_e = x_e @ w_gate.T
             v_e = x_e @ w_up.T
             sig = torch.sigmoid(u_e)

@@ -6,59 +6,48 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 | Command | Purpose | GPU Required |
 |---|---|---|
-| `doctor` | Inspect GPUs, RAM, `/dev/shm`, disk, `torch`/`CUDA`/`exllamav3` compatibility, and `exllamav3_ext` symbols (`--json` for full JSON) | No |
-| `inspect` | Inspect model architecture traits and tensor geometry from headers (`-i <model>`) | No |
-| `quant` | Run stock `exllamav3` conversion with `pack-llama` hooks, recipe compilation, optional polish, and contract check | Yes |
-| `sc` | Run cached `exllamav3` SC flow (trace, measure, MILP optimize, convert) | Yes |
-| `draft` | Quantize a standalone DFlash-2 drafter with target-coupled cache, 16-bit glue, ridge polish, and tau benchmark | Yes |
-| `mtp` | Calibrate, allocate, and `.svh`-polish an embedded DFly2/DFly2-LC MTP drafter (`exllamav3 >= 1.7.6`) | Yes |
-| `yaqa` | Collect RAM-auto-batched 2-sided YAQA `H_out` Hessians or blend two Hessian directories | Yes |
-| `polish` | Polish an existing stock EXL3 checkpoint against its BF16 teacher (`ridge`, `fast`, `full`, `deep`) | Yes |
-| `eval` | Verify stock `exllamav3` export contract and optional diagnostic red-flag gates | No |
-| `publish` | Verify export contract and upload checkpoint via Xet to Hugging Face | No |
-| `convert-mistral` | Losslessly convert Mistral consolidated NemoChonk checkpoints to HF format preserving MXFP4/FP8 packing | No |
+| `doctor` | Inspect GPUs, RAM, `/dev/shm`, disk, `torch`/`CUDA`/`exllamav3` compatibility, and extension symbols (`--json`) | No |
+| `inspect` | Inspect model architecture traits and tensor geometry from safetensors headers (`-i <model>`) | No |
+| `calibrate` | Build adaptive packs (`--mode build`), solve D-optimal pool weights (`--mode mix`), or run probe collection (`--mode collect`) | `collect` only |
+| `yaqa` | Collect RAM-auto-batched 1-pass or streamed YAQA `H_out` Hessians (`--mode collect`) or blend two directories (`--mode mix`) | `collect` only |
+| `quant` | Quantize one EXL3 checkpoint using `exl3_adapter`, MILP allocation, auto consolidated normalization, and optional `PolishEngine` | Yes |
+| `ladder` | Quantize a multi-rung bitrate ladder (`-b 2.5,3.0,3.5,4.0`) or `--sc-recipe` stack sharing one `-w` prep cache | Yes |
+| `polish` | Run standalone `PolishEngine` scale polish (`auto`, `ridge`, `fast`, `full`, `deep`) against a BF16 reference | Yes |
+| `draft` | Quantize, polish, or benchmark (`--bench-tau`) DFlash, DFly, or embedded MTP heads selected by model traits | Yes |
+| `bench` | Verify stock EXL3 export contracts and red-flag gates (`--gate`) or evaluate held-out PPL/KLD/compliance suites | Full suite only |
 
 ## Effort Profiles
 
-`--effort fast` skips automatic `H_out` collection and polish, uses 128 calibration rows, and runs a single Kronecker refit round. `--effort standard` uses 250 calibration rows and automatic polish selection (`stage5` at `<= 3.0 bpw` when VRAM fits, `ridge` below `4.0 bpw`, `off` at `>= 4.0 bpw`). `--effort max` enables sign search, full polish selection, and probe-free LDLQ-shaped MILP allocation with O(1)-layer activation streaming.
-
-Polish policy thresholds are centralized in `src/pack_llama/specs.py` (`POLISH_AUTO_MAX_BPW = 3.0`, `POLISH_HARD_DISABLE_BPW = 4.0`, `resolve_polish_auto_action`).
+`--effort fast` skips automatic `H_out` collection and polish, uses 128 calibration rows, and runs one Kronecker refit round. `--effort standard` uses 250 calibration rows and automatic polish selection (`POLISH_AUTO_MAX_BPW = 4.2`, `POLISH_HARD_DISABLE_BPW = 4.6`). `--effort max` enables sign search, full polish mode, and probe-free LDLQ-shaped MILP allocation.
 
 ## Common Workflows
 
-Quantize at multiple bitrates reusing cached preparation artifacts:
+Quantize a single checkpoint with a preset config:
 
 ```bash
-pack-llama quant \
-  -i /models/qwen4 \
-  -w /work/qwen4 \
-  -o /out/qwen4 \
-  -b 3.0,3.5,4.0 \
-  --effort max \
-  --hessians /work/qwen4_yaqa_hess \
-  --out-scales auto
+pack-llama quant --config configs/max_quality.yaml -i /models/base -w /work/base -o /out/base-3.5bpw -b 3.5
 ```
 
-Verify a finished checkpoint and stamp provenance:
+Quantize a multi-rung ladder sharing cached prep artifacts and Hessians:
 
 ```bash
-pack-llama eval -o /out/qwen4_3.5bpw --base-config /models/qwen4/config.json
+pack-llama ladder -i /models/base -w /work/base -o /out/base -b 2.5,3.0,3.5,4.0 --effort max --hessians /work/base_yaqa_hess
 ```
 
-Polish an existing checkpoint with diagonal ridge or Stage 5:
+Verify an exported checkpoint against the stock `exllamav3` contract:
 
 ```bash
-pack-llama polish \
-  --base-model /models/qwen4 \
-  -o /out/qwen4_3.0bpw \
-  --mode auto
+pack-llama bench --gate --model-dir /out/base-3.5bpw --base-config /models/base/config.json
 ```
 
-## Diagnostics
-
-`pack-llama doctor` prints a compact one-block summary (versions, GPUs, available RAM, free disk, and warnings). Pass `--json` for machine-readable output suitable for CI and scripts:
+Run standalone `PolishEngine` polish on an existing checkpoint:
 
 ```bash
-pack-llama doctor
+pack-llama polish --base-model /models/base -o /out/base-3.0bpw -b 3.0 -cd /work/cal.safetensors --mode auto
+```
+
+Check host diagnostics as JSON:
+
+```bash
 pack-llama doctor --json
 ```

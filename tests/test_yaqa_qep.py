@@ -11,15 +11,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.encode import (
-    _ACTIVE_HOOKS,
-    _TLS,
-    Exl3HookConfig,
-    _try_kron_refit_single,
-    install_exl3_hooks,
-    remove_exl3_hooks,
-)
-from pack_llama.eptp import (
+from pack_llama.allocate.eptp import (
     _load_hin_for_key,
     _resolve_hin_for_repack,
     cache_teacher_pre_head_streamed,
@@ -27,16 +19,17 @@ from pack_llama.eptp import (
     save_teacher_pre_head_cache,
     should_stream_hf_model,
 )
-from pack_llama.fast_2sided import unpack_sym_fast
-from pack_llama.hessian import compute_kronecker_coreq
-from pack_llama.sym_ops import pack_upper_tri
-from pack_llama.yaqa_fast import (
-    _collect_yaqa_exl3_fallback,
+from pack_llama.core.sym_ops import pack_upper_tri, unpack_sym_fast
+from pack_llama.encode import _ACTIVE_HOOKS, _TLS, Exl3HookConfig, _try_kron_refit_single
+from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
+from pack_llama.ldlq.hessian import compute_kronecker_coreq
+from pack_llama.yaqa import (
     collect_routed_moe_hout,
     is_gdn_recurrent_in_key,
     pack_sym_gpu,
     run_fast_yaqa_hessians,
 )
+from pack_llama.yaqa.collector import _collect_yaqa_exl3_fallback
 
 
 def _make_mock_exl3_module() -> tuple[types.SimpleNamespace, dict[str, int]]:
@@ -407,12 +400,12 @@ def test_run_fast_yaqa_hessians_hf_moe_and_exl3_fallback(tmp_path: Path) -> None
 
     out_hf = tmp_path / "hf_out"
     with (
-        patch("pack_llama.yaqa_fast._import_yaqa_hessians", return_value=fake_yh),
+        patch("pack_llama.yaqa.collector._import_yaqa_hessians", return_value=fake_yh),
         patch(
-            "pack_llama.yaqa_fast._discover_hf_moe_blocks",
+            "pack_llama.yaqa.collector._discover_hf_moe_blocks",
             return_value=[("model", 0, hf_model.layers[0].mlp)],
         ),
-        patch("pack_llama.yaqa_fast.torch.cuda.Stream", side_effect=lambda **kw: None),
+        patch("pack_llama.yaqa.collector.torch.cuda.Stream", side_effect=lambda **kw: None),
     ):
         n_saved = run_fast_yaqa_hessians(
             tmp_path,
@@ -667,14 +660,18 @@ def test_eptp_full_2d_hin_and_streamed_teacher_cache(tmp_path: Path) -> None:
         {"w": torch.zeros((2048, 1024), dtype=torch.float32)}, str(model_dir / "model.safetensors")
     )
     with (
-        patch("pack_llama.eptp.torch.cuda.is_available", return_value=True),
-        patch("pack_llama.eptp.torch.cuda.mem_get_info", return_value=(4 * 1024**2, 16 * 1024**2)),
+        patch("pack_llama.allocate.eptp.torch.cuda.is_available", return_value=True),
+        patch(
+            "pack_llama.allocate.eptp.torch.cuda.mem_get_info",
+            return_value=(4 * 1024**2, 16 * 1024**2),
+        ),
     ):
         assert should_stream_hf_model(model_dir, torch.device("cuda:0"), headroom_gb=0.0) is True
     with (
-        patch("pack_llama.eptp.torch.cuda.is_available", return_value=True),
+        patch("pack_llama.allocate.eptp.torch.cuda.is_available", return_value=True),
         patch(
-            "pack_llama.eptp.torch.cuda.mem_get_info", return_value=(64 * 1024**2, 128 * 1024**2)
+            "pack_llama.allocate.eptp.torch.cuda.mem_get_info",
+            return_value=(64 * 1024**2, 128 * 1024**2),
         ),
     ):
         assert should_stream_hf_model(model_dir, torch.device("cuda:0"), headroom_gb=0.0) is False
@@ -687,9 +684,9 @@ def test_pack_sym_gpu_and_gdn_guard_no_em_dashes() -> None:
     repo = Path(__file__).resolve().parents[1]
     mdash_entity = "&" + "mdash;"
     for rel in (
-        "src/pack_llama/yaqa_fast.py",
-        "src/pack_llama/encode/hooks.py",
-        "src/pack_llama/eptp.py",
+        "src/pack_llama/yaqa/collector.py",
+        "src/pack_llama/exl3_adapter/patches_encode.py",
+        "src/pack_llama/allocate/eptp.py",
         "tests/test_yaqa_qep.py",
     ):
         text = (repo / rel).read_text(encoding="utf-8")
@@ -700,8 +697,9 @@ def test_pack_sym_gpu_and_gdn_guard_no_em_dashes() -> None:
 def test_pack_sym_gpu_sets_cuda_device_and_autodetects_moe_prefix(tmp_path: Path) -> None:
     import contextlib
 
-    import pack_llama.fast_2sided as f2s
-    import pack_llama.yaqa_fast as yf
+    import pack_llama.yaqa as yf
+    import pack_llama.yaqa.collector as yf_col
+    import pack_llama.yaqa.syrk as yf_syrk
 
     # 1. Confirm Triton launch in pack_sym_gpu enters torch.cuda.device(mat.device).
     entered: list[object] = []
@@ -728,11 +726,11 @@ def test_pack_sym_gpu_sets_cuda_device_and_autodetects_moe_prefix(tmp_path: Path
 
     fake_triton = types.SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)
     with (
-        patch.object(yf, "_HAS_TRITON", True),
-        patch.object(yf, "triton", fake_triton),
-        patch.object(f2s, "_pack_sym_kernel", _FakeKernel(), create=True),
-        patch.object(yf.torch.cuda, "device", _fake_cuda_dev),
-        patch.object(yf.torch, "empty", return_value=torch.zeros((10,), dtype=torch.float32)),
+        patch.object(yf_syrk, "_HAS_TRITON", True),
+        patch.object(yf_syrk, "triton", fake_triton),
+        patch.object(yf_syrk, "_pack_sym_kernel", _FakeKernel(), create=True),
+        patch.object(yf_syrk.torch.cuda, "device", _fake_cuda_dev),
+        patch.object(yf_syrk.torch, "empty", return_value=torch.zeros((10,), dtype=torch.float32)),
     ):
         yf.pack_sym_gpu(_FakeCudaMat())  # type: ignore[arg-type]
     assert entered == [torch.device("cuda:1")]
@@ -795,15 +793,15 @@ def test_pack_sym_gpu_sets_cuda_device_and_autodetects_moe_prefix(tmp_path: Path
     )
     out_dir = tmp_path / "prefix_out"
     seen_prefixes: list[str | None] = []
-    orig_discover = yf._discover_hf_moe_blocks
+    orig_discover = yf_col._discover_hf_moe_blocks
 
     def _spy_discover(m, *, key_prefix=None):
         seen_prefixes.append(key_prefix)
         return [(key_prefix or "model", 0, toy.layers[0].mlp)]
 
     with (
-        patch.object(yf, "_import_yaqa_hessians", return_value=fake_yh),
-        patch.object(yf, "_discover_hf_moe_blocks", side_effect=_spy_discover),
+        patch.object(yf_col, "_import_yaqa_hessians", return_value=fake_yh),
+        patch.object(yf_col, "_discover_hf_moe_blocks", side_effect=_spy_discover),
     ):
         assert orig_discover is not None
         yf.collect_yaqa_1pass(

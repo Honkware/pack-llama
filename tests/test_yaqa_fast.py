@@ -1,4 +1,4 @@
-"""Unit tests for pack_llama.yaqa_fast (pack_sym_gpu and mix_hessians)."""
+"""Unit tests for pack_llama.yaqa (pack_sym_gpu and mix_hessians)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.fast_2sided import unpack_sym_fast
-from pack_llama.yaqa_fast import mix_hessians, pack_sym_gpu
+from pack_llama.core.sym_ops import unpack_sym_fast
+from pack_llama.yaqa import mix_hessians, pack_sym_gpu
 
 
 def test_pack_sym_gpu_roundtrip() -> None:
@@ -49,7 +49,7 @@ def test_plan_yaqa_ram_batches_and_cli() -> None:
     import pytest
 
     from pack_llama.cli import build_parser
-    from pack_llama.yaqa_fast import plan_yaqa_ram_batches
+    from pack_llama.yaqa import plan_yaqa_ram_batches
 
     empty_batches, empty_flush = plan_yaqa_ram_batches(
         [], seq_len=2048, avail_ram_bytes=64 * 1024**3
@@ -107,15 +107,18 @@ def test_plan_yaqa_ram_batches_and_cli() -> None:
     )
     assert b_huge == [["huge"], ["small"]]
 
-    # Verify CLI wiring for `pack-llama yaqa collect/mix`
+    # Verify CLI wiring for `pack-llama yaqa --mode collect|mix`
     parser = build_parser()
     parsed = parser.parse_args(
-        ["yaqa", "collect", "-i", "m", "-cd", "c.safetensors", "-o", "h", "--max-ram-gb", "48"]
+        ["yaqa", "--mode", "collect", "-i", "m", "-cd", "c.safetensors", "-o", "h", "--rows", "128"]
     )
-    assert parsed.yaqa_cmd == "collect"
-    assert parsed.max_ram_gb == 48.0
-    parsed_mix = parser.parse_args(["yaqa", "mix", "--a", "ha", "--b", "hb", "-o", "ho"])
-    assert parsed_mix.yaqa_cmd == "mix"
+    assert parsed.mode == "collect"
+    assert parsed.rows == 128
+    parsed_mix = parser.parse_args(
+        ["yaqa", "--mode", "mix", "-i", "ha", "--blend-dir", "hb", "-o", "ho"]
+    )
+    assert parsed_mix.mode == "mix"
+    assert parsed_mix.blend_dir == "hb"
     with pytest.raises(SystemExit) as exc:
         parser.parse_args(["yaqa", "--help"])
     assert exc.value.code == 0
@@ -126,10 +129,7 @@ def test_moe_meta_tensor_resolution_modulelist_and_3d() -> None:
 
     import pytest
 
-    from pack_llama.yaqa_fast import (
-        _compute_moe_routing,
-        _extract_hf_moe_expert_tensors,
-    )
+    from pack_llama.yaqa.moe_hout import _compute_moe_routing, _extract_hf_moe_expert_tensors
 
     torch.manual_seed(123)
     d_in, inter, n_exp = 16, 8, 3
@@ -222,10 +222,7 @@ def test_moe_meta_tensor_resolution_with_accelerate_align_devices_hook() -> None
     accelerate = pytest.importorskip("accelerate")
     from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 
-    from pack_llama.yaqa_fast import (
-        _compute_moe_routing,
-        _extract_hf_moe_expert_tensors,
-    )
+    from pack_llama.yaqa.moe_hout import _compute_moe_routing, _extract_hf_moe_expert_tensors
 
     torch.manual_seed(99)
     d_in, inter, n_exp = 16, 8, 3
@@ -285,10 +282,7 @@ def test_moe_meta_tensor_resolution_with_accelerate_align_devices_hook() -> None
 def test_moe_meta_tensor_resolution_parent_layer_hook() -> None:
     import types
 
-    from pack_llama.yaqa_fast import (
-        _compute_moe_routing,
-        _extract_hf_moe_expert_tensors,
-    )
+    from pack_llama.yaqa.moe_hout import _compute_moe_routing, _extract_hf_moe_expert_tensors
 
     torch.manual_seed(77)
     d_in, inter, n_exp = 16, 8, 3
@@ -456,7 +450,8 @@ def _make_fake_yh(model_factory, cal_rows: list[torch.Tensor]):
 
 
 def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monkeypatch) -> None:
-    import pack_llama.yaqa_fast as yf
+    import pack_llama.yaqa as yf
+    import pack_llama.yaqa.collector as yf_col
 
     torch.manual_seed(101)
     base_state = _DummyLM().state_dict()
@@ -471,7 +466,7 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
         m.load_state_dict({k: v.clone() for k, v in base_state.items()})
         return m
 
-    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
 
     # 1. Uninterrupted reference run (flush_rows=2 -> flushes at rows 2, 4, 6; checkpoints at 2, 4).
     ref_dir = tmp_path / "ref"
@@ -506,7 +501,7 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
         return m
 
     monkeypatch.setattr(
-        yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_tracked_model, cal_rows)
+        yf_col, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_tracked_model, cal_rows)
     )
 
     def _crash_after_row4(ckpt_path: Path, payload: dict) -> bool:
@@ -516,7 +511,7 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
             raise RuntimeError("simulated disconnect after flush 4")
         return ok
 
-    monkeypatch.setattr(yf, "_save_partial_ckpt", _crash_after_row4)
+    monkeypatch.setattr(yf_col, "_save_partial_ckpt", _crash_after_row4)
     try:
         yf.collect_yaqa_1pass(
             model_dir,
@@ -545,7 +540,7 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
     assert seen_models[-1].forward_calls == 4
 
     # 3. Resume from row 4 and verify only rows 4..5 execute + bit-for-bit identical outputs.
-    monkeypatch.setattr(yf, "_save_partial_ckpt", orig_save)
+    monkeypatch.setattr(yf_col, "_save_partial_ckpt", orig_save)
     yf.collect_yaqa_1pass(
         model_dir,
         cal_file,
@@ -581,7 +576,8 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
 def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import pack_llama.yaqa_fast as yf
+    import pack_llama.yaqa as yf
+    import pack_llama.yaqa.collector as yf_col
 
     torch.manual_seed(202)
     base_state = _DummyLM(with_moe=True).state_dict()
@@ -596,7 +592,7 @@ def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
         m.load_state_dict({k: v.clone() for k, v in base_state.items()})
         return m
 
-    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
 
     ref_dir = tmp_path / "moe_ref"
     yf.collect_yaqa_1pass(
@@ -627,7 +623,7 @@ def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
         assert ok
         raise RuntimeError("simulated moe disconnect")
 
-    monkeypatch.setattr(yf, "_save_partial_ckpt", _crash_after_row2)
+    monkeypatch.setattr(yf_col, "_save_partial_ckpt", _crash_after_row2)
     try:
         yf.collect_yaqa_1pass(
             model_dir,
@@ -652,7 +648,7 @@ def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
     except RuntimeError as exc:
         assert "simulated moe disconnect" in str(exc)
 
-    monkeypatch.setattr(yf, "_save_partial_ckpt", orig_save)
+    monkeypatch.setattr(yf_col, "_save_partial_ckpt", orig_save)
     yf.collect_yaqa_1pass(
         model_dir,
         cal_file,
@@ -688,7 +684,9 @@ def test_collect_yaqa_partial_ckpt_moe_resume_exact_equivalence(
 def test_collect_yaqa_partial_ckpt_mismatch_corrupt_and_no_resume(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    import pack_llama.yaqa_fast as yf
+    import pack_llama.yaqa as yf
+    import pack_llama.yaqa.ckpt as yf_ckpt
+    import pack_llama.yaqa.collector as yf_col
 
     torch.manual_seed(303)
     base_state = _DummyLM().state_dict()
@@ -706,20 +704,20 @@ def test_collect_yaqa_partial_ckpt_mismatch_corrupt_and_no_resume(
         seen_models.append(m)
         return m
 
-    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", lambda: _make_fake_yh(_mk_model, cal_rows))
 
     # Build a valid baseline checkpoint payload for direct mismatch tests.
     dims = {"model.layers.0.proj": 12, "model.layers.0.down_proj": 12}
-    base_meta = yf._build_partial_ckpt_meta(
+    base_meta = yf_ckpt._build_partial_ckpt_meta(
         model_dir=model_dir,
         rows=4,
         seqlen=6,
-        cal_hash=yf._hash_cal_rows(cal_rows),
+        cal_hash=yf_ckpt._hash_cal_rows(cal_rows),
         samples=1,
         temperature=1.0,
         seed=0,
         tf32=False,
-        targets_hash=yf._hash_targets(dims),
+        targets_hash=yf_ckpt._hash_targets(dims),
         moe_layers_hash="",
         expert_gateup_full_hout=False,
         pass_index=1,

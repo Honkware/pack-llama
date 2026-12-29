@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from pack_llama.hooks import Exl3HookStack
+from pack_llama.exl3_adapter.stack import Exl3HookStack
 
 
 def test_hook_stack_lifo_order_and_active_names() -> None:

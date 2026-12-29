@@ -11,7 +11,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ..core.contract import (
+from ...core.contract import (
     read_safetensors_header,
 )
 from ..recipe import is_protected_drafter_tensor

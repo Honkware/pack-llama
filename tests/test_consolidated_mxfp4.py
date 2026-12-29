@@ -8,16 +8,16 @@ from pathlib import Path
 import pytest
 
 from pack_llama.allocate import build_moe_hybrid_recipe, default_allowed_bits
-from pack_llama.contract import inspect_model_topology
-from pack_llama.encode import _enforce_gate_up_lockstep
-from pack_llama.geometry import classify_tensor_role
-from pack_llama.mistral_convert import (
-    build_hf_nemochonk_config,
+from pack_llama.core.contract import inspect_model_topology
+from pack_llama.core.geometry import classify_tensor_role
+from pack_llama.core.normalize import (
+    build_hf_hybrid_config,
     build_key_mapping,
-    convert_mistral_nemochonk_to_hf,
     map_mistral_nemochonk_key,
+    normalize_consolidated_checkpoint,
     parse_hybrid_layer_pattern,
 )
+from pack_llama.encode import _enforce_gate_up_lockstep
 from pack_llama.runner import build_launch_recipe
 
 _SAMPLE_PARAMS = {
@@ -73,7 +73,7 @@ def test_parse_hybrid_pattern_and_config() -> None:
     assert sum(1 for b in blocks if b["ffn_type"] == "moe") == 28
     assert sum(1 for b in blocks if b["ffn_type"] == "dense") == 4
 
-    hf_cfg = build_hf_nemochonk_config(_SAMPLE_PARAMS)
+    hf_cfg = build_hf_hybrid_config(_SAMPLE_PARAMS)
     assert hf_cfg["architectures"] == ["NemoChonkForConditionalGeneration"]
     assert hf_cfg["text_config"]["num_hidden_layers"] == 40
     assert hf_cfg["text_config"]["moe_num_experts"] == 512
@@ -140,14 +140,14 @@ def test_convert_mistral_nemochonk_dry_run(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    res = convert_mistral_nemochonk_to_hf(src, tmp_path / "dst", dry_run=True)
+    res = normalize_consolidated_checkpoint(src, tmp_path / "dst", dry_run=True)
     assert res["dry_run"] is True
     assert res["num_tensors"] == 1
     assert res["num_qscale_dropped"] == 1
 
 
 def test_nemochonk_topology_roles_and_launch_recipe() -> None:
-    hf_cfg = build_hf_nemochonk_config(_SAMPLE_PARAMS)
+    hf_cfg = build_hf_hybrid_config(_SAMPLE_PARAMS)
     topo = inspect_model_topology(hf_cfg)
     assert topo.is_moe is True
     assert topo.has_gdn_or_mamba is True

@@ -16,8 +16,8 @@ from ..autograd import (
     _fwht_128,
     exllamav3_ext,
 )
-from .hyper_residual import Qwen4DenseMLP
-from .triton_kernels import _HAS_TRITON, triton_grouped_mm
+from ..triton_kernels import _HAS_TRITON, triton_grouped_mm
+from .hyper_residual import DenseSwiGLUMLP
 
 _HAS_RECONSTRUCT_HAD_BATCH = bool(
     _HAS_EXLLAMAV3_EXT and hasattr(exllamav3_ext, "reconstruct_had_batch")
@@ -455,7 +455,7 @@ class EXL3GroupedProjection(nn.Module):
         )
 
 
-class Qwen4GroupedMoEExperts(nn.Module):
+class GroupedMoEExperts(nn.Module):
     """Zero-sync grouped SwiGLU MoE expert bank backed by EXL3GroupedProjection."""
 
     def __init__(
@@ -481,18 +481,18 @@ class Qwen4GroupedMoEExperts(nn.Module):
         return self.down_proj(act, sorted_e, offs)
 
 
-class Qwen4MoEMLP(nn.Module):  # generic sparse MoE block
+class MoEMLPBlock(nn.Module):  # generic sparse MoE block
     """Sparse active-expert BlockSparseMLP with frozen FP32 router and gated shared expert."""
 
     def __init__(
         self,
         router_w: torch.Tensor,
         top_k: int,
-        experts: Sequence[Qwen4DenseMLP] = (),
+        experts: Sequence[DenseSwiGLUMLP] = (),
         *,
-        shared_expert: Qwen4DenseMLP | None = None,
+        shared_expert: DenseSwiGLUMLP | None = None,
         shared_expert_gate_w: torch.Tensor | None = None,
-        grouped_experts: Qwen4GroupedMoEExperts | None = None,
+        grouped_experts: GroupedMoEExperts | None = None,
     ) -> None:
         super().__init__()
         self.router_w: torch.Tensor

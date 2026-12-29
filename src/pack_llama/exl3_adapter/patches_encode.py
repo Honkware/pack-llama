@@ -12,7 +12,7 @@ from ..encode.kron import (
     refit_scales_kronecker_batch_fp16,
     refit_scales_kronecker_fp16,
 )
-from ..encode.refit_helpers import (
+from ..encode.scale_meta import (
     _ACTIVE_HOOKS,
     _HOOK_LOCK,
     _TLS,
@@ -912,5 +912,6 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
                 entry["cholesky_cache"].clear()
         _ACTIVE_HOOKS.clear()
         return True
+
 
 __all__ = ["install_exl3_hooks", "remove_exl3_hooks"]

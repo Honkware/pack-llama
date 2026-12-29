@@ -297,9 +297,7 @@ def build_ungated_moe_affinity_hook(
                         if has_dup_slots and t_e.numel() > 1:
                             uniq_t, inv_t = torch.unique_consecutive(t_e, return_inverse=True)
                             if uniq_t.numel() != t_e.numel():
-                                w_acc = torch.zeros(
-                                    uniq_t.numel(), dtype=w_e.dtype, device=device
-                                )
+                                w_acc = torch.zeros(uniq_t.numel(), dtype=w_e.dtype, device=device)
                                 w_acc.index_add_(0, inv_t, w_e)
                                 t_e, w_e = uniq_t, w_acc
                         x_e = x_cat.index_select(0, t_e)

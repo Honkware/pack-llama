@@ -12,14 +12,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
+from pack_llama.core.specs import (
+    POLISH_AUTO_MAX_BPW,
+    POLISH_HARD_DISABLE_BPW,
+    resolve_polish_auto_action,
+)
 from pack_llama.polish import (
-    Qwen4DenseMLP,
-    Qwen4GatedResidual,
-    Qwen4GDNLayer,
-    Qwen4MoEMLP,
-    Qwen4PLELayer,
-    Qwen4QSAAttentionLayer,
-    Qwen4QSAIndexerLite,
+    DenseSwiGLUMLP,
+    GatedDeltaNetLayer,
+    GatedResidualConnection,
+    MoEMLPBlock,
+    PerLayerEmbeddingBlock,
+    QuerySparseAttentionLayer,
+    SparseIndexerLite,
     _check_gdn_long_context_batches,
     _CompressedEXL3Linear,
     _is_gdn_dense_architecture,
@@ -28,18 +33,13 @@ from pack_llama.polish import (
     chunk_gated_delta_rule_differentiable,
     evaluate_engine_gate,
     evaluate_step0_parity,
-    is_qwen4_architecture,
-    parse_qwen4_config,
+    is_trait_trunk_architecture,
+    parse_trait_trunk_config,
     resolve_teacher_cache_path,
     run_exl3_torch_polish,
-    run_qwen4_exl3_polish,
+    run_trait_trunk_polish,
 )
-from pack_llama.polish.qwen4_polish import _build_rope_tables
-from pack_llama.specs import (
-    POLISH_AUTO_MAX_BPW,
-    POLISH_HARD_DISABLE_BPW,
-    resolve_polish_auto_action,
-)
+from pack_llama.polish.blocks.linear_attn import _build_rope_tables
 
 
 def _sequential_gdn_oracle(
@@ -252,8 +252,8 @@ def test_is_qwen4_architecture_and_parse_config(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    assert is_qwen4_architecture(q4) is True
-    cfg = parse_qwen4_config(json.loads((q4 / "config.json").read_text(encoding="utf-8")))
+    assert is_trait_trunk_architecture(q4) is True
+    cfg = parse_trait_trunk_config(json.loads((q4 / "config.json").read_text(encoding="utf-8")))
     assert cfg.layer_types[-1] == "full_attention"
     assert cfg.sparse_threshold == 2051
     assert cfg.ple_layer_ids == (2,)
@@ -265,7 +265,7 @@ def test_is_qwen4_architecture_and_parse_config(tmp_path: Path) -> None:
         json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}),
         encoding="utf-8",
     )
-    assert is_qwen4_architecture(other) is False
+    assert is_trait_trunk_architecture(other) is False
 
 
 def test_qwen4_compressed_linear_svh_relative_ste_and_frozen_suh() -> None:
@@ -291,7 +291,7 @@ def test_qwen4_gated_residual_exact_math() -> None:
     down_w = torch.randn((r, h * d)) * 0.1
     up_w = torch.randn((h * d, r)) * 0.1
     inject_w = torch.randn((h, h * d)) * 0.1
-    hc = Qwen4GatedResidual(h, d, 1e-6, norm_w, down_w, up_w, inject_w, use_combine=True)
+    hc = GatedResidualConnection(h, d, 1e-6, norm_w, down_w, up_w, inject_w, use_combine=True)
     streams = torch.randn((2, 5, h, d), requires_grad=True)
 
     # Exact reference from exllamav3 hyperconnections.py:670-682, 920-935.
@@ -325,7 +325,7 @@ def test_qwen4_ple_layer_signed_sqrt_and_dilated_conv() -> None:
     h, d, ple_d, k_sz, dil = 4, 8, 12, 4, 3
     key_proj = nn.Linear(ple_d, h * d, bias=False)
     val_proj = nn.Linear(ple_d, d, bias=False)
-    ple = Qwen4PLELayer(
+    ple = PerLayerEmbeddingBlock(
         h,
         d,
         1e-6,
@@ -370,7 +370,7 @@ def test_qwen4_gdn_chunk_matches_recurrent_oracle_and_backward() -> None:
         assert t.grad is not None and torch.isfinite(t.grad).all()
 
     d = 16
-    gdn = Qwen4GDNLayer(
+    gdn = GatedDeltaNetLayer(
         hk,
         hv,
         kd,
@@ -398,7 +398,7 @@ def test_qwen4_qsa_attention_dense_and_sparse_mask() -> None:
     torch.manual_seed(4)
     d, hq, hkv, dh = 16, 4, 2, 8
     idx_proj = nn.Linear(d, (2 + 1) * 4, bias=False)
-    indexer = Qwen4QSAIndexerLite(
+    indexer = SparseIndexerLite(
         n_heads=2,
         head_dim=4,
         token_budget=8,
@@ -408,7 +408,7 @@ def test_qwen4_qsa_attention_dense_and_sparse_mask() -> None:
         q_norm_w=torch.zeros((4,)),
         k_norm_w=torch.zeros((4,)),
     )
-    attn = Qwen4QSAAttentionLayer(
+    attn = QuerySparseAttentionLayer(
         hq,
         hkv,
         dh,
@@ -464,19 +464,19 @@ def test_qwen4_moe_sparse_active_expert_dispatch() -> None:
             return super().forward(inp)
 
     experts = [
-        Qwen4DenseMLP(
+        DenseSwiGLUMLP(
             _CountingLinear(e, d, i_exp),
             nn.Linear(d, i_exp, bias=False),
             nn.Linear(i_exp, d, bias=False),
         )
         for e in range(n_exp)
     ]
-    shared = Qwen4DenseMLP(
+    shared = DenseSwiGLUMLP(
         nn.Linear(d, i_exp, bias=False),
         nn.Linear(d, i_exp, bias=False),
         nn.Linear(i_exp, d, bias=False),
     )
-    moe = Qwen4MoEMLP(
+    moe = MoEMLPBlock(
         router_w=router_w,
         top_k=2,
         experts=experts,
@@ -547,7 +547,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert resolve_teacher_cache_path(ckpt) == cache_path
     assert _load_teacher_cache(cache_path, 1, 1) is not None
 
-    from pack_llama.polish.qwen4_polish import _load_teacher_cache_any
+    from pack_llama.polish.blocks.trunk_builder import _load_teacher_cache_any
 
     pt_cache = tmp_path / "teacher_tensor.pt"
     torch.save(
@@ -575,7 +575,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert _load_teacher_cache_any(prefix_cache, 8, 3, allow_prefix=True) is None
 
     # 1. Step-0 parity failure aborts cleanly without touching shard bytes.
-    res_abort = run_qwen4_exl3_polish(
+    res_abort = run_trait_trunk_polish(
         ckpt,
         ckpt,
         bits=3.5,
@@ -611,7 +611,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
             return [t_val_vec.clone()], None
         return [t_val_vec + 10.0], None
 
-    res_reject = run_qwen4_exl3_polish(
+    res_reject = run_trait_trunk_polish(
         ckpt,
         ckpt,
         bits=3.5,
@@ -642,7 +642,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
             return [t_val_vec + 2.0], None
         return [t_val_vec.clone()], None
 
-    res_accept = run_qwen4_exl3_polish(
+    res_accept = run_trait_trunk_polish(
         ckpt,
         ckpt,
         bits=3.5,
@@ -662,18 +662,18 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert res_accept["rolled_back"] is False
     assert res_accept["patched_keys"] > 0
 
-    # 4. Stage 5 dispatcher routes Qwen4* checkpoints directly to run_qwen4_exl3_polish.
-    import pack_llama.polish.qwen4_polish as q4_mod
+    # 4. Stage 5 dispatcher routes Qwen4* checkpoints directly to run_trait_trunk_polish.
+    import pack_llama.polish.blocks as q4_mod
 
     dispatched: dict[str, Any] = {}
-    orig_fn = q4_mod.run_qwen4_exl3_polish
+    orig_fn = q4_mod.run_trait_trunk_polish
 
     def _spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
         dispatched["called"] = True
         dispatched["teacher_cache_path"] = kwargs.get("teacher_cache_path")
         return {"applied": False, "accepted": False, "reason": "spy"}
 
-    q4_mod.run_qwen4_exl3_polish = _spy  # type: ignore[assignment]
+    q4_mod.run_trait_trunk_polish = _spy  # type: ignore[assignment]
     try:
         res_disp = run_exl3_torch_polish(
             ckpt,
@@ -687,7 +687,7 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
             device="cpu",
         )
     finally:
-        q4_mod.run_qwen4_exl3_polish = orig_fn  # type: ignore[assignment]
+        q4_mod.run_trait_trunk_polish = orig_fn  # type: ignore[assignment]
     assert dispatched.get("called") is True
     assert dispatched.get("teacher_cache_path") == cache_path
     assert res_disp["reason"] == "spy"
@@ -728,9 +728,9 @@ def test_stage5_gdn_dense_long_context_guard(tmp_path: Path) -> None:
 def test_qwen4_polish_gpu_parity() -> None:
     import os
 
-    from pack_llama.contract import load_shard_map
-    from pack_llama.polish.qwen4_polish import (
-        _build_qwen4_runner_from_shards,
+    from pack_llama.core.contract import load_shard_map
+    from pack_llama.polish.blocks.trunk_builder import (
+        _build_trait_runner_from_shards,
         _collect_exl3_pre_head_hiddens,
         _load_cpu_ple_embeddings,
     )
@@ -741,8 +741,8 @@ def test_qwen4_polish_gpu_parity() -> None:
             "requires CUDA and PACK_LLAMA_QWEN4_TEST_DIR pointing to a Qwen4 EXL3 checkpoint"
         )
     ckpt = Path(ckpt_dir)
-    assert is_qwen4_architecture(ckpt)
-    cfg = parse_qwen4_config(json.loads((ckpt / "config.json").read_text(encoding="utf-8")))
+    assert is_trait_trunk_architecture(ckpt)
+    cfg = parse_trait_trunk_config(json.loads((ckpt / "config.json").read_text(encoding="utf-8")))
     shard_map = load_shard_map(ckpt)
     dev = torch.device("cuda:0")
     g = torch.Generator(device="cpu").manual_seed(0)
@@ -762,7 +762,7 @@ def test_qwen4_polish_gpu_parity() -> None:
             layer_devs,
             head_dev,
             used_compressed,
-        ) = _build_qwen4_runner_from_shards(
+        ) = _build_trait_runner_from_shards(
             ckpt,
             cfg,
             shard_map,
@@ -808,33 +808,33 @@ def test_qwen4_polish_gpu_parity() -> None:
 
 
 def test_qwen4_resolve_runtime_batching() -> None:
-    from pack_llama.polish.qwen4_polish import _resolve_qwen4_runtime_batching
+    from pack_llama.polish.blocks.trunk_builder import _resolve_trait_runtime_batching
 
     cuda0 = torch.device("cuda:0")
     cpu = torch.device("cpu")
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=45.0) == (
+    assert _resolve_trait_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=45.0) == (
         4,
         1,
     )
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=24.0) == (
+    assert _resolve_trait_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=24.0) == (
         2,
         1,
     )
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=10.0) == (
+    assert _resolve_trait_runtime_batching(cuda0, 4, None, None, True, free_vram_gib=10.0) == (
         1,
         1,
     )
-    assert _resolve_qwen4_runtime_batching(cpu, 4, None, None, True) == (1, 1)
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, 2, 2, True, free_vram_gib=45.0) == (2, 2)
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, 1, None, True, free_vram_gib=30.0) == (1, 2)
-    assert _resolve_qwen4_runtime_batching(cuda0, 4, None, 2, False, free_vram_gib=45.0) == (
+    assert _resolve_trait_runtime_batching(cpu, 4, None, None, True) == (1, 1)
+    assert _resolve_trait_runtime_batching(cuda0, 4, 2, 2, True, free_vram_gib=45.0) == (2, 2)
+    assert _resolve_trait_runtime_batching(cuda0, 4, 1, None, True, free_vram_gib=30.0) == (1, 2)
+    assert _resolve_trait_runtime_batching(cuda0, 4, None, 2, False, free_vram_gib=45.0) == (
         4,
         0,
     )
 
 
 def test_qwen4_gdn_chunk_size_64_vs_32_equivalence() -> None:
-    from pack_llama.polish.qwen4_polish import _chunk_gated_delta_rule_pytorch
+    from pack_llama.polish.blocks.linear_attn import _chunk_gated_delta_rule_pytorch
 
     torch.manual_seed(123)
     bsz, seq_len, hk, hv, dk, dv = 2, 128, 2, 4, 8, 8
@@ -889,7 +889,7 @@ def test_qwen4_microbatch_and_checkpoint_stride_equivalence(tmp_path: Path) -> N
                 return [t_val[0] + 2.0], None
             return [t_val[0].clone()], None
 
-        res = run_qwen4_exl3_polish(
+        res = run_trait_trunk_polish(
             ckpt,
             ckpt,
             bits=3.5,
@@ -963,7 +963,7 @@ def test_qwen4_ple_hoisted_out_of_checkpoint_and_val_cached(tmp_path: Path) -> N
         ids = token_history[:, -6:].float().unsqueeze(-1)
         return ids.expand(-1, -1, d).contiguous() * 0.01
 
-    res = run_qwen4_exl3_polish(
+    res = run_trait_trunk_polish(
         ckpt,
         ckpt,
         bits=3.5,
@@ -992,7 +992,7 @@ def test_qwen4_ple_hoisted_out_of_checkpoint_and_val_cached(tmp_path: Path) -> N
 def test_qwen4_norm_export_preserves_1d_disk_shape(tmp_path: Path) -> None:
     from safetensors.torch import load_file
 
-    from pack_llama.polish.qwen4_polish import _build_qwen4_runner_from_shards
+    from pack_llama.polish.blocks.trunk_builder import _build_trait_runner_from_shards
 
     ckpt = tmp_path / "norm_1d_ckpt"
     _write_tiny_qwen4_ckpt(ckpt, seed=41)
@@ -1020,8 +1020,8 @@ def test_qwen4_norm_export_preserves_1d_disk_shape(tmp_path: Path) -> None:
     save_file(sd, str(ckpt / "model.safetensors"))
 
     shard_map = {k: "model.safetensors" for k in sd}
-    cfg = parse_qwen4_config(cfg_dict)
-    _, _, _, _, trainable, _, _, _ = _build_qwen4_runner_from_shards(
+    cfg = parse_trait_trunk_config(cfg_dict)
+    _, _, _, _, trainable, _, _, _ = _build_trait_runner_from_shards(
         ckpt,
         cfg,
         shard_map,

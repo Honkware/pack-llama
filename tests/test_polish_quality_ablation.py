@@ -19,10 +19,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from pack_llama.draft.qwen4_mtp_quant import classify_qwen4_mtp_role
-from pack_llama.polish.qwen4_polish import (
-    Qwen4GatedResidual,
-    Qwen4MoEMLP,
+from pack_llama.draft.quant import classify_embedded_mtp_role
+from pack_llama.polish.blocks import (
+    GatedResidualConnection,
+    MoEMLPBlock,
     evaluate_engine_gate,
     evaluate_step0_parity,
 )
@@ -377,7 +377,7 @@ def _run_kv_polish(
 
 def test_qwen4_polish_trainable_vs_frozen_and_dual_gates() -> None:
     """Confirm router/HC projections stay frozen and dual rollback gates stay intact."""
-    hc = Qwen4GatedResidual(
+    hc = GatedResidualConnection(
         hc_mult=2,
         hidden_size=8,
         rms_eps=1e-6,
@@ -391,7 +391,7 @@ def test_qwen4_polish_trainable_vs_frozen_and_dual_gates() -> None:
     assert param_names == {"norm_w"}
     assert {"down_w", "up_w", "inject_w"} <= buf_names
 
-    moe = Qwen4MoEMLP(
+    moe = MoEMLPBlock(
         router_w=torch.randn(4, 8),
         top_k=2,
         experts=[],
@@ -411,7 +411,7 @@ def test_qwen4_polish_trainable_vs_frozen_and_dual_gates() -> None:
     assert g_ok and not g_rej
 
     # Source contract: suh and bias remain frozen in _wrap_linear.
-    src = (REPO_ROOT / "src" / "pack_llama" / "polish" / "qwen4_polish.py").read_text(
+    src = (REPO_ROOT / "src" / "pack_llama" / "polish" / "blocks" / "trunk_builder.py").read_text(
         encoding="utf-8"
     )
     assert "train_suh=False" in src
@@ -526,28 +526,26 @@ def test_qwen4_mtp_quant_role_and_alignment_audit() -> None:
         "mtp.layers.0.mlp.gate.weight",
         "mtp.layers.0.mlp.shared_expert_gate.weight",
     ):
-        assert classify_qwen4_mtp_role(key) == ("bf16", None)
+        assert classify_embedded_mtp_role(key) == ("bf16", None)
 
-    assert classify_qwen4_mtp_role("mtp.layers.0.self_attn.q_proj.weight") == ("attn", 8.0)
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.shared_expert.up_proj.weight") == (
+    assert classify_embedded_mtp_role("mtp.layers.0.self_attn.q_proj.weight") == ("attn", 8.0)
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.shared_expert.up_proj.weight") == (
         "shared_expert",
         8.0,
     )
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.7.gate_proj.weight") == (
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.experts.7.gate_proj.weight") == (
         "expert_gate_up",
         2.5,
     )
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.7.down_proj.weight") == (
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.experts.7.down_proj.weight") == (
         "expert_down",
         3.0,
     )
 
     # Confirm known audit observations in qwen4_mtp_quant.py (read-only audit).
-    src = (REPO_ROOT / "src" / "pack_llama" / "draft" / "qwen4_mtp_quant.py").read_text(
-        encoding="utf-8"
-    )
+    src = (REPO_ROOT / "src" / "pack_llama" / "draft" / "quant.py").read_text(encoding="utf-8")
     assert "def _local_logits(" in src
     assert "_norm_map: dict[str, torch.Tensor]" in src
     assert "accepted = best_val < val_before * (1.0 - 1e-4)" in src
-    assert "run_qwen4_mtp_ab_gate(" in src
+    assert "run_embedded_mtp_ab_gate(" in src
     assert 'quant_args["H_out"] = h_out_lm' in src

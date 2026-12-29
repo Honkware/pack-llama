@@ -1,8 +1,21 @@
-"""Tier 4 orchestrator: stock exllamav3 conversion hooks, inspection, recipes, and verification."""
+"""Tier 7 orchestration: exllamav3 conversion hooks, inspection, recipes, ladders, and verification."""
 
 from __future__ import annotations
 
-from ..pool import probe_host
+from ..core.pool import probe_host
+from ..core.specs import (
+    ConvertConfig,
+    QuantJobConfig,
+    parse_bits_spec,
+    parse_device_indices,
+)
+from ..exl3_adapter import (
+    clamp_slab_scales,
+    install_ptq_hooks,
+    partition_gpu_pairs,
+    quantize_with_pre_ldl_order,
+    winsorized_quadratic_weights,
+)
 from .convert_args import (
     _STANDARD_CAL_MAX_TOKENS,
     _build_mixed_sc_cal_pack,
@@ -21,29 +34,7 @@ from .convert_args import (
     build_launch_recipe,
     compile_recipe_from_sc_measure,
 )
-from .hooks import (
-    _DECODER_LINEAR_SUFFIXES,
-    _DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES,
-    _DFLASH_DRAFT_TOP_LINEAR_KEYS,
-    PACK_LLAMA_METHOD_ID,
-    POLISH_MAX_BPW,
-    ConvertConfig,
-    QuantJobConfig,
-    _clamp_slab_scales,
-    _fallback_balance_su_sv,
-    _fallback_hot_first_order,
-    _fallback_moe_eb_shared_hessian,
-    _fallback_refit_scales_2hess,
-    _fallback_salience_suh,
-    _optional_import,
-    _winsorized_quadratic_weights,
-    install_pack_llama_hooks,
-    parse_bits_spec,
-    parse_device_indices,
-    partition_gpu_pairs,
-    quantize_with_pre_ldl_order,
-)
-from .orchestrator import (
+from .job_stages import (
     AsyncCheckpointWriter,
     AsyncLayerPrefetcher,
     _build_sc_measure_cmd,
@@ -53,11 +44,15 @@ from .orchestrator import (
     pack_upper_triangle,
     quantize_moe_experts_parallel,
     run_quant_batch,
-    run_quant_job,
     run_sc_batch,
     run_sc_job,
 )
+from .ladder import run_ladder_job
+from .orchestrator import run_quant_job
 from .prep import (
+    _DECODER_LINEAR_SUFFIXES,
+    _DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES,
+    _DFLASH_DRAFT_TOP_LINEAR_KEYS,
     _LAYER_IDX_HDR_RE,
     _build_two_level_from_cached_prep,
     _cal_cache_key,
@@ -70,6 +65,7 @@ from .prep import (
     estimate_model_footprint,
     format_preflight_banner,
     inspect_model,
+    maybe_normalize_consolidated_input,
     parse_primary_device,
     plan_preflight,
     run_doctor,
@@ -81,8 +77,6 @@ __all__ = [
     "AsyncCheckpointWriter",
     "AsyncLayerPrefetcher",
     "ConvertConfig",
-    "PACK_LLAMA_METHOD_ID",
-    "POLISH_MAX_BPW",
     "QuantJobConfig",
     "_DECODER_LINEAR_SUFFIXES",
     "_DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES",
@@ -94,22 +88,15 @@ __all__ = [
     "_build_sc_measure_cmd",
     "_build_two_level_from_cached_prep",
     "_cal_cache_key",
-    "_clamp_slab_scales",
     "_cleanup_convert_work_scratch",
     "_detect_existing_convert_ckpt",
     "_discover_exllamav3_root",
-    "_fallback_balance_su_sv",
-    "_fallback_hot_first_order",
-    "_fallback_moe_eb_shared_hessian",
-    "_fallback_refit_scales_2hess",
-    "_fallback_salience_suh",
     "_format_yaml_recipe",
     "_hout_cache_valid",
     "_load_auto_cal_rows",
     "_load_cal_split_rows",
     "_load_rfn_probe_map",
     "_measure_hout_diag_with_fallback",
-    "_optional_import",
     "_resolve_cached_ngram_file",
     "_resolve_effective_cal_rows",
     "_sc_allowed_bits",
@@ -117,17 +104,18 @@ __all__ = [
     "_snap_valid_exl3_bit",
     "_store_cached_ngram_file",
     "_trait_names",
-    "_winsorized_quadratic_weights",
     "_write_hout_meta",
     "batched_cholesky_ex",
     "build_convert_argv",
     "build_launch_recipe",
+    "clamp_slab_scales",
     "compile_recipe_from_sc_measure",
     "estimate_model_footprint",
     "export_shared_moe_yaqa_hessians",
     "format_preflight_banner",
     "inspect_model",
-    "install_pack_llama_hooks",
+    "install_ptq_hooks",
+    "maybe_normalize_consolidated_input",
     "pack_upper_triangle",
     "parse_bits_spec",
     "parse_device_indices",
@@ -138,10 +126,12 @@ __all__ = [
     "quantize_moe_experts_parallel",
     "quantize_with_pre_ldl_order",
     "run_doctor",
+    "run_ladder_job",
     "run_quant_batch",
     "run_quant_job",
     "run_sc_batch",
     "run_sc_job",
     "run_verify",
     "stamp_provenance",
+    "winsorized_quadratic_weights",
 ]

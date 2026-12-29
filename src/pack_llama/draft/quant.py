@@ -1,4 +1,4 @@
-"""Role-aware target-coupled EXL3 quantization, Skewed-FKL polish, and A/B hot-patch for Qwen4Exp MTP."""
+"""Role-aware target-coupled EXL3 quantization, Skewed-FKL polish, and A/B hot-patch for embedded MTP."""
 
 from __future__ import annotations
 
@@ -17,19 +17,19 @@ import torch.nn.functional as F
 
 from ..core.contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
 from ..core.traits import inspect_topology
-from ..ldlq.ribbon_2s import install_fast_2sided_hooks, remove_fast_2sided_hooks
-from .dfly import should_hot_patch
+from ..exl3_adapter import install_fast_2sided_hooks, remove_fast_2sided_hooks
 from .heads.dflash_opt import optimal_shrink_hessian, recommend_hreg
+from .heads.dfly import should_hot_patch
 from .heads.mtp import (
     DEFAULT_MTP_CAL_PROMPTS,
     apply_svh_scale_inplace,
     build_mtp_h_data,
     solve_gated_svh_ridge,
 )
-from .heads.mtp_model import Qwen4ExpMTPConfig
-from .qwen4_mtp_train import (
-    Qwen4HSMDistillConfig,
-    distill_qwen4_mtp_hsm,
+from .heads.mtp_model import EmbeddedMTPConfig
+from .heads.mtp_train import (
+    MTPHSMDistillConfig,
+    distill_embedded_mtp_hsm,
     load_mtp_source_tensors,
 )
 
@@ -65,7 +65,7 @@ _BF16_ROLE_SUBSTRINGS: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
-class Qwen4MTPQuantConfig:
+class EmbeddedMTPQuantConfig:
     """Configuration for role-aware Qwen4Exp MTP quantization and A/B hot-patching."""
 
     bf16_dir: Path
@@ -75,7 +75,7 @@ class Qwen4MTPQuantConfig:
     distilled_mtp: Path | None = None
     distill_hsm: bool = False
     cal_data_path: Path | None = None
-    distill_cfg: Qwen4HSMDistillConfig | None = None
+    distill_cfg: MTPHSMDistillConfig | None = None
     attn_k: float = 8.0
     shared_k: float = 8.0
     expert_gate_up_k: float = 2.5
@@ -93,7 +93,7 @@ class Qwen4MTPQuantConfig:
     dry_run: bool = False
 
 
-def classify_qwen4_mtp_role(
+def classify_embedded_mtp_role(
     key: str,
     *,
     attn_k: float = 8.0,
@@ -148,8 +148,8 @@ def _normalize_exl3_k(bit_k: float | int) -> int | float:
     return int(round(f)) if abs(f - round(f)) < 1e-6 else f
 
 
-def compute_qwen4_mtp_estimate_bytes(
-    cfg: Qwen4ExpMTPConfig,
+def compute_embedded_mtp_estimate_bytes(
+    cfg: EmbeddedMTPConfig,
     *,
     attn_k: float = 8.0,
     shared_k: float = 8.0,
@@ -512,7 +512,7 @@ def _bench_mtp_generator(
     }
 
 
-def run_qwen4_mtp_ab_gate(
+def run_embedded_mtp_ab_gate(
     target_quant_dir: Path | str,
     candidate_mtp_tensors: dict[str, torch.Tensor],
     *,
@@ -616,7 +616,7 @@ def _collect_target_coupled_hessians(
     for module in mtp_model.modules:
         for m in module:
             if isinstance(m, Linear) and getattr(m, "device", None) is not None:
-                role, bits = classify_qwen4_mtp_role(m.key)
+                role, bits = classify_embedded_mtp_role(m.key)
                 if bits is not None:
                     linears.append(m)
                     snaps[m.key] = {"x": [], "y": []}
@@ -635,7 +635,7 @@ def _collect_target_coupled_hessians(
 
     def _make_hook(lin: Any, orig_fn: Any):
         k = lin.key
-        role, _ = classify_qwen4_mtp_role(k)
+        role, _ = classify_embedded_mtp_role(k)
 
         def wrapped(x: torch.Tensor, params: dict[str, Any], out_dtype: torch.dtype | None = None):
             y = orig_fn(x, params, out_dtype=out_dtype)
@@ -837,8 +837,8 @@ def _collect_target_coupled_hessians(
     }
 
 
-def quantize_qwen4_mtp(
-    cfg: Qwen4MTPQuantConfig,
+def quantize_embedded_mtp(
+    cfg: EmbeddedMTPQuantConfig,
     *,
     log_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
@@ -849,8 +849,8 @@ def quantize_qwen4_mtp(
     out_file = Path(cfg.out_file)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    mtp_cfg = Qwen4ExpMTPConfig.from_model_config(bf16_dir)
-    est = compute_qwen4_mtp_estimate_bytes(
+    mtp_cfg = EmbeddedMTPConfig.from_model_config(bf16_dir)
+    est = compute_embedded_mtp_estimate_bytes(
         mtp_cfg,
         attn_k=cfg.attn_k,
         shared_k=cfg.shared_k,
@@ -884,10 +884,10 @@ def quantize_qwen4_mtp(
         from dataclasses import replace
 
         distilled_out = work_dir / "mtp_distilled_bf16.safetensors"
-        dcfg = cfg.distill_cfg or Qwen4HSMDistillConfig()
+        dcfg = cfg.distill_cfg or MTPHSMDistillConfig()
         if cfg.cal_data_path is not None and dcfg.cal_data_path is None:
             dcfg = replace(dcfg, cal_data_path=Path(cfg.cal_data_path))
-        distill_res = distill_qwen4_mtp_hsm(
+        distill_res = distill_embedded_mtp_hsm(
             bf16_dir,
             target_dir,
             distilled_out,
@@ -965,7 +965,7 @@ def quantize_qwen4_mtp(
                     wkey = f"{k}.weight"
                     if source_mtp_tensors and wkey in source_mtp_tensors:
                         _overlay_hf_linear_weight(lin, source_mtp_tensors[wkey])
-                    role, bit_k = classify_qwen4_mtp_role(
+                    role, bit_k = classify_embedded_mtp_role(
                         k,
                         attn_k=cfg.attn_k,
                         shared_k=cfg.shared_k,
@@ -1163,7 +1163,7 @@ def quantize_qwen4_mtp(
     ab_res: dict[str, Any] | None = None
     if cfg.hot_patch:
         bdir = Path(cfg.backup_dir) if cfg.backup_dir is not None else work_dir / "mtp_backup"
-        ab_res = run_qwen4_mtp_ab_gate(
+        ab_res = run_embedded_mtp_ab_gate(
             target_dir,
             q_tensors,
             mtp_bits=f"role_a{cfg.attn_k:g}_s{cfg.shared_k:g}_e{cfg.expert_gate_up_k:g}_{cfg.expert_down_k:g}",
@@ -1187,13 +1187,13 @@ def quantize_qwen4_mtp(
 
 
 __all__ = [
-    "Qwen4MTPQuantConfig",
+    "EmbeddedMTPQuantConfig",
     "build_per_expert_affinity_h_in",
-    "classify_qwen4_mtp_role",
+    "classify_embedded_mtp_role",
     "compute_lm_head_hout_pullback",
-    "compute_qwen4_mtp_estimate_bytes",
+    "compute_embedded_mtp_estimate_bytes",
     "polish_svh_and_norms_skewed_fkl",
-    "quantize_qwen4_mtp",
-    "run_qwen4_mtp_ab_gate",
+    "quantize_embedded_mtp",
+    "run_embedded_mtp_ab_gate",
     "skewed_fkl_loss",
 ]

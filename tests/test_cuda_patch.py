@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from pack_llama.cuda_patch import (
+from pack_llama.ldlq.ext_kernels import (
     CURVATURE_MARKER,
     PATCH_MARKER,
     patch_exllamav3_cuda,

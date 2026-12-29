@@ -22,7 +22,7 @@ from pack_llama.draft import (
     should_hot_patch,
     shrink_hessian_toward_diag,
 )
-from pack_llama.draft_opt import (
+from pack_llama.draft.heads.dflash_opt import (
     compute_draft_hout_diag_from_grads,
     compute_draft_subspace_metric,
     compute_effective_rank,
@@ -498,32 +498,23 @@ def test_draft_cli_parses_new_flags(tmp_path: Path) -> None:
             str(tmp_path / "w"),
             "-o",
             str(tmp_path / "o"),
-            "--target",
+            "-t",
             str(tmp_path / "t"),
-            "--hessians",
-            str(tmp_path / "h"),
-            "--eval-suite",
-            "50",
-            "--include-fc-hin",
-            "--out-scales",
-            "yaqa",
-            "--h1",
-            "--hreg",
-            "0.05",
+            "--head-type",
+            "dflash",
+            "--e2e-dpal",
             "--dry-run",
         ]
     )
-    assert parsed.hessians == str(tmp_path / "h")
-    assert parsed.eval_suite == "50"
-    assert parsed.include_fc_hin is True
-    assert parsed.out_scales == "yaqa"
-    assert parsed.h1 is True
-    assert parsed.hreg == pytest.approx(0.05)
+    assert parsed.target_dir == str(tmp_path / "t")
+    assert parsed.head_type == "dflash"
+    assert parsed.e2e_dpal is True
+    assert parsed.dry_run is True
 
 
 def test_zero_loss_speed_ram_optimizations_parity() -> None:
-    from pack_llama.draft_opt import _estimate_spectral_bounds
-    from pack_llama.hessian import pack_upper_tri
+    from pack_llama.draft.heads.dflash_opt import _estimate_spectral_bounds
+    from pack_llama.ldlq.hessian import pack_upper_tri
     from pack_llama.runner import pack_upper_triangle
 
     torch.manual_seed(23)

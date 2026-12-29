@@ -48,7 +48,7 @@ def parse_hybrid_layer_pattern(pattern: str) -> list[dict[str, Any]]:
     return blocks
 
 
-def build_hf_nemochonk_config(params: dict[str, Any]) -> dict[str, Any]:
+def build_hf_hybrid_config(params: dict[str, Any]) -> dict[str, Any]:
     """Translate Mistral params.json into HF NemoChonkForConditionalGeneration config.json."""
     pattern = str(params["hybrid_layer_pattern"])
     blocks = parse_hybrid_layer_pattern(pattern)
@@ -332,7 +332,7 @@ def build_key_mapping(
     return mapping
 
 
-def convert_mistral_nemochonk_to_hf(
+def normalize_consolidated_checkpoint(
     src_dir: Path | str,
     dst_dir: Path | str,
     *,
@@ -346,7 +346,7 @@ def convert_mistral_nemochonk_to_hf(
     if not params_path.is_file():
         raise FileNotFoundError(f"Missing params.json in {src}")
     params = json.loads(params_path.read_text(encoding="utf-8"))
-    hf_cfg = build_hf_nemochonk_config(params)
+    hf_cfg = build_hf_hybrid_config(params)
 
     idx_path = src / "consolidated.safetensors.index.json"
     if idx_path.is_file():
@@ -435,14 +435,3 @@ def convert_mistral_nemochonk_to_hf(
         "num_qscale_dropped": qscale_dropped,
         "num_blocks": hf_cfg["num_hidden_layers"],
     }
-
-
-def normalize_consolidated_checkpoint(
-    in_dir: Path | str,
-    out_dir: Path | str,
-    *,
-    dry_run: bool = False,
-    log: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    """Losslessly normalize a consolidated MXFP4/FP8 checkpoint directory to HF layout."""
-    return convert_mistral_nemochonk_to_hf(in_dir, out_dir, dry_run=dry_run, log=log)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from pack_llama.cal_pools import (
+from pack_llama.calibration.pools import (
     CORE_POOL_NAMES,
     DEFAULT_STAGE1_LENGTHS,
     DEFAULT_STAGE5_LENGTHS,
@@ -22,7 +22,7 @@ from pack_llama.cal_pools import (
     non_latin_alpha_fraction,
     parse_length_distribution,
 )
-from pack_llama.cal_prompts import (
+from pack_llama.calibration.prompts import (
     UNBOUND_COMPLIANCE_CAL_EXTRA_PROMPTS,
     UNBOUND_COMPLIANCE_CAL_PROMPTS,
     UNBOUND_COMPLIANCE_EVAL_EXTRA_PROMPTS,
@@ -38,7 +38,7 @@ from pack_llama.cal_prompts import (
 
 
 def test_cal_pools_module_does_not_import_torch() -> None:
-    path = Path(__file__).resolve().parents[1] / "src" / "pack_llama" / "cal_pools.py"
+    path = Path(__file__).resolve().parents[1] / "src" / "pack_llama" / "calibration" / "pools.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     roots: set[str] = set()
     for node in ast.walk(tree):

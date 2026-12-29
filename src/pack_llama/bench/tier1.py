@@ -23,7 +23,7 @@ from .runners import (
     load_selfgen_trace,
 )
 from .stats import block_bootstrap_ci, compute_think_health
-from .verify_metrics import (
+from .verify_gates import (
     evaluate_unbound_ship_gates,
     score_boundary_first_window_kld,
     score_creative_diversity,

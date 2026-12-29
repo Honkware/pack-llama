@@ -11,7 +11,8 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.contract import inspect_model_topology
+from pack_llama.core.contract import inspect_model_topology
+from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
 from pack_llama.runner import (
     QuantJobConfig,
     build_convert_argv,
@@ -19,7 +20,6 @@ from pack_llama.runner import (
     compile_recipe_from_sc_measure,
     export_shared_moe_yaqa_hessians,
     inspect_model,
-    install_pack_llama_hooks,
     pack_upper_triangle,
     quantize_with_pre_ldl_order,
     run_doctor,
@@ -353,7 +353,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
     assert summary["topology"] == "Qwen4MoeForConditionalGeneration"
     assert summary["calibration"] == "zero_gen_80_20_cold_supplement"
     qcfg = json.loads((out_dir / "quantization_config.json").read_text(encoding="utf-8"))
-    assert qcfg["pack_llama_method"] == "pack_llama_v2"
+    assert qcfg["pack_llama_method"] == "pack_llama_v3"
 
     verdict = run_verify(out_dir, base_config=in_dir / "config.json")
     assert verdict["contract_ok"] is True
@@ -384,34 +384,29 @@ def test_cli_new_sota_flags_parse_into_config() -> None:
     args = parser.parse_args(
         [
             "quant",
-            "--model",
+            "-i",
             "m",
-            "--work-dir",
+            "-w",
             "w",
-            "--out-dir",
+            "-o",
             "o",
-            "--bits",
+            "-b",
             "2.5",
-            "--two-sided-hout",
             "--adjoint-alloc",
             "--eptp",
-            "--eptp-max-tensors",
-            "32",
-            "--no-ulp-snap",
+            "--sign-search",
         ]
     )
-    assert args.two_sided_hout is True
     assert args.adjoint_alloc is True
     assert not hasattr(args, "coreq")
-    assert args.eptp is True
-    assert args.eptp_max_tensors == 32
-    assert args.no_ulp_snap is True
+    assert args.enable_eptp is True
+    assert args.sign_search is True
 
 
 def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypatch) -> None:
     from pack_llama import encode as enc_mod
-    from pack_llama import eptp as eptp_mod
-    from pack_llama.runner import install_pack_llama_hooks
+    from pack_llama.allocate import eptp as eptp_mod
+    from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
 
     # 1. prepare_H_out forwards H_out into encode._TLS; refit_scales preserves (k, 1)/(1, n) shapes.
     wt = torch.randn((32, 32), dtype=torch.float32)
@@ -639,7 +634,7 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
         writer.flush()
 
     # 5. install_pack_llama_hooks resolves real hessian.moe_eb_shared_hessian and increments counter.
-    from pack_llama.hessian import moe_eb_shared_hessian as _real_eb
+    from pack_llama.ldlq.hessian import moe_eb_shared_hessian as _real_eb
 
     captured_calls: list[int] = []
 
@@ -688,7 +683,6 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
 
 
 def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -> None:
-    from pack_llama import cli as cli_mod
     from pack_llama.cli import build_parser
     from pack_llama.cli import main as cli_main
 
@@ -714,10 +708,10 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
             "h_dir",
             "-d",
             "0,1",
-            "-r",
+            "--resume",
         ]
     )
-    assert args.model == "in_m"
+    assert args.in_dir == "in_m"
     assert args.work_dir == "work_m"
     assert args.out_dir == "out_m"
     assert args.bits == "3.5"
@@ -727,11 +721,11 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
     assert args.hessians == "h_dir"
     assert args.devices == "0,1"
     assert args.resume is True
-    assert args.polish is None
-    assert args.no_auto_hout is False
+    assert args.polish_mode is None
 
-    # Missing both -b and -rcp returns exit code 2.
-    assert cli_main(["quant", "-i", "in_m", "-w", "work_m", "-o", "out_m"]) == 2
+    # Missing both -b and -rcp raises ValueError.
+    with pytest.raises(ValueError, match="bits"):
+        cli_main(["quant", "-i", "in_m", "-w", "work_m", "-o", "out_m"])
 
     # --recipe without --bits reads target_bpw from YAML and preserves head_bits=None.
     rcp = tmp_path / "sc.yaml"
@@ -742,7 +736,7 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
         captured_cfg["cfg"] = cfg
         return {"ok": True}
 
-    monkeypatch.setattr(cli_mod, "run_quant_job", _fake_run)
+    monkeypatch.setattr("pack_llama.runner.orchestrator.run_quant_job", _fake_run)
     rc = cli_main(
         [
             "quant",
@@ -754,7 +748,6 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
             str(tmp_path / "o"),
             "-rcp",
             str(rcp),
-            "--no-auto-hout",
         ]
     )
     assert rc == 0
@@ -767,7 +760,7 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
 
 
 def test_build_convert_argv_head_bits_rules(tmp_path: Path) -> None:
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     topo = ModelTopology(
         arch="LlamaForCausalLM",
@@ -827,7 +820,7 @@ def test_build_convert_argv_head_bits_rules(tmp_path: Path) -> None:
 
 def test_pl_refit_scales_preserves_encode_tls_x_max_abs() -> None:
     from pack_llama import encode as enc_mod
-    from pack_llama.runner import install_pack_llama_hooks
+    from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
 
     seen: dict[str, object] = {}
 
@@ -1058,7 +1051,7 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
     import yaml
 
     from pack_llama.allocate import _estimate_scalar_rfn_anchor, shrink_per_tensor_alpha
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     # Empirical-Bayes shrinkage clamps and blends toward median.
     assert shrink_per_tensor_alpha(5.0, 2.0, shrinkage=0.5, lo=1.2, hi=2.6) == 2.6
@@ -1172,6 +1165,7 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
 
 
 def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> None:
+    from pack_llama.core.specs import GpuInfo, HostProfile, ModelTopology
     from pack_llama.runner import (
         _build_sc_measure_cmd,
         parse_bits_spec,
@@ -1180,7 +1174,6 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
         run_quant_batch,
         run_sc_batch,
     )
-    from pack_llama.specs import GpuInfo, HostProfile, ModelTopology
 
     cmd = _build_sc_measure_cmd(
         tmp_path,
@@ -1301,13 +1294,12 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
 def test_cli_doctor_text_and_json_modes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from pack_llama.cli import main as cli_main
 
-    assert cli_main(["doctor", "-w", str(tmp_path)]) == 0
+    assert cli_main(["doctor"]) == 0
     text_out = capsys.readouterr().out
-    assert "pack-llama" in text_out
-    assert "torch=" in text_out
-    assert "RAM avail:" in text_out
+    assert "gpus=" in text_out
+    assert "ram_gb=" in text_out
 
-    assert cli_main(["doctor", "-w", str(tmp_path), "--json"]) == 0
+    assert cli_main(["doctor", "--json"]) == 0
     json_out = capsys.readouterr().out
     payload = json.loads(json_out)
     for key in (
@@ -1329,7 +1321,8 @@ def test_calibrate_budget_exclude_random_tail_and_shuffle_seed(
     import sys
     import types
 
-    from pack_llama.calibrate import _DEFAULT_STANDARD_CAL_MAX_TOKENS, load_auto_cal_rows
+    from pack_llama.calibration import load_auto_cal_rows
+    from pack_llama.calibration.adaptive import _DEFAULT_STANDARD_CAL_MAX_TOKENS
     from pack_llama.runner.convert_args import _STANDARD_CAL_MAX_TOKENS, _load_auto_cal_rows
 
     assert _DEFAULT_STANDARD_CAL_MAX_TOKENS == 786432
@@ -1372,7 +1365,7 @@ def test_calibrate_budget_exclude_random_tail_and_shuffle_seed(
 def test_compile_recipe_alpha_clamp_crn_huber_floors_and_dense_renorm(tmp_path: Path) -> None:
     import yaml
 
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     # 1. MoE floors at 3.5 bpw and 3.9 bpw, median_alpha clamped to [1.8, 2.2], 1-draw CRN shrink=0.90.
     topo_moe = ModelTopology(
@@ -1524,9 +1517,9 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
     import argparse
     from types import SimpleNamespace
 
+    from pack_llama.core.specs import GpuInfo, HostProfile
     from pack_llama.runner import orchestrator as orch_mod
     from pack_llama.runner.prep import _resolve_polish_auto_action_compat, plan_preflight
-    from pack_llama.specs import GpuInfo, HostProfile
 
     qwen4_cfg = {
         "architectures": ["Qwen4MoeForConditionalGeneration"],
@@ -1617,7 +1610,7 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
         )
     )
     monkeypatch.setattr(
-        orch_mod, "_optional_import", lambda name: fake_polish if name == "polish" else None
+        "pack_llama.polish.run_exl3_block_ridge_polish", fake_polish.run_exl3_block_ridge_polish
     )
 
     mock_parser = argparse.ArgumentParser()
@@ -1698,7 +1691,7 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
 def test_moe_head_bits_defaults_to_8_never_drops_to_4(tmp_path: Path) -> None:
     import yaml
 
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     topo_moe = ModelTopology(
         arch="Qwen4MoeForConditionalGeneration",
@@ -1775,8 +1768,8 @@ def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
     import argparse
     from types import SimpleNamespace
 
+    from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
     from pack_llama.runner import orchestrator as orch_mod
-    from pack_llama.runner.hooks import install_pack_llama_hooks
 
     seen_seq: list[float] = []
     seen_batch: list[tuple[float, bool]] = []
@@ -1798,8 +1791,8 @@ def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
     )
     fake_encode = SimpleNamespace(_TLS=SimpleNamespace(H_out=None))
     monkeypatch.setattr(
-        "pack_llama.runner.hooks._optional_import",
-        lambda name: fake_encode if name == "encode" else None,
+        "pack_llama.exl3_adapter.patches_ptq._ENCODE_TLS",
+        fake_encode._TLS,
     )
 
     h0 = torch.eye(4)
@@ -1831,13 +1824,14 @@ def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
 
     # Explicit hessians_reg=0.025 in run_quant_job must NOT be silently clamped up to 0.05.
     seen_floor: list[float] = []
-    orig_install = orch_mod.install_pack_llama_hooks
+    orig_attach = orch_mod.attach_exl3_adapter
 
-    def _spy_install(*args, **kwargs):
-        seen_floor.append(float(kwargs.get("sigma_reg_out_floor", -1.0)))
-        return orig_install(*args, **kwargs)
+    def _spy_attach(*args, **kwargs):
+        ptq_kw = kwargs.get("ptq_kwargs") or {}
+        seen_floor.append(float(ptq_kw.get("sigma_reg_out_floor", -1.0)))
+        return orig_attach(*args, **kwargs)
 
-    monkeypatch.setattr(orch_mod, "install_pack_llama_hooks", _spy_install)
+    monkeypatch.setattr(orch_mod, "attach_exl3_adapter", _spy_attach)
     qwen4_cfg = {
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
@@ -1915,7 +1909,7 @@ def test_prepare_hout_batch_hook_and_explicit_hreg_floor(
 
 
 def test_compile_recipe_routing_chaos_floor_subtraction_and_invariance(tmp_path: Path) -> None:
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     # 1. Floor-contaminated Qwen4-like MoE using exact #199 shaped_sens readings.
     topo_moe = ModelTopology(
@@ -2041,7 +2035,7 @@ def test_compile_recipe_routing_chaos_floor_subtraction_and_invariance(tmp_path:
 def test_moe_affinity_hook_patches_convert_model_by_value_import() -> None:
     from types import SimpleNamespace
 
-    from pack_llama.runner.hooks import install_pack_llama_hooks
+    from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
 
     def _orig_aff(*_a: object, **_kw: object) -> list[object]:
         return []
@@ -2072,7 +2066,7 @@ def test_moe_affinity_hook_patches_convert_model_by_value_import() -> None:
 def test_moe_down_lw_qis_hook_scopes_strictly_to_cold_median_down_proj() -> None:
     from types import SimpleNamespace
 
-    from pack_llama.runner.hooks import install_pack_llama_hooks
+    from pack_llama.exl3_adapter.patches_ptq import install_ptq_hooks as install_pack_llama_hooks
 
     torch.manual_seed(0)
     x = torch.randn(128, 64)

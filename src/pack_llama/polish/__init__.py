@@ -39,10 +39,8 @@ from .blocks import (
     evaluate_engine_gate,
     evaluate_step0_parity,
     grouped_mm_dispatch,
-    is_qwen4_architecture,
     is_trait_trunk_architecture,
     parse_trait_trunk_config,
-    run_qwen4_exl3_polish,
     run_trait_trunk_polish,
 )
 from .engine import (
@@ -53,7 +51,6 @@ from .engine import (
     run_polish,
 )
 from .loss_stream import (
-    active_expert_ids_for_batch,
     align_token_weights_for_batch,
     cap_batches_for_oom,
     check_onq_rollback_gate,
@@ -65,7 +62,6 @@ from .loss_stream import (
     onq_loss_from_hidden,
     resolve_auto_polish_row_weights,
     resolve_onq_fraction,
-    stream_active_moe_experts,
     weighted_chunked_skewed_fkl,
 )
 from .ridge import (
@@ -100,9 +96,11 @@ from .teacher_cache import (
     _save_teacher_cache,
     _teacher_cache_fingerprint,
     _to_cpu_pinned,
+    active_expert_ids_for_batch,
     load_shard_map,
     recommend_stage5_tuning,
     resolve_teacher_cache_path,
+    stream_active_moe_experts,
     streamed_layer_stage5_step,
 )
 from .triton_kernels import polish_acceleration_status
@@ -174,7 +172,6 @@ __all__ = [
     "greedy_loop_rate_from_hidden",
     "grouped_mm_dispatch",
     "has_16gram_loop",
-    "is_qwen4_architecture",
     "is_trait_trunk_architecture",
     "load_cal_token_weights",
     "load_shard_map",
@@ -190,7 +187,6 @@ __all__ = [
     "run_exl3_block_ridge_polish",
     "run_exl3_torch_polish",
     "run_polish",
-    "run_qwen4_exl3_polish",
     "run_trait_trunk_polish",
     "should_run_polish",
     "snap_fp16_with_grad",

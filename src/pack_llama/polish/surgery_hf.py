@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from .autograd import EXL3BilateralAutograd, ste_fp16
-from .autograd import _exllamav3_ext as exllamav3_ext
+from .loss_stream import _exllamav3_ext as exllamav3_ext
 from .loss_stream import run_unified_chunked_skewed_fkl
 
 
@@ -604,6 +604,7 @@ def _enable_train_for_grad_ckpt_with_zero_dropout_guard(
         "failed_closed": False,
         "reason": "ok",
     }
+
 
 def apply_hf_submodule_surgery(
     model: nn.Module,

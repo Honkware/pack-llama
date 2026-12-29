@@ -1,7 +1,8 @@
-"""Supplementary PTQ hooks delegating directly to encode/ and ldlq/ with zero fallback math."""
+"""Supplementary PTQ hooks delegating directly to encode/ and ldlq/ with exact main parity."""
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 from collections.abc import Iterator
@@ -10,78 +11,148 @@ from typing import Any
 
 import torch
 
+from ..core.specs import parse_device_indices
 from ..encode import _TLS as _ENCODE_TLS
-from ..encode.kron import compute_block16_hot_first_order
-from ..encode.scales import compute_vo_equivalence_transform
-from ..ldlq.hessian import shrink_lw_qis
+from ..encode.kron import compute_block16_hot_first_order, refit_scales_2hess_als
+from ..encode.scales import compute_salience_suh
+from ..ldlq.hessian import moe_eb_shared_hessian_fast, shrink_lw_qis
 from .contract_check import env_disabled, require_symbols
 from .patches_moe import build_ungated_moe_affinity_hook
 
 DISABLE_PTQ_HOOKS_ENV = "PACK_LLAMA_DISABLE_PTQ_HOOKS"
 
 
-def partition_gpu_pairs(num_gpus: int, device_names: list[str] | None = None) -> list[list[int]]:
-    """Group multi-GPU indices into balanced homogeneous pairs for parallel conversion."""
-    n = max(1, int(num_gpus))
-    if n == 1:
-        return [[0]]
-    if device_names and len(device_names) == n:
-        buckets: dict[str, list[int]] = {}
-        for idx, name in enumerate(device_names):
-            buckets.setdefault(name, []).append(idx)
-        groups: list[list[int]] = []
-        for idxs in buckets.values():
-            for i in range(0, len(idxs), 2):
-                groups.append(idxs[i : i + 2])
-        return groups
-    return [list(range(i, min(n, i + 2))) for i in range(0, n, 2)]
+def partition_gpu_pairs(devices: str, *, pair_size: int = 2) -> list[str]:
+    """Partition a CUDA device string into non-overlapping GPU groups (pairs for >= 4 GPUs)."""
+    idxs = parse_device_indices(devices)
+    if len(idxs) < pair_size * 2:
+        return [",".join(str(i) for i in idxs)]
+    groups: list[str] = []
+    for i in range(0, len(idxs), pair_size):
+        chunk = idxs[i : i + pair_size]
+        if len(chunk) == pair_size:
+            groups.append(",".join(str(g) for g in chunk))
+        elif groups:
+            groups[-1] += "," + ",".join(str(g) for g in chunk)
+        else:
+            groups.append(",".join(str(g) for g in chunk))
+    return groups
 
 
 def clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tensor:
-    """Apply softslab clamping on output-channel sensitivity scales for FP16 stability."""
-    if scales.numel() == 0 or slab_size <= 0:
-        return scales
-    s = scales.detach().to(torch.float32)
-    flat = s.reshape(-1)
-    n = int(flat.numel())
-    out = flat.clone()
-    for start in range(0, n, slab_size):
-        end = min(n, start + slab_size)
-        blk = flat[start:end].clamp(min=1e-6)
-        med = torch.median(blk)
-        lo = (med * 0.25).clamp(min=1e-4)
-        hi = (med * 4.0).clamp(max=16.0)
-        out[start:end] = blk.clamp(min=float(lo.item()), max=float(hi.item()))
-    return out.reshape(scales.shape).to(dtype=scales.dtype, device=scales.device)
+    """Per-128-column-slab dynamic-range clamp preserving inter-slab / inter-head YAQA scaling."""
+    flat = scales.detach().to(torch.float32).reshape(-1)
+    n = flat.numel()
+    if n == 0:
+        return scales.clone()
+    out = torch.empty_like(flat)
+    n_full = (n // slab_size) * slab_size
+    if n_full > 0:
+        blocks = flat[:n_full].view(-1, slab_size)
+        rms = torch.sqrt((blocks * blocks).mean(dim=1, keepdim=True)).clamp(min=1e-12)
+        out[:n_full] = (torch.clamp(blocks / rms, min=0.25, max=4.0) * rms).reshape(-1)
+    if n_full < n:
+        tail = flat[n_full:]
+        rms_t = torch.sqrt((tail * tail).mean()).clamp(min=1e-12)
+        out[n_full:] = torch.clamp(tail / rms_t, min=0.25, max=4.0) * rms_t
+    live = out > 1e-12
+    if bool(live.any()):
+        geom_mean = torch.exp(torch.log(out[live]).mean()).clamp(min=1e-12)
+        out[live] = torch.clamp(out[live] / geom_mean, min=0.25, max=4.0)
+    return out.reshape(scales.shape).to(scales.dtype)
 
 
-def winsorized_quadratic_weights(router_w: torch.Tensor, cap_q: float = 0.995) -> torch.Tensor:
-    """Compute winsorized quadratic routing weights p^2 preserving effective sample size."""
-    w = router_w.detach().to(torch.float32).clamp(min=0.0)
-    if w.numel() == 0:
-        return w
-    q = w * w
-    mean_q = q.mean().clamp(min=1e-12)
-    q_norm = q / mean_q
-    if q_norm.numel() >= 16:
-        cap = torch.quantile(q_norm.reshape(-1), cap_q).clamp(min=1.0)
-        q_norm = torch.clamp(q_norm, max=cap)
-    return q_norm.to(dtype=router_w.dtype, device=router_w.device)
+def winsorized_quadratic_weights(rw: torch.Tensor, winsor_q: float = 0.99) -> torch.Tensor:
+    """Clip extreme router weights at p99 before squaring with zero host-device syncs."""
+    rw32 = rw.detach().to(torch.float32).clamp(min=0.0)
+    if rw32.numel() >= 8 and 0.0 < winsor_q < 1.0:
+        flat = rw32.reshape(-1)
+        n_tot = flat.numel()
+        sorted_w = torch.sort(flat).values
+        n_nz = (flat > 0.0).sum()
+        n_zero = n_tot - n_nz
+        pos = (n_nz - 1).clamp(min=0).to(torch.float32) * float(winsor_q)
+        lo_off = torch.floor(pos).to(torch.long)
+        hi_off = torch.ceil(pos).to(torch.long)
+        frac = pos - lo_off.to(torch.float32)
+        idx_lo = (n_zero + lo_off).clamp(0, n_tot - 1)
+        idx_hi = (n_zero + hi_off).clamp(0, n_tot - 1)
+        q_val = sorted_w[idx_lo] * (1.0 - frac) + sorted_w[idx_hi] * frac
+        max_val = sorted_w[-1].clamp(min=1e-12)
+        cap = torch.where(n_nz >= 8, q_val.clamp(min=1e-12), max_val)
+        rw32 = torch.minimum(rw32, cap)
+    return (rw32 * rw32).to(rw.dtype)
+
+
+def _hot_first_order(
+    h_mat: torch.Tensor, *, slab_size: int = 128, block_size: int = 16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Block-hot-first ordering based on Hessian diagonal energy."""
+    if block_size == 16:
+        return compute_block16_hot_first_order(h_mat)
+    n = h_mat.shape[0]
+    if n < block_size or n % block_size != 0:
+        ident = torch.arange(n, device=h_mat.device, dtype=torch.long)
+        return ident, ident
+    del slab_size
+    n_blocks = n // block_size
+    diag = torch.diagonal(h_mat.detach().to(torch.float64)).clamp(min=0.0)
+    energy = diag.view(n_blocks, block_size).mean(dim=1)
+    order_blocks = torch.argsort(energy, descending=True, stable=True)
+    offsets = torch.arange(block_size, device=h_mat.device, dtype=torch.long)
+    perm = (order_blocks.unsqueeze(1) * block_size + offsets.unsqueeze(0)).reshape(-1)
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(n, device=h_mat.device, dtype=torch.long)
+    return perm, inv
 
 
 def quantize_with_pre_ldl_order(
-    weight: torch.Tensor,
-    h_in: torch.Tensor,
-    quant_fn: Any,
+    weight_r: torch.Tensor,
+    h_in_r: torch.Tensor,
+    block_ldl_fn: Any,
+    ldlq_fn: Any,
     *,
+    h_out_r: torch.Tensor | None = None,
+    ldlq_2hess_fn: Any | None = None,
     block_size: int = 16,
-) -> tuple[Any, torch.Tensor]:
-    """Reorder columns by hot-first block-16 variance before calling quant_fn, then invert."""
-    perm = compute_block16_hot_first_order(h_in, block_size=block_size)
-    inv_perm = torch.argsort(perm)
-    w_ord = weight.index_select(0, perm)
-    h_ord = h_in.index_select(0, perm).index_select(1, perm)
-    return quant_fn(w_ord, h_ord), inv_perm
+    slab_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Permute H_in_r (and H_out_r) BEFORE block_ldl, run LDLQ, then unpermute weight_q and encoded.
+
+    Never permute post-LDL factor L directly because L is lower-triangular with zero diagonal.
+    Permuting H_r before block_ldl preserves exact objective invariance.
+    """
+
+    def _order(h_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return _hot_first_order(h_mat, slab_size=slab_size, block_size=block_size)
+
+    _, n_dim = weight_r.shape
+    perm_in, inv_in = _order(h_in_r)
+    blk_inv_in = torch.div(inv_in[::block_size], block_size, rounding_mode="floor")
+    h_in_p = h_in_r.index_select(0, perm_in).index_select(1, perm_in)
+    l_in_p = block_ldl_fn(h_in_p)
+
+    if (
+        h_out_r is not None
+        and ldlq_2hess_fn is not None
+        and n_dim >= 2 * slab_size
+        and n_dim % slab_size == 0
+    ):
+        perm_out, inv_out = _order(h_out_r)
+        blk_inv_out = torch.div(inv_out[::block_size], block_size, rounding_mode="floor")
+        h_out_p = h_out_r.index_select(0, perm_out).index_select(1, perm_out)
+        l_out_p = block_ldl_fn(h_out_p)
+        w_p = weight_r.index_select(0, perm_in).index_select(1, perm_out)
+        wq_p, enc_p = ldlq_2hess_fn(w_p, l_in_p, l_out_p)
+        wq = wq_p.index_select(0, inv_in).index_select(1, inv_out)
+        enc = enc_p.index_select(0, blk_inv_in).index_select(1, blk_inv_out)
+        return wq, enc
+
+    w_p = weight_r.index_select(0, perm_in)
+    wq_p, enc_p = ldlq_fn(w_p, l_in_p)
+    wq = wq_p.index_select(0, inv_in)
+    enc = enc_p.index_select(0, blk_inv_in)
+    return wq, enc
 
 
 def _clamp_su_overflow(su_t: torch.Tensor, x_max: Any) -> torch.Tensor:
@@ -94,13 +165,13 @@ def _clamp_su_overflow(su_t: torch.Tensor, x_max: Any) -> torch.Tensor:
 
 
 def _balance_gauge(su: torch.Tensor, sv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Balance (su, sv) geometric mean in FP32 to prevent FP16 overflow/underflow."""
-    su_f = su.detach().to(torch.float32)
-    sv_f = sv.detach().to(torch.float32)
-    su_abs = su_f.abs().clamp(min=1e-6)
-    sv_abs = sv_f.abs().clamp(min=1e-6)
-    scale = torch.exp(0.5 * (sv_abs.log().mean() - su_abs.log().mean())).clamp(0.25, 4.0)
-    return (su_f * scale).to(su.dtype), (sv_f / scale).to(sv.dtype)
+    """Symmetric RMS gauge balance without hard min-normal clamping."""
+    su64 = su.detach().to(torch.float64)
+    sv64 = sv.detach().to(torch.float64)
+    rms_u = max(float(torch.sqrt((su64 * su64).mean()).item()), 1e-12)
+    rms_v = max(float(torch.sqrt((sv64 * sv64).mean()).item()), 1e-12)
+    g = math.sqrt(rms_v / rms_u)
+    return (su64 * g).to(su.dtype), (sv64 / g).to(sv.dtype)
 
 
 @contextmanager
@@ -139,24 +210,41 @@ def install_ptq_hooks(
         yield stats
         return
 
-    if exl3_quant_mod is None:
-        from exllamav3.modules.quant.exl3_lib import quantize as exl3_quant_mod
-    if exl3_linear_mod is None:
-        from exllamav3.modules import linear as exl3_linear_mod
-    if exl3_moe_aff_mod is None:
+    q_mod: Any = exl3_quant_mod
+    if q_mod is None:
+        from exllamav3.modules.quant.exl3_lib import quantize as _exl3_q
+
+        q_mod = _exl3_q
+    lin_mod: Any = exl3_linear_mod
+    if lin_mod is None:
         try:
-            from exllamav3.conversion import moe_affinity as exl3_moe_aff_mod
+            from exllamav3.modules import linear as _exl3_lin
+
+            lin_mod = _exl3_lin
         except ModuleNotFoundError:
-            exl3_moe_aff_mod = None
-    if exl3_convert_mod is None:
+            if exl3_quant_mod is None:
+                raise
+            lin_mod = None
+    moe_aff_mod: Any = exl3_moe_aff_mod
+    if moe_aff_mod is None:
         try:
-            from exllamav3.conversion import convert_model as exl3_convert_mod
+            from exllamav3.conversion import moe_affinity as _exl3_aff
+
+            moe_aff_mod = _exl3_aff
         except ModuleNotFoundError:
-            exl3_convert_mod = None
+            moe_aff_mod = None
+    conv_mod: Any = exl3_convert_mod
+    if conv_mod is None:
+        try:
+            from exllamav3.conversion import convert_model as _exl3_conv
+
+            conv_mod = _exl3_conv
+        except ModuleNotFoundError:
+            conv_mod = None
 
     if strict:
         require_symbols(
-            exl3_quant_mod,
+            q_mod,
             "exl3_quant_mod",
             ("regularize", "refit_scales"),
             disable_env=DISABLE_PTQ_HOOKS_ENV,
@@ -173,8 +261,8 @@ def install_ptq_hooks(
             saved.append((obj, attr, getattr(obj, attr)))
             setattr(obj, attr, new_fn)
 
-    if enable_slab_out_scales and hasattr(exl3_quant_mod, "sensitivity_out_scales"):
-        orig_sens = exl3_quant_mod.sensitivity_out_scales
+    if enable_slab_out_scales and q_mod is not None and hasattr(q_mod, "sensitivity_out_scales"):
+        orig_sens = q_mod.sensitivity_out_scales
 
         def _pl_sensitivity_out_scales(
             out_channel_scales: torch.Tensor, out_sensitivity: torch.Tensor
@@ -185,10 +273,10 @@ def install_ptq_hooks(
             stats["slab_out_scales_calls"] += 1
             return clamp_slab_scales(res, slab_size=128)
 
-        _patch(exl3_quant_mod, "sensitivity_out_scales", _pl_sensitivity_out_scales)
+        _patch(q_mod, "sensitivity_out_scales", _pl_sensitivity_out_scales)
 
-    if enable_salience_suh and hasattr(exl3_quant_mod, "regularize"):
-        orig_reg = exl3_quant_mod.regularize
+    if enable_salience_suh and q_mod is not None and hasattr(q_mod, "regularize"):
+        orig_reg = q_mod.regularize
 
         def _pl_regularize(
             weight: torch.Tensor,
@@ -213,9 +301,13 @@ def install_ptq_hooks(
             ):
                 hd = H_diag.reshape(-1)
                 if hd.numel() == weight.shape[0]:
-                    u_opt = compute_vo_equivalence_transform(weight, hd)
-                    if u_opt is not None:
-                        su_in = (su.to(torch.float32) * u_opt.to(su.device, torch.float32).reshape(su.shape)).to(su.dtype)
+                    sigma = torch.sqrt(
+                        (weight.detach().to(torch.float64) ** 2).mean(dim=-1).clamp(min=1e-12)
+                    )
+                    u_opt, best_gamma = compute_salience_suh(weight, hd, slab_size=128)
+                    if best_gamma > 0.0:
+                        ratio = (u_opt.to(torch.float64) / sigma).to(su.dtype).reshape(su.shape)
+                        su_in = su * ratio
                         stats["salience_suh_calls"] += 1
             return orig_reg(
                 weight,
@@ -229,14 +321,15 @@ def install_ptq_hooks(
                 q_fallback=q_fallback,
             )
 
-        _patch(exl3_quant_mod, "regularize", _pl_regularize)
+        _patch(q_mod, "regularize", _pl_regularize)
 
     if (
         enable_quadratic_moe_h
-        and hasattr(exl3_linear_mod, "Linear")
-        and hasattr(exl3_linear_mod.Linear, "capture_H")
+        and lin_mod is not None
+        and hasattr(lin_mod, "Linear")
+        and hasattr(lin_mod.Linear, "capture_H")
     ):
-        orig_cap = exl3_linear_mod.Linear.capture_H
+        orig_cap = lin_mod.Linear.capture_H
 
         def _pl_capture_H(
             self: Any,
@@ -261,10 +354,10 @@ def install_ptq_hooks(
                 return orig_cap(self, x, patched_params, bad_rows_out)
             return orig_cap(self, x, params, bad_rows_out)
 
-        _patch(exl3_linear_mod.Linear, "capture_H", _pl_capture_H)
+        _patch(lin_mod.Linear, "capture_H", _pl_capture_H)
 
-    if hasattr(exl3_quant_mod, "prepare_H_out"):
-        orig_prep_hout = exl3_quant_mod.prepare_H_out
+    if q_mod is not None and hasattr(q_mod, "prepare_H_out"):
+        orig_prep_hout = q_mod.prepare_H_out
 
         def _pl_prepare_H_out(
             H_out: torch.Tensor,
@@ -281,10 +374,10 @@ def install_ptq_hooks(
             _ENCODE_TLS.H_out = H_out
             return orig_prep_hout(H_out, sv, qa, verbose, device)
 
-        _patch(exl3_quant_mod, "prepare_H_out", _pl_prepare_H_out)
+        _patch(q_mod, "prepare_H_out", _pl_prepare_H_out)
 
-    if hasattr(exl3_quant_mod, "prepare_H_out_batch"):
-        orig_prep_hout_batch = exl3_quant_mod.prepare_H_out_batch
+    if q_mod is not None and hasattr(q_mod, "prepare_H_out_batch"):
+        orig_prep_hout_batch = q_mod.prepare_H_out_batch
 
         def _pl_prepare_H_out_batch(
             H_out_list: list[torch.Tensor],
@@ -308,10 +401,14 @@ def install_ptq_hooks(
                 H_out_list, sv_list, patched_qas, device, shared_H_out=shared_H_out
             )
 
-        _patch(exl3_quant_mod, "prepare_H_out_batch", _pl_prepare_H_out_batch)
+        _patch(q_mod, "prepare_H_out_batch", _pl_prepare_H_out_batch)
 
-    if enable_fp16_gauge_balance and hasattr(exl3_quant_mod, "refit_scales"):
-        orig_refit = exl3_quant_mod.refit_scales
+    if (
+        (enable_two_sided_refit or enable_fp16_gauge_balance)
+        and q_mod is not None
+        and hasattr(q_mod, "refit_scales")
+    ):
+        orig_refit = q_mod.refit_scales
 
         def _pl_refit_scales(
             weight: torch.Tensor,
@@ -322,11 +419,49 @@ def install_ptq_hooks(
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            x_max = getattr(tls, "x_max_abs", None) or getattr(_ENCODE_TLS, "x_max_abs", None)
+            ho = getattr(tls, "H_out", None)
+            if ho is None:
+                ho = getattr(tls, "out_hessian_diag", None)
+            x_max = getattr(tls, "x_max_abs", None)
+            if x_max is None:
+                x_max = getattr(_ENCODE_TLS, "x_max_abs", None)
+            tls.H_out = None
+            tls.out_hessian_diag = None
             tls.x_max_abs = None
+            if (
+                enable_two_sided_refit
+                and isinstance(ho, torch.Tensor)
+                and ho.ndim == 2
+                and ho.shape[0] == weight.shape[1]
+            ):
+                ho_dev = ho.to(device=weight.device, dtype=weight.dtype)
+                r_f, c_f = refit_scales_2hess_als(weight, weight_q, H, ho_dev)
+                wq_new = weight_q * r_f.view(-1, 1) * c_f.view(1, -1)
+                su_f = su.reshape(-1) * r_f.reshape(-1)
+                sv_f = sv.reshape(-1) * c_f.reshape(-1)
+                if enable_fp16_gauge_balance:
+                    su_f, sv_f = _balance_gauge(su_f, sv_f)
+                    su_f = _clamp_su_overflow(su_f, x_max)
+                    stats["fp16_gauge_balance_calls"] += 1
+                stats["two_sided_refit_calls"] += 1
+                den_e = max(
+                    float(((H @ weight) * (weight @ ho_dev)).sum().item()),
+                    1e-30,
+                )
+                e_b = (
+                    float(((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item())
+                    / den_e
+                )
+                e_a = (
+                    float(((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item())
+                    / den_e
+                )
+                return wq_new, su_f.view(su.shape), sv_f.view(sv.shape), e_b, e_a
+
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
             if (
-                getattr(orig_refit, "__name__", "") != "_wrapped_refit_scales"
+                enable_fp16_gauge_balance
+                and getattr(orig_refit, "__name__", "") != "_wrapped_refit_scales"
                 and isinstance(res, tuple)
                 and len(res) >= 3
             ):
@@ -337,24 +472,25 @@ def install_ptq_hooks(
                 return (wq_r, su_b.view(su_r.shape), sv_b.view(sv_r.shape), *res[3:])
             return res
 
-        _patch(exl3_quant_mod, "refit_scales", _pl_refit_scales)
+        _patch(q_mod, "refit_scales", _pl_refit_scales)
 
     if (
         enable_ungated_moe_affinity
-        and exl3_moe_aff_mod is not None
-        and hasattr(exl3_moe_aff_mod, "quantize_gate_up")
+        and moe_aff_mod is not None
+        and hasattr(moe_aff_mod, "quantize_gate_up")
     ):
-        pl_gate_up = build_ungated_moe_affinity_hook(exl3_quant_mod, exl3_moe_aff_mod, stats)
-        _patch(exl3_moe_aff_mod, "quantize_gate_up", pl_gate_up)
-        if exl3_convert_mod is not None and hasattr(exl3_convert_mod, "quantize_affinity_gate_up"):
-            _patch(exl3_convert_mod, "quantize_affinity_gate_up", pl_gate_up)
+        pl_gate_up = build_ungated_moe_affinity_hook(
+            q_mod,
+            moe_aff_mod,
+            stats,
+            eb_shared_fast_fn=moe_eb_shared_hessian_fast,
+        )
+        _patch(moe_aff_mod, "quantize_gate_up", pl_gate_up)
+        if conv_mod is not None and hasattr(conv_mod, "quantize_affinity_gate_up"):
+            _patch(conv_mod, "quantize_affinity_gate_up", pl_gate_up)
 
-    if (
-        enable_moe_down_lw_qis
-        and exl3_convert_mod is not None
-        and hasattr(exl3_convert_mod, "get_H_data")
-    ):
-        orig_get_h_data = exl3_convert_mod.get_H_data
+    if enable_moe_down_lw_qis and conv_mod is not None and hasattr(conv_mod, "get_H_data"):
+        orig_get_h_data = conv_mod.get_H_data
         stats["moe_down_lw_qis_applied"] = 0
         stats["moe_down_lw_qis_skipped_hot"] = 0
 
@@ -396,7 +532,10 @@ def install_ptq_hooks(
                 pass
             return hd, hout
 
-        _patch(exl3_convert_mod, "get_H_data", _pl_get_h_data_lw)
+        _patch(conv_mod, "get_H_data", _pl_get_h_data_lw)
+
+    if enable_hot_first and hasattr(q_mod, "block_ldl") and hasattr(q_mod, "ldlq"):
+        stats["hot_first_calls"] = 0
 
     try:
         yield stats

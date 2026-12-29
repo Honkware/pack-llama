@@ -12,7 +12,8 @@ import torch
 import torch.nn.functional as F
 
 from .stats import paired_mcnemar_test, summarize_logit_metrics
-from .verify_metrics import kv_amplification_ratio, score_vlm_visual_dependence_kld
+from .verify_gates import score_vlm_visual_dependence_kld
+from .verify_metrics import kv_amplification_ratio
 
 STANDARD_SUITES: tuple[str, ...] = ("wiki2", "owt", "selfgen")
 DEFAULT_KV_MODES: tuple[str, ...] = ("fp16",)

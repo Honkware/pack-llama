@@ -12,25 +12,25 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import pack_llama.core.sym_ops as f2s_sym
 import pack_llama.encode as encode_mod
-import pack_llama.fast_2sided as f2s
-import pack_llama.moe_batch as moe_batch
-from pack_llama.encode.hooks import Exl3HookConfig, _try_kron_refit_single
+import pack_llama.exl3_adapter.patches_2sided as f2s_hooks
+import pack_llama.exl3_adapter.patches_moe as moe_batch
+import pack_llama.ldlq.state_pool as f2s_pool
+from pack_llama.core.sym_ops import unpack_sym_fast
 from pack_llama.encode.kron import (
     _kronecker_loss,
     refit_scales_kronecker_batch_fp16,
     refit_scales_kronecker_fp16,
 )
-from pack_llama.fast_2sided import (
-    _ldlq_2hess_2d_push,
-    _PinnedStateSlabPool,
-    _should_keep_state_on_gpu,
+from pack_llama.exl3_adapter.patches_2sided import (
     install_fast_2sided_hooks,
-    ldlq_2hess_jagged,
     remove_fast_2sided_hooks,
-    ribbon_ldlq_2hess,
-    unpack_sym_fast,
 )
+from pack_llama.exl3_adapter.patches_encode import Exl3HookConfig, _try_kron_refit_single
+from pack_llama.ldlq.push_2d import _ldlq_2hess_2d_push, ldlq_2hess_jagged
+from pack_llama.ldlq.ribbon_2s import ribbon_ldlq_2hess
+from pack_llama.ldlq.state_pool import _PinnedStateSlabPool, _should_keep_state_on_gpu
 
 
 def _make_block_ldl(n: int, seed: int) -> torch.Tensor:
@@ -171,9 +171,6 @@ def _brute_force_refit_fp16_loss(
     return best_su, best_sv, init_loss, best_loss
 
 
-# --- A1 ---
-
-
 def test_a1_encode_reexports_resolver() -> None:
     assert hasattr(encode_mod, "_resolve_exl3_convert_module")
     assert "_resolve_exl3_convert_module" in encode_mod.__all__
@@ -221,8 +218,15 @@ def test_a1_orchestrator_disable_guard_and_warning(
         parser=_FakeParser(),
         prepare=lambda parsed: ({}, {}, True, ""),
         main=lambda args, state: None,
+        group_quant_linears=lambda *a, **k: None,
     )
-    fake_quant = SimpleNamespace(ldlq_2hess=lambda *a, **k: None)
+    fake_quant = SimpleNamespace(
+        ldlq_2hess=lambda *a, **k: None,
+        prepare_H_out=lambda *a, **k: None,
+        regularize=lambda *a, **k: None,
+        refit_scales=lambda *a, **k: None,
+        get_temp_buffers_frac=lambda *a, **k: 1.0,
+    )
 
     fake_f2s = SimpleNamespace(
         install_fast_2sided_hooks=lambda *a, **k: (installed.append("fast_2sided"), {})[1],
@@ -245,9 +249,22 @@ def test_a1_orchestrator_disable_guard_and_warning(
         return None
 
     with (
-        patch.object(orchestrator, "_optional_import", side_effect=_opt_imp),
+        patch.object(orchestrator, "resolve_exl3_convert_module", return_value=fake_quant),
+        patch(
+            "pack_llama.exl3_adapter.install_fast_2sided_hooks",
+            side_effect=fake_f2s.install_fast_2sided_hooks,
+        ),
+        patch(
+            "pack_llama.exl3_adapter.remove_fast_2sided_hooks",
+            side_effect=fake_f2s.remove_fast_2sided_hooks,
+        ),
+        patch("pack_llama.exl3_adapter.install_exl3_hooks", return_value={}),
+        patch("pack_llama.exl3_adapter.remove_exl3_hooks"),
+        patch("pack_llama.exl3_adapter.install_block_vo_hooks", return_value={"stats": {}}),
+        patch("pack_llama.exl3_adapter.remove_block_vo_hooks"),
+        patch("pack_llama.exl3_adapter.install_moe_batch_hooks", return_value=nullcontext({})),
+        patch("pack_llama.exl3_adapter.install_ptq_hooks", return_value=nullcontext({})),
         patch.object(orchestrator, "build_convert_argv", return_value=[]),
-        patch.object(orchestrator, "install_pack_llama_hooks", return_value=nullcontext({})),
         patch.object(orchestrator, "assert_export_contract"),
     ):
         monkeypatch.setenv("PACK_LLAMA_DISABLE_FAST_2SIDED", "1")
@@ -267,21 +284,10 @@ def test_a1_orchestrator_disable_guard_and_warning(
         assert "fast_2sided" in installed
 
     # Warning emitted when resolved_quant_mod is None for real exllamav3 convert_mod.
-    def _opt_imp_none(name: str):
-        if name == "encode":
-            return SimpleNamespace()
-        if name == "fast_2sided":
-            return fake_f2s
-        return None
-
     with (
-        patch.object(orchestrator, "_optional_import", side_effect=_opt_imp_none),
-        patch(
-            "pack_llama.encode.hooks._resolve_exl3_convert_module",
-            side_effect=ModuleNotFoundError("no exl3"),
-        ),
+        patch.object(orchestrator, "resolve_exl3_convert_module", return_value=None),
+        patch("pack_llama.exl3_adapter.install_ptq_hooks", return_value=nullcontext({})),
         patch.object(orchestrator, "build_convert_argv", return_value=[]),
-        patch.object(orchestrator, "install_pack_llama_hooks", return_value=nullcontext({})),
         patch.object(orchestrator, "assert_export_contract"),
     ):
         capsys.readouterr()
@@ -293,9 +299,6 @@ def test_a1_orchestrator_disable_guard_and_warning(
         err = capsys.readouterr().err
         assert "WARNING" in err
         assert "fast_2sided" in err
-
-
-# --- A2 ---
 
 
 @pytest.mark.parametrize("hout_mode", ["none", "diag", "full"])
@@ -392,9 +395,6 @@ def test_a2_try_kron_refit_single_skips_q_new_when_disabled() -> None:
     assert isinstance(res_with_q[0], torch.Tensor)
     assert torch.equal(res_no_q[1], res_with_q[1])
     assert torch.equal(res_no_q[2], res_with_q[2])
-
-
-# --- A3 ---
 
 
 @pytest.mark.parametrize(
@@ -545,7 +545,7 @@ def test_a3_unpack_sym_and_sigma_reg_out_floor_alignment() -> None:
     packed = s[torch.ones((n, n), dtype=torch.bool).triu_()].contiguous()
     out_cpu = unpack_sym_fast(packed, n, torch.device("cpu"))
     assert torch.equal(out_cpu, s)
-    if torch.cuda.is_available() and f2s._HAS_TRITON:
+    if torch.cuda.is_available() and f2s_sym._HAS_TRITON:
         out_gpu = unpack_sym_fast(packed, n, torch.device("cuda:0")).cpu()
         assert torch.equal(out_gpu, s)
 
@@ -587,9 +587,6 @@ def test_a3_unpack_sym_and_sigma_reg_out_floor_alignment() -> None:
         remove_fast_2sided_hooks(handle)
 
 
-# --- A4 ---
-
-
 def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -599,27 +596,27 @@ def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
     # Safe default: GPU-resident state is OFF unless explicitly opted in.
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(f2s, "_cuda_free_bytes", return_value=80 * (1 << 30)),
+        patch.object(f2s_pool, "_cuda_free_bytes", return_value=80 * (1 << 30)),
     ):
         assert _should_keep_state_on_gpu(state_13g, "cuda:0") is False
 
     monkeypatch.setenv("PACK_LLAMA_ENABLE_GPU_STATE", "1")
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(f2s, "_cuda_free_bytes", return_value=60 * (1 << 30)),
+        patch.object(f2s_pool, "_cuda_free_bytes", return_value=60 * (1 << 30)),
     ):
         assert _should_keep_state_on_gpu(state_13g, "cuda:0") is True
 
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(f2s, "_cuda_free_bytes", return_value=30 * (1 << 30)),
+        patch.object(f2s_pool, "_cuda_free_bytes", return_value=30 * (1 << 30)),
     ):
         assert _should_keep_state_on_gpu(state_13g, "cuda:0") is False
 
     monkeypatch.setenv("PACK_LLAMA_NO_GPU_STATE", "1")
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(f2s, "_cuda_free_bytes", return_value=80 * (1 << 30)),
+        patch.object(f2s_pool, "_cuda_free_bytes", return_value=80 * (1 << 30)),
     ):
         assert _should_keep_state_on_gpu(state_13g, "cuda:0") is False
 
@@ -654,7 +651,7 @@ def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
         monkeypatch.delenv("PACK_LLAMA_NO_GPU_STATE", raising=False)
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(f2s, "_cuda_free_bytes", return_value=40 * (1 << 30)),
+            patch.object(f2s_pool, "_cuda_free_bytes", return_value=40 * (1 << 30)),
         ):
             cmod.clear_temp_buffers()
         assert cleared["n"] == 0
@@ -663,7 +660,7 @@ def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
         # Low VRAM -> clear executes.
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(f2s, "_cuda_free_bytes", return_value=10 * (1 << 30)),
+            patch.object(f2s_pool, "_cuda_free_bytes", return_value=10 * (1 << 30)),
         ):
             cmod.clear_temp_buffers()
         assert cleared["n"] == 1
@@ -717,9 +714,6 @@ def test_a4_preapply_had_hooks_and_restore() -> None:
     assert qmod.preapply_had_r_ is _orig_pre_r
     assert qmod.blockwise_preapply_had_l_ is _orig_bw_l
     assert qmod.blockwise_preapply_had_r_ is _orig_bw_r
-
-
-# --- A5 ---
 
 
 def test_a5_adaptive_frac_wave_a100_and_h100() -> None:
@@ -796,7 +790,6 @@ def test_reg_high1_fp16_weight_with_float32_quant_w_buf(
 
 def test_reg_high2_store_state_cumulative_bytes_and_oom_fallback() -> None:
     """HIGH #2 & LOW #9: store_state tracks cumulative GPU bytes and falls back cleanly on OOM."""
-    import pack_llama.fast_2sided as f2s
 
     qmod = SimpleNamespace()
     cmod = SimpleNamespace(
@@ -844,7 +837,7 @@ def test_reg_high2_store_state_cumulative_bytes_and_oom_fallback() -> None:
             def copy_(self, src: Any) -> None:
                 self._data.copy_(src._data if isinstance(src, _FakeCudaTensor) else src)
 
-        orig_copy_to_cpu = f2s._PinnedStateSlabPool.copy_to_cpu
+        orig_copy_to_cpu = f2s_pool._PinnedStateSlabPool.copy_to_cpu
 
         def _fake_copy_to_cpu(self: Any, rs_in: Any, slot_key: int | None = None) -> torch.Tensor:
             raw = rs_in._data if isinstance(rs_in, _FakeCudaTensor) else rs_in
@@ -862,8 +855,8 @@ def test_reg_high2_store_state_cumulative_bytes_and_oom_fallback() -> None:
                 return _OkCudaTensor(self._data.clone())
 
         with (
-            patch.object(f2s, "_should_keep_state_on_gpu", side_effect=_fake_should_keep),
-            patch.object(f2s._PinnedStateSlabPool, "copy_to_cpu", _fake_copy_to_cpu),
+            patch.object(f2s_hooks, "_should_keep_state_on_gpu", side_effect=_fake_should_keep),
+            patch.object(f2s_pool._PinnedStateSlabPool, "copy_to_cpu", _fake_copy_to_cpu),
         ):
             ok1 = _OkCudaTensor(torch.arange(16, dtype=torch.float32))
             ok2 = _OkCudaTensor(torch.arange(16, dtype=torch.float32))

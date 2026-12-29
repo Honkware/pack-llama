@@ -70,9 +70,7 @@ class PolishEngine:
     ) -> dict[str, Any]:
         """Run trunk polish preferring HF AutoModel submodule surgery before trait-composed fallback."""
         ref_path = Path(ref_dir)
-        use_trait_fallback = (
-            not self.prefer_hf_surgery and is_trait_trunk_architecture(ref_path)
-        )
+        use_trait_fallback = not self.prefer_hf_surgery and is_trait_trunk_architecture(ref_path)
         if not use_trait_fallback:
             res = run_exl3_torch_polish(
                 out_dir,

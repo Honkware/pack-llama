@@ -117,19 +117,19 @@ def run_exl3_torch_polish(
     import sys
     from pathlib import Path
 
-    from ..contract import patch_tensors_in_place_batched
-    from .blocks import is_qwen4_architecture, run_qwen4_exl3_polish
+    from ..core.contract import patch_tensors_in_place_batched
+    from .blocks import is_trait_trunk_architecture, run_trait_trunk_polish
 
     root = Path(out_dir)
     ref_path = Path(ref_dir)
-    if is_qwen4_architecture(root) or is_qwen4_architecture(ref_path):
+    if is_trait_trunk_architecture(root) or is_trait_trunk_architecture(ref_path):
         eff_q4_slice = (
             int(slice_cols)
             if slice_cols is not None
             else int(recommend_stage5_tuning()["slice_cols"])
         )
         q4_max_steps = 48 if str(mode).lower() == "deep" else 24
-        return run_qwen4_exl3_polish(
+        return run_trait_trunk_polish(
             root,
             ref_path,
             bits=bits,
@@ -269,7 +269,6 @@ def run_exl3_torch_polish(
     eff_softcap = _prep["eff_softcap"]
     teacher = _prep["teacher"]
     reused_quant_skeleton = _prep["reused_quant_skeleton"]
-    resolved_cache_path = _prep["resolved_cache_path"]
 
     trainable, used_compressed = apply_exl3_decoder_surgery(
         teacher=teacher,

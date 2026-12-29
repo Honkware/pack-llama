@@ -20,15 +20,15 @@ from ..allocate import (
     shrink_per_tensor_alpha,
     solve_joint_milp,
 )
-from ..contract import (
+from ..core.contract import (
     CODEBOOK_LOCK,
     min_cal_seqlen,
 )
-from ..geometry import classify_tensor_role
-from ..specs import (
+from ..core.geometry import classify_tensor_role
+from ..core.specs import (
     ModelTopology,
+    QuantJobConfig,
 )
-from .hooks import QuantJobConfig
 
 
 def _format_yaml_recipe(
@@ -620,7 +620,7 @@ def _resolve_effective_cal_rows(
     log_clamp: bool = True,
 ) -> int:
     """Clamp bundled standard_cal_data rows so cal_rows * cal_cols stays within corpus token budget."""
-    from ..calibrate import resolve_effective_cal_rows
+    from ..calibration import resolve_effective_cal_rows
 
     return resolve_effective_cal_rows(
         cal_rows, cal_cols, cal_data, max_tokens=max_tokens, log_clamp=log_clamp
@@ -795,7 +795,7 @@ def _load_auto_cal_rows(
     shuffle_seed: int | None = None,
 ) -> list[torch.Tensor]:
     """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus."""
-    from ..calibrate import load_auto_cal_rows
+    from ..calibration import load_auto_cal_rows
 
     return load_auto_cal_rows(
         in_dir,

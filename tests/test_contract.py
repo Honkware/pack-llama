@@ -9,7 +9,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.contract import (
+from pack_llama.core.contract import (
     GLIMMER_EOS_TOKEN_ID,
     METHOD_ID,
     allow_global_r1,
@@ -67,7 +67,7 @@ def _write_minimal_exl3_dir(
 
 
 def test_provenance_supports_pack_llama_v2_and_legacy_honkquant_v1(tmp_path: Path) -> None:
-    assert METHOD_ID == "pack_llama_v2"
+    assert METHOD_ID == "pack_llama_v3"
 
     # Default pack_llama_v2 write tag passes.
     _write_minimal_exl3_dir(
@@ -109,7 +109,7 @@ def test_patch_tensor_in_place_preserves_siblings_and_header_cache_base(tmp_path
 
 
 def test_patch_tensors_in_place_batched_preserves_siblings(tmp_path: Path) -> None:
-    from pack_llama.contract import patch_tensors_in_place_batched
+    from pack_llama.core.contract import patch_tensors_in_place_batched
 
     shard = tmp_path / "batched.safetensors"
     orig_a = torch.arange(32, dtype=torch.float16)
@@ -366,7 +366,7 @@ def test_nemochonk_and_qwen4_topology_and_qsa_k8_moe_contract_guards(tmp_path: P
 
 
 def test_contract_dflash_draft_topology_r1_guard_and_glimmer_assistant(tmp_path: Path) -> None:
-    from pack_llama.contract import allow_global_r1, inspect_model_topology
+    from pack_llama.core.contract import allow_global_r1, inspect_model_topology
 
     for arch, exp_ver in (
         ("DFlashDraftModel", 1),
@@ -452,9 +452,9 @@ def test_read_safetensors_header_cap_and_polish_auto_policy(tmp_path: Path) -> N
 
     import pytest
 
-    from pack_llama.contract import read_safetensors_header
-    from pack_llama.specs import resolve_polish_auto_action
-    from pack_llama.traits import MAX_SAFETENSORS_HEADER_BYTES
+    from pack_llama.core.contract import read_safetensors_header
+    from pack_llama.core.specs import resolve_polish_auto_action
+    from pack_llama.core.traits import MAX_SAFETENSORS_HEADER_BYTES
 
     bad = tmp_path / "oversized.safetensors"
     bad.write_bytes(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 1))
@@ -486,7 +486,7 @@ def test_read_safetensors_header_cap_and_polish_auto_policy(tmp_path: Path) -> N
 
 
 def test_stamp_provenance_schema_v2(tmp_path: Path) -> None:
-    from pack_llama.contract import stamp_provenance
+    from pack_llama.core.contract import stamp_provenance
 
     cfg_a = {"b": 2, "a": 1}
     cfg_b = {"a": 1, "b": 2}
@@ -518,8 +518,8 @@ def test_stamp_provenance_schema_v2(tmp_path: Path) -> None:
 def test_hot_patch_mtp_tensors_strips_multiple_shards_rebuilds_index_and_rolls_back(
     tmp_path: Path,
 ) -> None:
-    from pack_llama.contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
-    from pack_llama.traits import read_safetensors_header
+    from pack_llama.core.contract import hot_patch_mtp_tensors, rollback_mtp_hot_patch
+    from pack_llama.core.traits import read_safetensors_header
 
     qdir = tmp_path / "quant"
     qdir.mkdir()
@@ -624,7 +624,7 @@ def test_hot_patch_mtp_tensors_strips_multiple_shards_rebuilds_index_and_rolls_b
 
 
 def test_hot_patch_mtp_tensors_rejects_non_mtp_collision(tmp_path: Path) -> None:
-    from pack_llama.contract import hot_patch_mtp_tensors
+    from pack_llama.core.contract import hot_patch_mtp_tensors
 
     qdir = _write_minimal_exl3_dir(tmp_path)
     with pytest.raises(ValueError, match="collide with non-MTP"):

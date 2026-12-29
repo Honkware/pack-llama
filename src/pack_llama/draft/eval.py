@@ -17,20 +17,20 @@ from ..core.contract import (
     assert_export_contract,
     inspect_model_topology,
 )
-from .dfly import (
-    _hess_dir_has_hout_diag,
-    _load_hess_meta,
-    capture_draft_hessians_prefill,
-)
+from .heads.dflash import run_draft_dpal_e2e_polish
 from .heads.dflash_opt import (
     compute_survival_weighted_token_weights,
     recommend_hreg,
 )
-from .polish import (
+from .heads.dflash_ridge import (
     build_or_load_target_cache,
-    run_draft_dpal_e2e_polish,
     run_draft_weighted_ridge_polish,
 )
+from .heads.dfly import (
+    _hess_dir_has_hout_diag,
+    _load_hess_meta,
+)
+from .heads.dfly_capture import capture_draft_hessians_prefill
 from .recipe import (
     DRAFT_EVAL_SUITE_50,
     DRAFT_PROMPT_SUITE,

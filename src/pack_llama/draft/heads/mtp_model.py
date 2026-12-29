@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 
 @dataclass(frozen=True)
-class Qwen4ExpMTPConfig:
+class EmbeddedMTPConfig:
     """Configuration for the Qwen4Exp single-block hyper-connection MTP draft head."""
 
     hidden_size: int = 2048
@@ -39,8 +39,8 @@ class Qwen4ExpMTPConfig:
     max_position_embeddings: int = 4096
 
     @classmethod
-    def from_model_config(cls, config_source: Path | str | dict[str, Any]) -> Qwen4ExpMTPConfig:
-        """Build Qwen4ExpMTPConfig from a HF config dict, config.json path, or model directory."""
+    def from_model_config(cls, config_source: Path | str | dict[str, Any]) -> EmbeddedMTPConfig:
+        """Build EmbeddedMTPConfig from a HF config dict, config.json path, or model directory."""
         if isinstance(config_source, dict):
             raw = config_source
         else:
@@ -159,7 +159,7 @@ def _build_rope_cos_sin(
     return emb.cos().unsqueeze(2), emb.sin().unsqueeze(2)
 
 
-class Qwen4GatedResidual(nn.Module):
+class MTPGatedResidual(nn.Module):
     """Differentiable reference matching exllamav3 GatedResidual._mix_ref."""
 
     def __init__(
@@ -220,10 +220,10 @@ class Qwen4GatedResidual(nn.Module):
         return mixed
 
 
-class Qwen4FrozenIndexer(nn.Module):
+class MTPFrozenIndexer(nn.Module):
     """Frozen placeholder holding QSA indexer weights for lossless checkpoint round-trip."""
 
-    def __init__(self, cfg: Qwen4ExpMTPConfig) -> None:
+    def __init__(self, cfg: EmbeddedMTPConfig) -> None:
         super().__init__()
         out_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim
         self.index_qk_proj = nn.Linear(cfg.hidden_size, out_dim, bias=False)
@@ -235,10 +235,10 @@ class Qwen4FrozenIndexer(nn.Module):
             p.requires_grad_(False)
 
 
-class Qwen4QSAAttention(nn.Module):
+class MTPQSAAttention(nn.Module):
     """Dense causal GQA attention with interleaved Q/G, QK RMSNorm (1+w), and partial NeoX RoPE."""
 
-    def __init__(self, cfg: Qwen4ExpMTPConfig) -> None:
+    def __init__(self, cfg: EmbeddedMTPConfig) -> None:
         super().__init__()
         self.hidden_size = cfg.hidden_size
         self.num_q_heads = cfg.num_attention_heads
@@ -260,7 +260,7 @@ class Qwen4QSAAttention(nn.Module):
         self.k_norm.weight = nn.Parameter(torch.zeros(self.head_dim))
 
         # Frozen at init weights; dense causal SDPA is exact for S <= 2051.
-        self.indexer = Qwen4FrozenIndexer(cfg)
+        self.indexer = MTPFrozenIndexer(cfg)
 
     def forward(
         self,
@@ -270,7 +270,7 @@ class Qwen4QSAAttention(nn.Module):
         bsz, seq_len, _ = x.shape
         if seq_len > 2051:
             raise ValueError(
-                f"Qwen4QSAAttention dense causal fallback supports seq_len <= 2051, got {seq_len}"
+                f"MTPQSAAttention dense causal fallback supports seq_len <= 2051, got {seq_len}"
             )
 
         qg = self.q_proj(x)
@@ -315,7 +315,7 @@ class Qwen4QSAAttention(nn.Module):
         return self.o_proj(o_gated).float()
 
 
-class Qwen4SharedMLP(nn.Module):
+class MTPSharedMLP(nn.Module):
     """Dense SwiGLU shared expert."""
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
@@ -329,10 +329,10 @@ class Qwen4SharedMLP(nn.Module):
         return self.down_proj(act.to(self.down_proj.weight.dtype)).float()
 
 
-class Qwen4BlockSparseMLP(nn.Module):
+class MTPBlockSparseMLP(nn.Module):
     """FP32 router softmax -> top-k renormalized routed SwiGLU + sigmoid-gated shared MLP."""
 
-    def __init__(self, cfg: Qwen4ExpMTPConfig) -> None:
+    def __init__(self, cfg: EmbeddedMTPConfig) -> None:
         super().__init__()
         self.hidden_size = cfg.hidden_size
         self.moe_interm = cfg.moe_intermediate_size
@@ -341,7 +341,7 @@ class Qwen4BlockSparseMLP(nn.Module):
 
         self.gate = nn.Linear(cfg.hidden_size, self.num_experts, bias=False)
         self.shared_expert_gate = nn.Linear(cfg.hidden_size, 1, bias=False)
-        self.shared_expert = Qwen4SharedMLP(cfg.hidden_size, cfg.shared_expert_intermediate_size)
+        self.shared_expert = MTPSharedMLP(cfg.hidden_size, cfg.shared_expert_intermediate_size)
 
         # Stacked expert weights for efficient differentiable dispatch.
         self.expert_gate_weight = nn.Parameter(
@@ -456,19 +456,19 @@ class Qwen4BlockSparseMLP(nn.Module):
         return out.view(bsz, seq_len, dim)
 
 
-class Qwen4ExpMTPBlock(nn.Module):
+class EmbeddedMTPBlock(nn.Module):
     """Single Qwen4Exp decoder block with GatedResidual sites, QSA attention, and MoE."""
 
-    def __init__(self, cfg: Qwen4ExpMTPConfig) -> None:
+    def __init__(self, cfg: EmbeddedMTPConfig) -> None:
         super().__init__()
-        self.attn_hyper_connection = Qwen4GatedResidual(
+        self.attn_hyper_connection = MTPGatedResidual(
             cfg.hc_mult, cfg.hidden_size, cfg.hc_rank, cfg.rms_norm_eps, use_combine=True
         )
-        self.mlp_hyper_connection = Qwen4GatedResidual(
+        self.mlp_hyper_connection = MTPGatedResidual(
             cfg.hc_mult, cfg.hidden_size, cfg.hc_rank, cfg.rms_norm_eps, use_combine=True
         )
-        self.self_attn = Qwen4QSAAttention(cfg)
-        self.mlp = Qwen4BlockSparseMLP(cfg)
+        self.self_attn = MTPQSAAttention(cfg)
+        self.mlp = MTPBlockSparseMLP(cfg)
 
     def forward(
         self,
@@ -490,10 +490,10 @@ class Qwen4ExpMTPBlock(nn.Module):
         return streams
 
 
-class Qwen4ExpMTPModel(nn.Module):
+class EmbeddedMTPModel(nn.Module):
     """Differentiable Qwen4Exp MTP model supporting single-step and D=3 HSM rollout."""
 
-    def __init__(self, cfg: Qwen4ExpMTPConfig) -> None:
+    def __init__(self, cfg: EmbeddedMTPConfig) -> None:
         super().__init__()
         self.config = cfg
         flat_dim = cfg.hc_mult * cfg.hidden_size
@@ -505,8 +505,8 @@ class Qwen4ExpMTPModel(nn.Module):
         self.fc_hidden = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
         self.fc_embedding = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
 
-        self.layers = nn.ModuleList([Qwen4ExpMTPBlock(cfg)])
-        self.hyper_connection_mixer = Qwen4GatedResidual(
+        self.layers = nn.ModuleList([EmbeddedMTPBlock(cfg)])
+        self.hyper_connection_mixer = MTPGatedResidual(
             cfg.hc_mult, cfg.hidden_size, cfg.hc_rank, cfg.rms_norm_eps, use_combine=False
         )
 
@@ -791,12 +791,12 @@ class Qwen4ExpMTPModel(nn.Module):
 
 
 __all__ = [
-    "Qwen4BlockSparseMLP",
-    "Qwen4ExpMTPBlock",
-    "Qwen4ExpMTPConfig",
-    "Qwen4ExpMTPModel",
-    "Qwen4FrozenIndexer",
-    "Qwen4GatedResidual",
-    "Qwen4QSAAttention",
-    "Qwen4SharedMLP",
+    "MTPBlockSparseMLP",
+    "EmbeddedMTPBlock",
+    "EmbeddedMTPConfig",
+    "EmbeddedMTPModel",
+    "MTPFrozenIndexer",
+    "MTPGatedResidual",
+    "MTPQSAAttention",
+    "MTPSharedMLP",
 ]

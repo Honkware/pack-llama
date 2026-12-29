@@ -7,6 +7,7 @@ import json
 import math
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,21 +16,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ...core.contract import patch_tensors_in_place_batched
-from ..autograd import _HAS_EXLLAMAV3_EXT, _HAS_RECONSTRUCT_HAD_BATCH
+from ..autograd import _HAS_EXLLAMAV3_EXT
 from .hyper_residual import (
-    Qwen4DecoderBlock,
-    Qwen4DenseMLP,
-    Qwen4GatedResidual,
-    Qwen4PLELayer,
+    DenseSwiGLUMLP,
+    GatedResidualConnection,
+    PerLayerEmbeddingBlock,
+    TraitDecoderBlock,
     _FrozenCastLinear,
 )
-from .linear_attn import Qwen4GDNLayer
-from .moe import EXL3GroupedProjection, Qwen4GroupedMoEExperts, Qwen4MoEMLP
-from .sparse_attn import Qwen4QSAAttentionLayer, Qwen4QSAIndexerLite
+from .linear_attn import GatedDeltaNetLayer
+from .moe import _HAS_RECONSTRUCT_HAD_BATCH, EXL3GroupedProjection, GroupedMoEExperts, MoEMLPBlock
+from .sparse_attn import QuerySparseAttentionLayer, SparseIndexerLite
 
 
-class Qwen4PolishConfig:
-    """Parsed architecture parameters for Qwen4 / Qwen4Exp polish."""
+@dataclass
+class TraitTrunkConfig:
+    """Parsed architecture parameters for trait-composed trunk polish."""
 
     arch: str
     num_layers: int
@@ -79,7 +81,7 @@ class Qwen4PolishConfig:
         return int(self.indexer_budget) + max(0, int(self.indexer_compress_ratio) - 1)
 
 
-def is_qwen4_architecture(model_dir: Path | str) -> bool:
+def is_trait_trunk_architecture(model_dir: Path | str) -> bool:
     """Return True if model_dir/config.json describes a Qwen4* or Qwen4Exp* architecture."""
     cfg_path = Path(model_dir) / "config.json"
     if not cfg_path.is_file():
@@ -97,8 +99,8 @@ def is_qwen4_architecture(model_dir: Path | str) -> bool:
     return mtype in {"qwen4", "qwen4_moe", "qwen4_exp"}
 
 
-def parse_qwen4_config(cfg_raw: dict[str, Any]) -> Qwen4PolishConfig:
-    """Parse flat or nested text_config Qwen4 / Qwen4Exp config JSON into Qwen4PolishConfig."""
+def parse_trait_trunk_config(cfg_raw: dict[str, Any]) -> TraitTrunkConfig:
+    """Parse flat or nested text_config Qwen4 / Qwen4Exp config JSON into TraitTrunkConfig."""
     raw_sub = cfg_raw.get("text_config")
     sub: dict[str, Any] = raw_sub if isinstance(raw_sub, dict) else {}
 
@@ -147,7 +149,7 @@ def parse_qwen4_config(cfg_raw: dict[str, Any]) -> Qwen4PolishConfig:
     eos_raw = _get("eos_token_id", 151645)
     eos_token_id = int(eos_raw[0]) if isinstance(eos_raw, list) and eos_raw else int(eos_raw)
 
-    return Qwen4PolishConfig(
+    return TraitTrunkConfig(
         arch=arch,
         num_layers=num_layers,
         hidden_size=hidden_size,
@@ -463,7 +465,7 @@ def _collect_exl3_pre_head_hiddens(
 
 def _load_cpu_ple_embeddings(
     model_dir: Path,
-    cfg: Qwen4PolishConfig,
+    cfg: TraitTrunkConfig,
     *,
     device: torch.device | str | None = None,
 ) -> tuple[dict[int, Callable[[torch.Tensor], torch.Tensor]], Callable[[], None]]:
@@ -524,9 +526,9 @@ def _load_cpu_ple_embeddings(
     return ple_map, _cleanup
 
 
-def _build_qwen4_runner_from_shards(
+def _build_trait_runner_from_shards(
     root: Path,
-    cfg: Qwen4PolishConfig,
+    cfg: TraitTrunkConfig,
     shard_map: dict[str, str],
     primary_device: torch.device,
     *,
@@ -538,7 +540,7 @@ def _build_qwen4_runner_from_shards(
 ) -> tuple[
     nn.Embedding,
     nn.ModuleList,
-    Qwen4GatedResidual,
+    GatedResidualConnection,
     torch.Tensor,
     list[tuple[str, nn.Parameter, Callable[[], torch.Tensor], torch.dtype, bool, str]],
     list[torch.device],
@@ -645,7 +647,7 @@ def _build_qwen4_runner_from_shards(
     for li in range(cfg.num_layers):
         l_dev = layer_devs[li]
         l_key = f"{prefix}.layers.{li}"
-        ple_mod: Qwen4PLELayer | None = None
+        ple_mod: PerLayerEmbeddingBlock | None = None
         if (li + 1) in cfg.ple_layer_ids:
             pk = f"{l_key}.ple"
             nk_w = _get_tensor(f"{pk}.norm_key.weight")
@@ -655,7 +657,7 @@ def _build_qwen4_runner_from_shards(
             if cw is None:
                 cw = _get_tensor(f"{pk}.short_conv.weight")
             if nk_w is not None and nq_w is not None and nc_w is not None and cw is not None:
-                ple_mod = Qwen4PLELayer(
+                ple_mod = PerLayerEmbeddingBlock(
                     hc_mult=cfg.hc_mult,
                     hidden_size=cfg.hidden_size,
                     rms_eps=cfg.rms_norm_eps,
@@ -691,14 +693,14 @@ def _build_qwen4_runner_from_shards(
 
         def _make_hc(
             site_key: str, use_combine: bool = True, _d: torch.device = l_dev
-        ) -> Qwen4GatedResidual:
+        ) -> GatedResidualConnection:
             nw = _get_tensor(f"{site_key}.hc_norm.weight")
             dw = _get_tensor(f"{site_key}.input_mix_weight_down.weight")
             uw = _get_tensor(f"{site_key}.input_mix_weight_up.weight")
             iw = _get_tensor(f"{site_key}.block_inject_weight.weight") if use_combine else None
             if nw is None or dw is None or uw is None:
                 raise KeyError(f"Missing GatedResidual tensors under {site_key}")
-            hc = Qwen4GatedResidual(
+            hc = GatedResidualConnection(
                 hc_mult=cfg.hc_mult,
                 hidden_size=cfg.hidden_size,
                 rms_eps=cfg.rms_norm_eps,
@@ -732,7 +734,7 @@ def _build_qwen4_runner_from_shards(
             nw_t = _get_tensor(f"{ak}.norm.weight")
             if cw_t is None or al_t is None or db_t is None or nw_t is None:
                 raise KeyError(f"Missing GDN tensors under {ak}")
-            attn_mod: nn.Module = Qwen4GDNLayer(
+            attn_mod: nn.Module = GatedDeltaNetLayer(
                 num_k_heads=cfg.linear_num_key_heads,
                 num_v_heads=cfg.linear_num_value_heads,
                 k_head_dim=cfg.linear_key_head_dim,
@@ -750,7 +752,7 @@ def _build_qwen4_runner_from_shards(
                 norm_w=nw_t.to(l_dev),
                 gate_activation=cfg.output_gate_type,
             ).to(l_dev)
-            assert isinstance(attn_mod, Qwen4GDNLayer)
+            assert isinstance(attn_mod, GatedDeltaNetLayer)
             trainable.append(
                 (
                     f"{ak}.norm.weight",
@@ -767,13 +769,13 @@ def _build_qwen4_runner_from_shards(
             kn_t = _get_tensor(f"{ak}.k_norm.weight")
             if qn_t is None or kn_t is None:
                 raise KeyError(f"Missing QSA attention norm tensors under {ak}")
-            indexer: Qwen4QSAIndexerLite | None = None
+            indexer: SparseIndexerLite | None = None
             idx_k = f"{ak}.indexer"
             iqn_t = _get_tensor(f"{idx_k}.q_layernorm.weight")
             ikn_t = _get_tensor(f"{idx_k}.k_layernorm.weight")
             if iqn_t is not None and ikn_t is not None:
                 idx_proj = _wrap_linear(f"{idx_k}.index_qk_proj", l_dev, group_tag="dense")
-                indexer = Qwen4QSAIndexerLite(
+                indexer = SparseIndexerLite(
                     n_heads=cfg.indexer_n_heads,
                     head_dim=cfg.indexer_head_dim,
                     token_budget=cfg.indexer_budget,
@@ -783,7 +785,7 @@ def _build_qwen4_runner_from_shards(
                     q_norm_w=iqn_t.to(l_dev),
                     k_norm_w=ikn_t.to(l_dev),
                 ).to(l_dev)
-            attn_mod = Qwen4QSAAttentionLayer(
+            attn_mod = QuerySparseAttentionLayer(
                 num_q_heads=cfg.num_q_heads,
                 num_kv_heads=cfg.num_kv_heads,
                 head_dim=cfg.head_dim,
@@ -865,8 +867,8 @@ def _build_qwen4_runner_from_shards(
                 return False, False
 
             can_group, grp_is_packed = _can_group_experts()
-            experts: list[Qwen4DenseMLP] = []
-            grouped_mod: Qwen4GroupedMoEExperts | None = None
+            experts: list[DenseSwiGLUMLP] = []
+            grouped_mod: GroupedMoEExperts | None = None
             if can_group:
                 grp_projs: dict[str, EXL3GroupedProjection] = {}
                 for p_name in ("gate_proj", "up_proj", "down_proj"):
@@ -945,7 +947,7 @@ def _build_qwen4_runner_from_shards(
                             device=l_dev,
                         )
                     grp_projs[p_name] = g_proj
-                grouped_mod = Qwen4GroupedMoEExperts(
+                grouped_mod = GroupedMoEExperts(
                     gate_proj=grp_projs["gate_proj"],
                     up_proj=grp_projs["up_proj"],
                     down_proj=grp_projs["down_proj"],
@@ -954,26 +956,26 @@ def _build_qwen4_runner_from_shards(
                 for e_idx in range(cfg.num_experts):
                     ek = f"{mk}.experts.{e_idx}"
                     experts.append(
-                        Qwen4DenseMLP(
+                        DenseSwiGLUMLP(
                             gate_proj=_wrap_linear(f"{ek}.gate_proj", l_dev, group_tag="expert"),
                             up_proj=_wrap_linear(f"{ek}.up_proj", l_dev, group_tag="expert"),
                             down_proj=_wrap_linear(f"{ek}.down_proj", l_dev, group_tag="expert"),
                         )
                     )
-            shared_mlp: Qwen4DenseMLP | None = None
+            shared_mlp: DenseSwiGLUMLP | None = None
             sh_gate_w: torch.Tensor | None = None
             if (
                 f"{mk}.shared_expert.gate_proj.trellis" in shard_map
                 or f"{mk}.shared_expert.gate_proj.weight" in shard_map
             ):
                 sk = f"{mk}.shared_expert"
-                shared_mlp = Qwen4DenseMLP(
+                shared_mlp = DenseSwiGLUMLP(
                     gate_proj=_wrap_linear(f"{sk}.gate_proj", l_dev, group_tag="dense"),
                     up_proj=_wrap_linear(f"{sk}.up_proj", l_dev, group_tag="dense"),
                     down_proj=_wrap_linear(f"{sk}.down_proj", l_dev, group_tag="dense"),
                 )
                 sh_gate_w = _get_tensor(f"{mk}.shared_expert_gate.weight")
-            mlp_mod: nn.Module = Qwen4MoEMLP(
+            mlp_mod: nn.Module = MoEMLPBlock(
                 router_w=router_w.to(l_dev),
                 top_k=cfg.num_experts_per_tok,
                 experts=experts,
@@ -982,14 +984,14 @@ def _build_qwen4_runner_from_shards(
                 grouped_experts=grouped_mod,
             ).to(l_dev)
         else:
-            mlp_mod = Qwen4DenseMLP(
+            mlp_mod = DenseSwiGLUMLP(
                 gate_proj=_wrap_linear(f"{mk}.gate_proj", l_dev, group_tag="dense"),
                 up_proj=_wrap_linear(f"{mk}.up_proj", l_dev, group_tag="dense"),
                 down_proj=_wrap_linear(f"{mk}.down_proj", l_dev, group_tag="dense"),
             ).to(l_dev)
 
         blocks.append(
-            Qwen4DecoderBlock(
+            TraitDecoderBlock(
                 attn_hc=attn_hc,
                 attn=attn_mod,
                 mlp_hc=mlp_hc,
@@ -1004,7 +1006,7 @@ def _build_qwen4_runner_from_shards(
     fuw = _get_tensor(f"{final_key}.input_mix_weight_up.weight")
     if fnw is None or fdw is None or fuw is None:
         raise KeyError(f"Missing final hyper_connection_mixer tensors under {final_key}")
-    final_mixer = Qwen4GatedResidual(
+    final_mixer = GatedResidualConnection(
         hc_mult=cfg.hc_mult,
         hidden_size=cfg.hidden_size,
         rms_eps=cfg.rms_norm_eps,
@@ -1035,7 +1037,7 @@ def _build_qwen4_runner_from_shards(
     return embed, blocks, final_mixer, lm_head_w, trainable, layer_devs, head_dev, used_compressed
 
 
-def _resolve_qwen4_runtime_batching(
+def _resolve_trait_runtime_batching(
     dev: torch.device,
     grad_accum: int,
     micro_batch_size: int | None,

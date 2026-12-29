@@ -14,14 +14,15 @@ import yaml
 from safetensors.torch import save_file
 
 from pack_llama.allocate import generate_recipe, measure_adjoint_sensitivities
-from pack_llama.cli import _resolve_recipe_target_bpw
 from pack_llama.cli import main as cli_main
-from pack_llama.config import (
+from pack_llama.cli.commands import _resolve_recipe_target_bpw
+from pack_llama.core.config import (
     load_run_config,
     merge_config_and_cli,
     validate_and_flatten_config,
     write_run_config,
 )
+from pack_llama.core.specs import GpuInfo, HostProfile, ModelTopology
 from pack_llama.runner import (
     QuantJobConfig,
     _cal_cache_key,
@@ -34,15 +35,14 @@ from pack_llama.runner import (
     run_quant_job,
     run_sc_job,
 )
-from pack_llama.specs import GpuInfo, HostProfile, ModelTopology
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_repo_configs_load_and_precedence(tmp_path: Path) -> None:
-    from pack_llama.config import format_replay_command
+    from pack_llama.core.config import format_replay_command
 
-    for name in ("glimmer_max.yaml", "low_vram_24gb.yaml", "sc_stack.yaml"):
+    for name in ("max_quality.yaml", "low_vram_24gb.yaml", "sc_stack.yaml"):
         cfg_path = REPO_ROOT / "configs" / name
         assert cfg_path.is_file(), f"missing {cfg_path}"
         flat = load_run_config(cfg_path)
@@ -894,14 +894,14 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
 def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, monkeypatch) -> None:
     import pack_llama.runner as runner_mod
     from pack_llama.cli import build_parser
-    from pack_llama.config import format_replay_command
+    from pack_llama.core.config import format_replay_command
+    from pack_llama.core.specs import HostProfile, ModelTopology
     from pack_llama.runner import (
         _load_auto_cal_rows,
         _load_cal_split_rows,
         estimate_model_footprint,
         plan_preflight,
     )
-    from pack_llama.specs import HostProfile, ModelTopology
 
     d_dir = tmp_path / "draft"
     d_dir.mkdir()
@@ -959,9 +959,9 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
             "o",
             "-b",
             "4.25",
-            "--vision_bits",
+            "--vision-bits",
             "4",
-            "--head_bits",
+            "--head-bits",
             "8",
         ]
     )

@@ -12,10 +12,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .autograd import _exllamav3_ext
-
+triton_skewed_fkl_chunk_pass2: Any
 try:
-    from .triton_kernels import triton_skewed_fkl_chunk_pass2
+    from .triton_kernels import triton_skewed_fkl_chunk_pass2 as _triton_pass2
+
+    triton_skewed_fkl_chunk_pass2 = _triton_pass2
 except Exception:  # ignore: optional triton kernel unavailable on CPU
     triton_skewed_fkl_chunk_pass2 = None
 
@@ -126,7 +127,7 @@ def resolve_auto_polish_row_weights(
     Returns ``(row_weights, pool_mix_weights)`` where ``row_weights`` is a float32 1D tensor
     of length ``len(row_pool_labels)`` normalized to mean 1.0 so loss magnitude is preserved.
     """
-    from ..calibrate import solve_polish_cal_mix
+    from ..calibration import solve_polish_cal_mix
 
     labels = [str(lbl) for lbl in row_pool_labels]
     if not labels:
@@ -483,6 +484,12 @@ def align_token_weights_for_batch(
         return torch.ones((n_tokens,), dtype=torch.float32, device=device)
     pad = torch.ones((n_tokens - w.numel(),), dtype=torch.float32, device=device)
     return torch.cat((w, pad), dim=0)
+
+
+try:
+    from exllamav3.ext import exllamav3_ext as _exllamav3_ext
+except Exception:  # ignore: optional CUDA extension absent on CPU
+    _exllamav3_ext = None
 
 
 def _can_use_hgemm(device: torch.device, ext_mod: Any = None) -> bool:

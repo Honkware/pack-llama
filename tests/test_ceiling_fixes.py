@@ -12,17 +12,11 @@ from safetensors.torch import load_file, save_file
 
 from pack_llama.allocate import ModelTopology
 from pack_llama.cli import build_parser
-from pack_llama.encode import (
-    _ACTIVE_HOOKS,
-    _TLS,
-    Exl3HookConfig,
-    _record_su_meta,
-    install_exl3_hooks,
-    remove_exl3_hooks,
-)
+from pack_llama.encode import _ACTIVE_HOOKS, _TLS, Exl3HookConfig, _record_su_meta
+from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
+from pack_llama.exl3_adapter.patches_ptq import clamp_slab_scales as _clamp_slab_scales
 from pack_llama.runner import (
     _build_mixed_sc_cal_pack,
-    _clamp_slab_scales,
     _sc_allowed_bits,
     compile_recipe_from_sc_measure,
 )
@@ -86,7 +80,10 @@ def test_wrapped_refit_scales_pops_su_meta_despite_mismatched_tls_hout() -> None
 
 
 def test_install_block_vo_hooks_rescales_v_proj_hout_by_d_kv_sq() -> None:
-    from pack_llama.encode.block_vo import install_block_vo_hooks, remove_block_vo_hooks
+    from pack_llama.exl3_adapter.patches_block_vo import (
+        install_block_vo_hooks,
+        remove_block_vo_hooks,
+    )
 
     gen = torch.Generator().manual_seed(17)
     d_model, n_kv_heads, g_ratio, head_dim = 64, 2, 2, 16
@@ -283,17 +280,16 @@ def test_compile_recipe_rfn_probe_crn_widened_grid_and_joint_head_bits(tmp_path:
 
 def test_cli_sc_general_mix_and_pure_sc_flags() -> None:
     parser = build_parser()
-    ns_default = parser.parse_args(["sc", "-i", "/tmp/in", "-o", "/tmp/out", "-b", "4.0"])
-    assert abs(float(ns_default.sc_general_mix) - 0.15) < 1e-6
+    ns_default = parser.parse_args(
+        ["ladder", "--sc-recipe", "-i", "/tmp/in", "-o", "/tmp/out", "-b", "4.0"]
+    )
+    assert ns_default.sc_recipe is True
     assert not bool(ns_default.pure_sc)
 
-    ns_pure = parser.parse_args(["sc", "-i", "/tmp/in", "-o", "/tmp/out", "-b", "4.0", "--pure-sc"])
-    assert bool(ns_pure.pure_sc)
-
-    ns_custom = parser.parse_args(
-        ["sc", "-i", "/tmp/in", "-o", "/tmp/out", "-b", "4.0", "--sc-general-mix", "0.25"]
+    ns_pure = parser.parse_args(
+        ["ladder", "--sc-recipe", "-i", "/tmp/in", "-o", "/tmp/out", "-b", "4.0", "--pure-sc"]
     )
-    assert abs(float(ns_custom.sc_general_mix) - 0.25) < 1e-6
+    assert bool(ns_pure.pure_sc)
 
 
 def test_build_mixed_sc_cal_pack_blends_general_rows(

@@ -10,31 +10,19 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from pack_llama.cal_prompts import UNBOUND_COMPLIANCE_CAL_PROMPTS
-from pack_llama.draft.dfly import (
-    capture_draft_hessians_prefill,
-    enforce_drafter_protected_precision,
-    extract_strided_assistant_anchors,
-)
+from pack_llama.calibration.prompts import UNBOUND_COMPLIANCE_CAL_PROMPTS
 from pack_llama.draft.eval import (
     benchmark_draft_tau,
     compute_paired_bootstrap_ci,
     compute_per_position_acceptance,
     summarize_tau_stats,
 )
-from pack_llama.draft.qwen4_mtp_train import (
-    DOMAIN_PROMPT_POOLS,
-    DOMAIN_WEIGHTS,
-    Qwen4HSMDistillConfig,
-    distill_qwen4_mtp_hsm,
+from pack_llama.draft.heads.dfly import (
+    enforce_drafter_protected_precision,
+    extract_strided_assistant_anchors,
 )
-from pack_llama.draft.recipe import (
-    DrafterProfile,
-    build_draft_recipe,
-    is_protected_drafter_tensor,
-    resolve_drafter_profile,
-)
-from pack_llama.mtp_opt import (
+from pack_llama.draft.heads.dfly_capture import capture_draft_hessians_prefill
+from pack_llama.draft.heads.mtp import (
     DEFAULT_MTP_CAL_PROMPTS,
     MtpQuantConfig,
     assert_no_wiki_c4_drafter_rows,
@@ -43,6 +31,18 @@ from pack_llama.mtp_opt import (
     is_quantized_model_dir,
     require_quantized_target_dir,
     run_mtp_job,
+)
+from pack_llama.draft.heads.mtp_train import (
+    DOMAIN_PROMPT_POOLS,
+    DOMAIN_WEIGHTS,
+    MTPHSMDistillConfig,
+    distill_embedded_mtp_hsm,
+)
+from pack_llama.draft.recipe import (
+    DrafterProfile,
+    build_draft_recipe,
+    is_protected_drafter_tensor,
+    resolve_drafter_profile,
 )
 
 
@@ -372,14 +372,14 @@ def test_qwen4_mtp_train_guards_and_domain_hygiene(tmp_path: Path) -> None:
     exl3_dir = _make_fake_quant_dir(tmp_path / "exl3_q4", quant_method="exl3")
 
     with pytest.raises(ValueError, match="not a quantized checkpoint"):
-        distill_qwen4_mtp_hsm(bf16_dir, bf16_dir, tmp_path / "out.safetensors")
+        distill_embedded_mtp_hsm(bf16_dir, bf16_dir, tmp_path / "out.safetensors")
 
     with pytest.raises(ValueError, match="Wiki/C4"):
-        distill_qwen4_mtp_hsm(
+        distill_embedded_mtp_hsm(
             bf16_dir,
             exl3_dir,
             tmp_path / "out.safetensors",
-            cfg=Qwen4HSMDistillConfig(cal_data_path=tmp_path / "wikitext_cal.pt"),
+            cfg=MTPHSMDistillConfig(cal_data_path=tmp_path / "wikitext_cal.pt"),
         )
 
 
@@ -479,10 +479,10 @@ def test_draft_eval_per_position_alpha_bootstrap_ci_and_backward_compat(tmp_path
 def test_zero_em_en_dashes_in_owned_files() -> None:
     repo = Path(__file__).resolve().parents[1]
     targets = [
-        repo / "src/pack_llama/mtp_opt.py",
-        repo / "src/pack_llama/draft/dfly.py",
+        repo / "src/pack_llama/draft/heads/mtp.py",
+        repo / "src/pack_llama/draft/heads/dfly.py",
         repo / "src/pack_llama/draft/recipe.py",
-        repo / "src/pack_llama/draft/qwen4_mtp_train.py",
+        repo / "src/pack_llama/draft/heads/mtp_train.py",
         repo / "src/pack_llama/draft/eval.py",
         repo / "tests/test_drafter_onpolicy.py",
     ]

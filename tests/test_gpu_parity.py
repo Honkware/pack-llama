@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from pack_llama.cuda_patch import verify_cuda_patch
 from pack_llama.encode.kron import refit_scales_kronecker_batch_fp16, refit_scales_kronecker_fp16
-from pack_llama.fast_2sided import ribbon_ldlq_2hess
-from pack_llama.hooks import Exl3HookStack
+from pack_llama.exl3_adapter.stack import Exl3HookStack
+from pack_llama.ldlq.ext_kernels import verify_cuda_patch
+from pack_llama.ldlq.ribbon_2s import ribbon_ldlq_2hess
 
 pytestmark = [
     pytest.mark.gpu,
@@ -196,7 +196,7 @@ def test_gpu_hook_stack_tf32_restore() -> None:
 
 
 def test_gpu_cuda_patch_verify_synthetic(tmp_path: Path) -> None:
-    from pack_llama.cuda_patch import CURVATURE_MARKER, PATCH_MARKER
+    from pack_llama.ldlq.ext_kernels import CURVATURE_MARKER, PATCH_MARKER
 
     with pytest.raises(FileNotFoundError):
         verify_cuda_patch(tmp_path)
@@ -215,7 +215,7 @@ def test_gpu_cuda_patch_verify_synthetic(tmp_path: Path) -> None:
 def test_gpu_fast_2sided_triton_multigpu_threads() -> None:
     import threading
 
-    from pack_llama.fast_2sided import pack_tril_fast, unpack_sym_fast, unpack_tril_fast
+    from pack_llama.core.sym_ops import pack_tril_fast, unpack_sym_fast, unpack_tril_fast
 
     n = 256
     packed_sym = torch.zeros(n * (n + 1) // 2, dtype=torch.float32)

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pack-llama"
-version = "2.2.0"
+version = "3.0.0"
 description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, scale polish, and verification"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -25,7 +25,6 @@ fast = [
     "flash-linear-attention>=0.2; sys_platform == 'linux'",
     "triton>=3.0; sys_platform == 'linux'",
 ]
-xet = ["hf-xet>=1.1"]
 bench = ["datasets>=3.0", "pillow>=10.0"]
 dev = ["mypy>=1.14", "pytest>=8.3", "ruff>=0.8"]
 

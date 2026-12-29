@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from pack_llama.bench import evaluate_vlm_batches, run_standard_bench
-from pack_llama.verify import score_vlm_visual_dependence_kld
+from pack_llama.bench.verify_gates import score_vlm_visual_dependence_kld
 
 
 def test_score_vlm_visual_dependence_kld_isolates_top25_tokens() -> None:

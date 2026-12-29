@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from pack_llama.hessian import (
+from pack_llama.core.specs import ArchTrait
+from pack_llama.ldlq.hessian import (
     accumulate_moe_hessians_with_cold_supplement,
     apply_gdn_diag_damping,
     apply_q_mask_k_keep,
@@ -16,7 +17,6 @@ from pack_llama.hessian import (
     shrink_lw_qis,
     unpack_upper_tri,
 )
-from pack_llama.specs import ArchTrait
 
 
 def test_pack_and_unpack_upper_tri_roundtrip() -> None:
@@ -222,7 +222,7 @@ def test_concisequant_stage2_target_gated_and_reduces_reflection_drift() -> None
 def test_moe_eb_shared_hessian_hot_cold_zero_and_role_guard() -> None:
     import pytest
 
-    from pack_llama.hessian import moe_eb_shared_hessian
+    from pack_llama.ldlq.hessian import moe_eb_shared_hessian
 
     g = torch.Generator().manual_seed(13)
     d = 16

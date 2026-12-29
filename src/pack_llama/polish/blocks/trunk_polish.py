@@ -36,26 +36,26 @@ from ..loss_stream import (
     weighted_chunked_skewed_fkl,
 )
 from ..teacher_cache import resolve_teacher_cache_path
-from .hyper_residual import Qwen4PLELayer, _Qwen4FallbackCompressedLinear
+from .hyper_residual import PerLayerEmbeddingBlock, _FallbackCompressedLinear
 from .linear_attn import _HAS_FLA_AUTOGRAD, _build_rope_tables
 from .trunk_builder import (
     _backup_shard_tensors,
-    _build_qwen4_runner_from_shards,
+    _build_trait_runner_from_shards,
     _chunked_kl_tokens,
     _collect_exl3_pre_head_hiddens,
     _load_cpu_ple_embeddings,
     _load_teacher_cache_any,
-    _resolve_qwen4_runtime_batching,
+    _resolve_trait_runtime_batching,
     _restore_shard_tensors,
     _snap_fp16_local,
     _stats_from_kls,
     evaluate_engine_gate,
     evaluate_step0_parity,
-    parse_qwen4_config,
+    parse_trait_trunk_config,
 )
 
 
-def run_qwen4_exl3_polish(
+def run_trait_trunk_polish(
     out_dir: Any,
     ref_dir: Any,
     *,
@@ -125,7 +125,7 @@ def run_qwen4_exl3_polish(
     root = Path(out_dir)
     ref_path = Path(ref_dir)
     cfg_raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    cfg = parse_qwen4_config(cfg_raw)
+    cfg = parse_trait_trunk_config(cfg_raw)
     shard_map = load_shard_map(root)
 
     dev = (
@@ -188,7 +188,7 @@ def run_qwen4_exl3_polish(
     eff_ple_embeddings = ple_embeddings
     if cfg.ple_layer_ids and eff_ple_embeddings is None:
         eff_ple_embeddings, ple_cleanup = _load_cpu_ple_embeddings(root, cfg, device=dev)
-    lin_cls = compressed_linear_cls or _Qwen4FallbackCompressedLinear
+    lin_cls = compressed_linear_cls or _FallbackCompressedLinear
     try:
         (
             embed,
@@ -199,7 +199,7 @@ def run_qwen4_exl3_polish(
             layer_devs,
             head_dev,
             used_compressed,
-        ) = _build_qwen4_runner_from_shards(
+        ) = _build_trait_runner_from_shards(
             root,
             cfg,
             shard_map,
@@ -258,7 +258,7 @@ def run_qwen4_exl3_polish(
                     ple_emb_li = precomputed_ple[li]
                 elif (
                     ple_hist is not None
-                    and isinstance(blk.ple, Qwen4PLELayer)
+                    and isinstance(blk.ple, PerLayerEmbeddingBlock)
                     and blk.ple._ple_embedding_fn is not None
                 ):
                     with torch.no_grad():
@@ -372,7 +372,10 @@ def run_qwen4_exl3_polish(
                 ple_hist = _build_ple_hist(ids_cpu)
                 entry: dict[int, torch.Tensor] = {}
                 for li, blk in enumerate(blocks):
-                    if isinstance(blk.ple, Qwen4PLELayer) and blk.ple._ple_embedding_fn is not None:
+                    if (
+                        isinstance(blk.ple, PerLayerEmbeddingBlock)
+                        and blk.ple._ple_embedding_fn is not None
+                    ):
                         entry[li] = blk.ple._ple_embedding_fn(ple_hist).detach().cpu()
                 val_ple_cache.append(entry)
 
@@ -464,7 +467,7 @@ def run_qwen4_exl3_polish(
     accum = max(1, int(grad_accum))
     ev_every = max(1, int(eval_every))
     log_every = max(1, min(8, total_steps))
-    cur_mbs, cur_stride = _resolve_qwen4_runtime_batching(
+    cur_mbs, cur_stride = _resolve_trait_runtime_batching(
         dev, accum, micro_batch_size, checkpoint_stride, use_checkpoint
     )
     used_grouped_moe = any(

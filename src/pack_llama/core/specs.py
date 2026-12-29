@@ -366,3 +366,19 @@ def parse_bits_spec(raw: str | float | int | Sequence[float]) -> list[float]:
             raise ValueError(f"invalid bitrate {p!r} in {raw!r}")
         out.append(v)
     return out
+
+
+def parse_device_indices(devices: str | None) -> list[int]:
+    """Parse a comma-separated CUDA device list like '0,1' into integer indices."""
+    if not devices:
+        return [0]
+    out: list[int] = []
+    for tok in str(devices).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        try:
+            out.append(int(s))
+        except ValueError:
+            continue
+    return out or [0]

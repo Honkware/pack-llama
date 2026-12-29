@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from pack_llama.cal_probe import (
+from pack_llama.calibration.probe import (
     project_to_common_subspace,
     run_activation_vjp_probe,
     select_probe_layers,
@@ -398,7 +398,7 @@ def test_load_model_from_dir_falls_back_to_image_text_to_text(
 ) -> None:
     import sys
 
-    from pack_llama.cal_probe import _load_model_from_dir
+    from pack_llama.calibration.probe import _load_model_from_dir
 
     calls: list[tuple[str, dict[str, object]]] = []
     expected_model = _InputIdsOnlyTinyLM(vocab=16, d_model=8)
@@ -433,7 +433,7 @@ def test_load_model_from_dir_falls_back_to_image_text_to_text(
 
 
 def test_composite_vlm_text_config_layers_vision_exclusion_and_pixel_values_vjp() -> None:
-    from pack_llama.cal_probe import _infer_layer_types, _infer_num_layers
+    from pack_llama.calibration.probe import _infer_layer_types, _infer_num_layers
 
     torch.manual_seed(23)
     img_tok = 60
@@ -612,7 +612,7 @@ def test_wide_linear_countsketch_bounds_cov_dim_skips_up_proj_and_solves_fast(
 ) -> None:
     import time
 
-    import pack_llama.cal_probe as cp_mod
+    import pack_llama.calibration.probe as cp_mod
 
     model = _WideSwiGLULM(vocab=96, d_hidden=2048, d_inter=4096)
     for p in model.parameters():
@@ -707,7 +707,7 @@ def test_fc1_fc2_fallback_and_owns_model_gc_release(
 ) -> None:
     import weakref
 
-    import pack_llama.cal_probe as cp_mod
+    import pack_llama.calibration.probe as cp_mod
 
     class _Fc1Fc2TinyLM(nn.Module):
         def __init__(self, vocab: int = 24, d: int = 10) -> None:

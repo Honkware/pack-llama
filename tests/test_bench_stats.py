@@ -196,21 +196,21 @@ def test_verify_eval_disjoint_from_cal_strings_and_token_ids() -> None:
 
 
 def test_verify_never_imports_bench_and_bench_internal_dag_is_acyclic() -> None:
-    verify_tree = ast.parse((PKG_ROOT / "verify.py").read_text(encoding="utf-8"))
-    for node in ast.walk(verify_tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert "bench" not in alias.name.split("."), f"verify.py imports {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert "bench" not in mod.split("."), f"verify.py imports from {mod}"
+    for vname in ("verify_metrics.py", "verify_gates.py"):
+        verify_tree = ast.parse((PKG_ROOT / "bench" / vname).read_text(encoding="utf-8"))
+        for node in ast.walk(verify_tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                target = node.module.split(".")[0]
+                assert target not in ("runners", "tier1"), f"{vname} imports {target}"
 
     bench_dir = PKG_ROOT / "bench"
     allowed = {
-        "stats": set(),
+        "verify_metrics": set(),
+        "verify_gates": {"verify_metrics"},
+        "stats": {"verify_metrics"},
         "manifest": set(),
-        "runners": {"stats", "manifest"},
-        "tier1": {"stats", "manifest", "runners"},
+        "runners": {"stats", "manifest", "verify_metrics", "verify_gates"},
+        "tier1": {"stats", "manifest", "runners", "verify_gates"},
     }
     for name, max_deps in allowed.items():
         tree = ast.parse((bench_dir / f"{name}.py").read_text(encoding="utf-8"))
@@ -224,7 +224,8 @@ def test_verify_never_imports_bench_and_bench_internal_dag_is_acyclic() -> None:
 
 def test_zero_em_or_en_dashes_in_owned_files() -> None:
     owned = [
-        PKG_ROOT / "verify.py",
+        PKG_ROOT / "bench" / "verify_metrics.py",
+        PKG_ROOT / "bench" / "verify_gates.py",
         PKG_ROOT / "bench" / "__init__.py",
         PKG_ROOT / "bench" / "stats.py",
         PKG_ROOT / "bench" / "manifest.py",

@@ -14,22 +14,14 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from pack_llama.cli import main as cli_main
-from pack_llama.contract import METHOD_ID
-from pack_llama.draft.qwen4_mtp_model import (
-    Qwen4ExpMTPConfig,
-    Qwen4ExpMTPModel,
-    Qwen4GatedResidual,
+from pack_llama.core.contract import METHOD_ID
+from pack_llama.draft.heads.mtp import detect_mtp_mode
+from pack_llama.draft.heads.mtp_model import (
+    EmbeddedMTPConfig,
+    EmbeddedMTPModel,
+    MTPGatedResidual,
 )
-from pack_llama.draft.qwen4_mtp_quant import (
-    build_per_expert_affinity_h_in,
-    classify_qwen4_mtp_role,
-    compute_lm_head_hout_pullback,
-    compute_qwen4_mtp_estimate_bytes,
-    polish_svh_and_norms_skewed_fkl,
-    run_qwen4_mtp_ab_gate,
-    skewed_fkl_loss,
-)
-from pack_llama.draft.qwen4_mtp_train import (
+from pack_llama.draft.heads.mtp_train import (
     DOMAIN_WEIGHTS,
     DistillBatch,
     PinnedRingBuffer,
@@ -41,11 +33,19 @@ from pack_llama.draft.qwen4_mtp_train import (
     sample_domain_prompt,
     snapshot_initial_params,
 )
-from pack_llama.mtp_opt import detect_mtp_mode
+from pack_llama.draft.quant import (
+    build_per_expert_affinity_h_in,
+    classify_embedded_mtp_role,
+    compute_embedded_mtp_estimate_bytes,
+    compute_lm_head_hout_pullback,
+    polish_svh_and_norms_skewed_fkl,
+    run_embedded_mtp_ab_gate,
+    skewed_fkl_loss,
+)
 
 
-def _tiny_qwen4_cfg() -> Qwen4ExpMTPConfig:
-    return Qwen4ExpMTPConfig(
+def _tiny_qwen4_cfg() -> EmbeddedMTPConfig:
+    return EmbeddedMTPConfig(
         hidden_size=32,
         hc_mult=4,
         hc_rank=8,
@@ -84,20 +84,20 @@ def test_qwen4_mtp_config_and_estimate_bytes() -> None:
             "indexer_head_dim": 128,
         }
     }
-    cfg = Qwen4ExpMTPConfig.from_model_config(raw)
+    cfg = EmbeddedMTPConfig.from_model_config(raw)
     assert cfg.rotary_dim == 64
     assert cfg.hc_mult == 4
-    est = compute_qwen4_mtp_estimate_bytes(cfg)
+    est = compute_embedded_mtp_estimate_bytes(cfg)
     assert 290 <= est["total_mib"] <= 340
 
     raw_lowrank = {"text_config": {**raw["text_config"], "hc_lowrank": 256}}
     raw_lowrank["text_config"].pop("hc_rank", None)
-    assert Qwen4ExpMTPConfig.from_model_config(raw_lowrank).hc_rank == 256
+    assert EmbeddedMTPConfig.from_model_config(raw_lowrank).hc_rank == 256
 
 
 def test_qwen4_gated_residual_matches_exllamav3_reference() -> None:
     torch.manual_seed(0)
-    gr = Qwen4GatedResidual(hc_mult=4, hidden_size=16, rank=8, rms_norm_eps=1e-6, use_combine=True)
+    gr = MTPGatedResidual(hc_mult=4, hidden_size=16, rank=8, rms_norm_eps=1e-6, use_combine=True)
     with torch.no_grad():
         gr.hc_norm.weight.uniform_(-0.1, 0.1)
         gr.input_mix_weight_down.weight.normal_(0, 0.1)
@@ -125,7 +125,7 @@ def test_qwen4_gated_residual_matches_exllamav3_reference() -> None:
 def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
     torch.manual_seed(7)
     cfg = _tiny_qwen4_cfg()
-    model = Qwen4ExpMTPModel(cfg)
+    model = EmbeddedMTPModel(cfg)
 
     # Indexer weights must stay frozen.
     for name, p in model.named_parameters():
@@ -168,7 +168,7 @@ def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
 
     # Export -> load round-trip must have zero missing/unexpected keys and match exactly.
     exported = model.export_mtp_state_dict(dtype=torch.float32)
-    model2 = Qwen4ExpMTPModel(cfg)
+    model2 = EmbeddedMTPModel(cfg)
     missing, unexpected = model2.load_from_mtp_state_dict(exported)
     assert missing == []
     assert unexpected == []
@@ -184,7 +184,7 @@ def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
         (mlp.expert_gate_weight.detach(), mlp.expert_up_weight.detach()), dim=1
     )
     fused_sd["mtp.layers.0.mlp.experts.down_proj"] = mlp.expert_down_weight.detach().clone()
-    model3 = Qwen4ExpMTPModel(cfg)
+    model3 = EmbeddedMTPModel(cfg)
     missing3, unexpected3 = model3.load_from_mtp_state_dict(fused_sd)
     assert missing3 == []
     assert unexpected3 == []
@@ -199,7 +199,7 @@ def test_qwen4_mtp_model_forward_hsm_and_roundtrip() -> None:
 def test_qwen4_moe_grouped_mm_matches_loop_and_zeros_unvisited_experts() -> None:
     torch.manual_seed(19)
     cfg = _tiny_qwen4_cfg()
-    model = Qwen4ExpMTPModel(cfg)
+    model = EmbeddedMTPModel(cfg)
     mlp = model.layers[0].mlp
     # Bias router and input so experts 0 and 1 always win top-2 and expert 5 is never selected.
     with torch.no_grad():
@@ -300,7 +300,7 @@ def test_qwen4_hsm_distill_primitives() -> None:
     assert torch.allclose(loss_bf, loss_sub_ref, atol=2e-2)
 
     # Param groups split dense/experts/router with exact LRs.
-    model = Qwen4ExpMTPModel(_tiny_qwen4_cfg())
+    model = EmbeddedMTPModel(_tiny_qwen4_cfg())
     groups = {g["name"]: g for g in build_param_groups(model)}
     assert groups["dense"]["lr"] == 1e-4
     assert groups["experts"]["lr"] == 5e-5
@@ -343,7 +343,7 @@ def test_qwen4_hsm_distill_primitives() -> None:
 
 
 def test_qwen4_hsm_cal_data_window_sampling(tmp_path: Path) -> None:
-    from pack_llama.draft.qwen4_mtp_train import _load_cal_data_matrix, _sample_cal_window
+    from pack_llama.draft.heads.mtp_train import _load_cal_data_matrix, _sample_cal_window
 
     cal_file = tmp_path / "cal.safetensors"
     mat = torch.arange(4 * 256, dtype=torch.int32).reshape(4, 256)
@@ -361,23 +361,32 @@ def test_qwen4_hsm_cal_data_window_sampling(tmp_path: Path) -> None:
 
 
 def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
-    assert classify_qwen4_mtp_role("mtp.fc_hidden") == ("bf16", None)
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.gate") == ("bf16", None)
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.shared_expert_gate") == ("bf16", None)
-    assert classify_qwen4_mtp_role("mtp.layers.0.self_attn.q_proj") == ("attn", 8.0)
-    assert classify_qwen4_mtp_role("mtp.layers.0.self_attn.indexer.index_qk_proj") == ("attn", 8.0)
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.shared_expert.up_proj") == (
+    assert classify_embedded_mtp_role("mtp.fc_hidden") == ("bf16", None)
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.gate") == ("bf16", None)
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.shared_expert_gate") == ("bf16", None)
+    assert classify_embedded_mtp_role("mtp.layers.0.self_attn.q_proj") == ("attn", 8.0)
+    assert classify_embedded_mtp_role("mtp.layers.0.self_attn.indexer.index_qk_proj") == (
+        "attn",
+        8.0,
+    )
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.shared_expert.up_proj") == (
         "shared_expert",
         8.0,
     )
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.5.gate_proj") == (
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.experts.5.gate_proj") == (
         "expert_gate_up",
         2.5,
     )
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.5.up_proj") == ("expert_gate_up", 2.5)
-    assert classify_qwen4_mtp_role("mtp.layers.0.mlp.experts.5.down_proj") == ("expert_down", 3.0)
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.experts.5.up_proj") == (
+        "expert_gate_up",
+        2.5,
+    )
+    assert classify_embedded_mtp_role("mtp.layers.0.mlp.experts.5.down_proj") == (
+        "expert_down",
+        3.0,
+    )
 
-    from pack_llama.draft.qwen4_mtp_quant import _overlay_hf_linear_weight
+    from pack_llama.draft.quant import _overlay_hf_linear_weight
 
     rect_dst = SimpleNamespace(key="mlp.gate", inner=SimpleNamespace(weight=torch.zeros((8, 4))))
     rect_src = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
@@ -389,7 +398,7 @@ def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
     assert _overlay_hf_linear_weight(sq_dst, sq_src) is True
     assert torch.equal(sq_dst.inner.weight, sq_src.T.float())
 
-    from pack_llama.draft.qwen4_mtp_quant import _normalize_exl3_k
+    from pack_llama.draft.quant import _normalize_exl3_k
 
     k8 = _normalize_exl3_k(8.0)
     k3 = _normalize_exl3_k(3.0)
@@ -465,7 +474,7 @@ def test_qwen4_mtp_quant_primitives_and_ab_rollback(tmp_path: Path) -> None:
         tau = 2.8 if calls["n"] == 1 else 2.2
         return {"modes": {"greedy": {"tau": tau, "tok_per_s": 100.0 if calls["n"] == 1 else 80.0}}}
 
-    ab = run_qwen4_mtp_ab_gate(
+    ab = run_embedded_mtp_ab_gate(
         qdir,
         {"mtp.fc_hidden.weight": torch.ones((8, 8), dtype=torch.bfloat16)},
         mtp_bits=4,
@@ -560,26 +569,24 @@ def test_cli_mtp_qwen4_dispatch_and_dry_run(
     )
     rc = cli_main(
         [
-            "mtp",
+            "draft",
             "-i",
             str(q4_dir),
             "-w",
             str(tmp_path / "work"),
             "-o",
             str(tmp_path / "mtp.safetensors"),
-            "--target-quant",
+            "-t",
             str(tmp_path / "target_q"),
-            "--distill-hsm",
-            "--hot-patch",
+            "--head-type",
+            "mtp",
             "--dry-run",
         ]
     )
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
-    assert payload["mtp_mode"] == "qwen4_exp_mtp"
-    assert payload["distill_hsm"] is True
-    assert payload["hot_patch"] is True
+    assert payload["mode"] == "qwen4_exp_mtp"
 
 
 @pytest.mark.gpu
@@ -600,10 +607,10 @@ def test_qwen4_mtp_model_exllamav3_gpu_parity() -> None:
         cache = Cache(mtp_ref, max_num_tokens=256)
         _ = cache
 
-        qcfg = Qwen4ExpMTPConfig.from_model_config(model_dir)
-        from pack_llama.draft.qwen4_mtp_train import load_mtp_source_tensors
+        qcfg = EmbeddedMTPConfig.from_model_config(model_dir)
+        from pack_llama.draft.heads.mtp_train import load_mtp_source_tensors
 
-        student = Qwen4ExpMTPModel(qcfg).to(device="cuda:0", dtype=torch.float32)
+        student = EmbeddedMTPModel(qcfg).to(device="cuda:0", dtype=torch.float32)
         missing, _unexpected = student.load_from_mtp_state_dict(
             load_mtp_source_tensors(model_dir, prefix="mtp.")
         )
@@ -623,9 +630,9 @@ def test_qwen4_mtp_model_exllamav3_gpu_parity() -> None:
         mean_diff = float(diff.mean().item())
         rel_l2 = float((diff.norm() / ref_f.norm().clamp_min(1e-12)).item())
         cos_sim = float(F.cosine_similarity(stu_f.reshape(-1), ref_f.reshape(-1), dim=0).item())
-        assert rel_l2 < 2e-3, f"Qwen4ExpMTPModel parity mismatch: rel_l2={rel_l2:.6e}"
-        assert mean_diff < 1e-3, f"Qwen4ExpMTPModel parity mismatch: mean_diff={mean_diff:.6e}"
-        assert cos_sim > 0.99999, f"Qwen4ExpMTPModel parity mismatch: cos_sim={cos_sim:.8f}"
+        assert rel_l2 < 2e-3, f"EmbeddedMTPModel parity mismatch: rel_l2={rel_l2:.6e}"
+        assert mean_diff < 1e-3, f"EmbeddedMTPModel parity mismatch: mean_diff={mean_diff:.6e}"
+        assert cos_sim > 0.99999, f"EmbeddedMTPModel parity mismatch: cos_sim={cos_sim:.8f}"
     finally:
         mtp_ref.unload()
         target.modules[0].unload()

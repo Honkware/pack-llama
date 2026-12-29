@@ -320,7 +320,6 @@ if _HAS_TRITON:
         tl.store(enc_ptr + enc_off, qi_val)
 
 
-
 def _antidiag_gather_perm(
     weight: torch.Tensor,
     F_ext: torch.Tensor,

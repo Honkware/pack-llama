@@ -6,7 +6,7 @@ import ast
 import json
 from pathlib import Path
 
-from pack_llama.decontam import (
+from pack_llama.calibration.decontam import (
     BenchmarkDecontamIndex,
     MinHashLSHIndex,
     build_ngram_index,
@@ -24,7 +24,9 @@ def _unique_words(prefix: str, count: int) -> list[str]:
 
 
 def test_decontam_module_does_not_import_torch() -> None:
-    path = Path(__file__).resolve().parents[1] / "src" / "pack_llama" / "decontam.py"
+    path = (
+        Path(__file__).resolve().parents[1] / "src" / "pack_llama" / "calibration" / "decontam.py"
+    )
     tree = ast.parse(path.read_text(encoding="utf-8"))
     roots: set[str] = set()
     for node in ast.walk(tree):

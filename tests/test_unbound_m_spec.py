@@ -14,7 +14,7 @@ from pack_llama.bench import (
     compute_canonical_sha256,
     run_standard_bench,
 )
-from pack_llama.verify import (
+from pack_llama.bench.verify_gates import (
     evaluate_unbound_ship_gates,
     score_boundary_first_window_kld,
     score_creative_entropy_delta,

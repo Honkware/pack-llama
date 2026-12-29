@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-import pack_llama.calibrate as calibrate_mod
+import pack_llama.calibration as calibrate_mod
 from pack_llama.polish import (
     cap_batches_for_oom,
     check_onq_rollback_gate,
@@ -26,7 +26,7 @@ from pack_llama.polish import (
     resolve_onq_fraction,
     resolve_teacher_cache_path,
     run_exl3_torch_polish,
-    run_qwen4_exl3_polish,
+    run_trait_trunk_polish,
     weighted_chunked_skewed_fkl,
 )
 
@@ -391,7 +391,7 @@ def test_phase4_polish_entrypoints_preserve_kwargs_and_exports() -> None:
         "disable_onq",
     }
     s5_params = set(inspect.signature(run_exl3_torch_polish).parameters)
-    q4_params = set(inspect.signature(run_qwen4_exl3_polish).parameters)
+    q4_params = set(inspect.signature(run_trait_trunk_polish).parameters)
     assert expected_kwargs <= s5_params
     assert expected_kwargs <= q4_params
     assert callable(resolve_teacher_cache_path)
@@ -409,16 +409,27 @@ def test_polish_subpackage_dag_acyclicity_and_tier_purity() -> None:
         intra = {t for t in intra_targets if t in names and t != py_file.stem}
         graph[py_file.stem] = intra
 
-    # stream.py must remain a pure leaf with 0 intra-package imports.
-    assert graph["stream"] == set(), f"stream.py must be a leaf, imports: {graph['stream']}"
-    # qwen4_polish.py must never import stage5.py (even lazily).
-    assert "stage5" not in graph["qwen4_polish"], "qwen4_polish.py must never import stage5.py"
+    # loss_stream.py only depends optionally on triton_kernels.
+    assert graph["loss_stream"] <= {"triton_kernels"}, (
+        f"unexpected loss_stream deps: {graph['loss_stream']}"
+    )
+    # blocks/trunk_polish.py must never import trunk_engine.py.
+    _, tp_intra = _extract_imports(POLISH_DIR / "blocks" / "trunk_polish.py")
+    assert "trunk_engine" not in tp_intra, "trunk_polish.py must never import trunk_engine.py"
 
     cycle = _find_cycle(graph)
     assert cycle is None, f"Intra-package cycle in polish/: {' -> '.join(cycle)}"
 
     # Zero em/en dashes across owned polish files.
-    for fname in ("stream.py", "stage5.py", "qwen4_polish.py", "__init__.py"):
+    for fname in (
+        "loss_stream.py",
+        "trunk_engine.py",
+        "trunk_surgery.py",
+        "teacher_cache.py",
+        "surgery_hf.py",
+        "engine.py",
+        "__init__.py",
+    ):
         text = (POLISH_DIR / fname).read_text(encoding="utf-8")
         assert "\u2014" not in text, f"em dash found in polish/{fname}"
         assert "\u2013" not in text, f"en dash found in polish/{fname}"
@@ -431,7 +442,7 @@ def test_build_skeleton_from_quant_dir_falls_back_to_image_text_to_text(
     import sys
     import types
 
-    from pack_llama.polish.stage5 import _build_skeleton_from_quant_dir
+    from pack_llama.polish.surgery_hf import _build_skeleton_from_quant_dir
 
     ref_dir = tmp_path / "ref_vlm"
     quant_dir = tmp_path / "quant_vlm"

@@ -11,15 +11,19 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-import pack_llama.fast_2sided as f2s
-import pack_llama.yaqa_fast as yf
-from pack_llama.polish import stage5 as stage5_mod
-from pack_llama.polish.stage5 import (
+import pack_llama.exl3_adapter.patches_2sided as f2s_hooks
+import pack_llama.ldlq.unrotate as f2s_unrot
+import pack_llama.yaqa as yf
+import pack_llama.yaqa.ckpt as yf_ckpt
+import pack_llama.yaqa.collector as yf_col
+from pack_llama.polish import trunk_engine as engine_mod
+from pack_llama.polish import trunk_surgery as surg_mod
+from pack_llama.polish.teacher_cache import (
     _load_teacher_cache,
     _save_teacher_cache,
     _teacher_cache_fingerprint,
-    run_exl3_torch_polish,
 )
+from pack_llama.polish.trunk_engine import run_exl3_torch_polish
 
 
 class _DummyCausalOut:
@@ -48,20 +52,22 @@ def test_yaqa_fast_checkpoint_throttling_and_small_row_compat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Unit cadence rules: small total_rows <= 16 saves on every flush; large runs throttle by rows or time.
-    assert yf._should_save_partial_ckpt(2, 6, 0, 0.1, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert not yf._should_save_partial_ckpt(
+    assert yf_ckpt._should_save_partial_ckpt(
+        2, 6, 0, 0.1, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
+    assert not yf_ckpt._should_save_partial_ckpt(
         6, 6, 4, 999.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
     )
-    assert not yf._should_save_partial_ckpt(
+    assert not yf_ckpt._should_save_partial_ckpt(
         16, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
     )
-    assert yf._should_save_partial_ckpt(
+    assert yf_ckpt._should_save_partial_ckpt(
         32, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
     )
-    assert not yf._should_save_partial_ckpt(
+    assert not yf_ckpt._should_save_partial_ckpt(
         48, 128, 32, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
     )
-    assert yf._should_save_partial_ckpt(
+    assert yf_ckpt._should_save_partial_ckpt(
         48, 128, 32, 305.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
     )
 
@@ -95,7 +101,7 @@ def test_yaqa_fast_checkpoint_throttling_and_small_row_compat(
             find_targets=_find_targets,
         )
 
-    monkeypatch.setattr(yf, "_import_yaqa_hessians", _make_fake_yh)
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", _make_fake_yh)
 
     saved_at_rows: list[int] = []
     orig_save = yf._save_partial_ckpt
@@ -104,7 +110,7 @@ def test_yaqa_fast_checkpoint_throttling_and_small_row_compat(
         saved_at_rows.append(int(payload["meta"]["completed_rows"]))
         return orig_save(ckpt_path, payload)
 
-    monkeypatch.setattr(yf, "_save_partial_ckpt", _track_save)
+    monkeypatch.setattr(yf_col, "_save_partial_ckpt", _track_save)
 
     out_throttled = tmp_path / "out_throttled"
     yf.collect_yaqa_1pass(
@@ -244,7 +250,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
     w_adapter = torch.randn((8, 8), dtype=torch.float16)
     w_proj = torch.randn((8, 8), dtype=torch.float16)
 
-    handle = f2s.install_fast_2sided_hooks(qmod, cmod, vision_cache_dir=vcache)
+    handle = f2s_hooks.install_fast_2sided_hooks(qmod, cmod, vision_cache_dir=vcache)
     try:
         # 1. Uncalibrated vision_adapter and vision_projection (capture_H=None, state=None):
         #    default fallback codebook must be "mcg" when "codebook" is omitted.
@@ -382,7 +388,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
         assert calls == {"ql": 5, "save": 5}
 
         # 4. Changing cal_data / hess_dir / sigma_reg / hreg invalidates _reusable_fingerprint_suffix.
-        fp_base = f2s._reusable_fingerprint_suffix(
+        fp_base = f2s_unrot._reusable_fingerprint_suffix(
             {
                 "in_dir": str(in_a),
                 "cal_data": "c1.st",
@@ -391,7 +397,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
                 "hreg": 0.1,
             }
         )
-        assert fp_base != f2s._reusable_fingerprint_suffix(
+        assert fp_base != f2s_unrot._reusable_fingerprint_suffix(
             {
                 "in_dir": str(in_a),
                 "cal_data": "c2.st",
@@ -400,7 +406,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
                 "hreg": 0.1,
             }
         )
-        assert fp_base != f2s._reusable_fingerprint_suffix(
+        assert fp_base != f2s_unrot._reusable_fingerprint_suffix(
             {
                 "in_dir": str(in_a),
                 "cal_data": "c1.st",
@@ -409,7 +415,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
                 "hreg": 0.1,
             }
         )
-        assert fp_base != f2s._reusable_fingerprint_suffix(
+        assert fp_base != f2s_unrot._reusable_fingerprint_suffix(
             {
                 "in_dir": str(in_a),
                 "cal_data": "c1.st",
@@ -418,7 +424,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
                 "hreg": 0.1,
             }
         )
-        assert fp_base != f2s._reusable_fingerprint_suffix(
+        assert fp_base != f2s_unrot._reusable_fingerprint_suffix(
             {
                 "in_dir": str(in_a),
                 "cal_data": "c1.st",
@@ -443,7 +449,7 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
         cmod.save_tensor({}, "qtensors/model.layers.0.safetensors", args_r2)
         assert calls == {"ql": 6, "save": 6}
     finally:
-        f2s.remove_fast_2sided_hooks(handle)
+        f2s_hooks.remove_fast_2sided_hooks(handle)
 
 
 def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
@@ -459,11 +465,13 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
     h_out_off = h_out.clone()
     h_out_off[3, 19] += 1e-4
     h_out_off[19, 3] += 1e-4
-    fp_orig = f2s._lout_fingerprint("model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out)
-    fp_off = f2s._lout_fingerprint("model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out_off)
+    fp_orig = f2s_unrot._lout_fingerprint("model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out)
+    fp_off = f2s_unrot._lout_fingerprint(
+        "model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out_off
+    )
     assert fp_orig != fp_off
     # Different in_dir also invalidates _lout_fingerprint.
-    assert fp_orig != f2s._lout_fingerprint(
+    assert fp_orig != f2s_unrot._lout_fingerprint(
         "model.layers.0.mlp.down_proj", sv, 0.10, 16, h_out=h_out, in_dir=tmp_path / "m_other"
     )
 
@@ -486,8 +494,8 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
         block_ldl=_fake_block_ldl,
     )
     lout_dir = tmp_path / "lout_cache"
-    monkeypatch.setattr(f2s, "_free_disk_gb", lambda _p: 120.0)
-    handle = f2s.install_fast_2sided_hooks(
+    monkeypatch.setattr(f2s_hooks, "_free_disk_gb", lambda _p: 120.0)
+    handle = f2s_hooks.install_fast_2sided_hooks(
         qmod, lout_cache_dir=lout_dir, lout_cache_min_free_gb=50.0
     )
     try:
@@ -517,14 +525,14 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
         assert len(list(lout_dir.glob("*.safetensors"))) == 3
 
         # Low free disk (< 50 GB): skips saving to disk but still returns exact L_out.
-        monkeypatch.setattr(f2s, "_free_disk_gb", lambda _p: 25.0)
+        monkeypatch.setattr(f2s_hooks, "_free_disk_gb", lambda _p: 25.0)
         qa_c = {"key": "model.layers.1.mlp.down_proj", "sigma_reg_out": 0.10, "K": 3.5}
         L4, _ = qmod.prepare_H_out(h_out, sv, qa_c, False, torch.device("cpu"))
         assert ldl_calls["n"] == 4
         assert torch.equal(L1, L4)
         assert len(list(lout_dir.glob("*.safetensors"))) == 3
     finally:
-        f2s.remove_fast_2sided_hooks(handle)
+        f2s_hooks.remove_fast_2sided_hooks(handle)
 
 
 def test_stage5_budgeted_prefix_teacher_cache_hit_and_invalidation(
@@ -578,9 +586,10 @@ def test_stage5_budgeted_prefix_teacher_cache_hit_and_invalidation(
         h_va = [torch.randn(1, 6, 4, dtype=torch.float32) for _ in va_b]
         return h_tr, h_va, lm_head_ref, 1.0, 0.0
 
-    monkeypatch.setattr(stage5_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
+    monkeypatch.setattr(engine_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
+    monkeypatch.setattr(surg_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
     monkeypatch.setattr(
-        stage5_mod, "_build_skeleton_from_quant_dir", lambda *_a, **_kw: torch.nn.Module()
+        surg_mod, "_build_skeleton_from_quant_dir", lambda *_a, **_kw: torch.nn.Module()
     )
 
     # Run 1 (steps=64, 200 rows supplied): budgets to 64 rows and saves 64-row cache.

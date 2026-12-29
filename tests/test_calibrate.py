@@ -10,10 +10,9 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-from pack_llama.calibrate import (
+from pack_llama.calibration import (
     DEFAULT_MULTI_DOMAIN_PROMPTS,
     CandidateRow,
-    _submodular_score,
     build_default_calibration_tokens,
     pack_dual_tau_teacher,
     pack_sign_masks,
@@ -21,6 +20,7 @@ from pack_llama.calibrate import (
     unpack_sign_masks,
     write_multiscale_cal,
 )
+from pack_llama.calibration.builder import _submodular_score
 
 
 class _TemplateTokenizer:

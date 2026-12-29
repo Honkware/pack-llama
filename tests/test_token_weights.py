@@ -10,7 +10,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from pack_llama.calibrate import (
+from pack_llama.calibration import (
     CandidateRow,
     build_boundary_token_weights,
     build_from_solver_weights,

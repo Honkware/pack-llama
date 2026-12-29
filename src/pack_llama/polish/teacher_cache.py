@@ -456,7 +456,7 @@ def stream_active_moe_experts(
 
 def load_shard_map(model_dir: Any) -> dict[str, str]:
     """Return tensor_key -> relative shard filename map from index json or single safetensors shard."""
-    from ..contract import load_shard_map as _load_shard_map
+    from ..core.contract import load_shard_map as _load_shard_map
 
     return _load_shard_map(model_dir)
 

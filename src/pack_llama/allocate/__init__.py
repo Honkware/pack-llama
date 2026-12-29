@@ -13,16 +13,20 @@ from .anchors import (
     shrink_per_tensor_alpha,
 )
 from .block_kl import (
+    _NON_TEXT_MODULE_SUBSTRINGS,
     _evict_module_weights_to_meta,
     _find_decoder_layer_list,
     _find_final_norm,
     _find_input_embedding,
     _find_output_head,
+    _hf_auto_model_classes,
     _init_empty_parameters,
     _instantiate_hf_model_meta,
     _is_non_text_module_name,
     _load_hf_model_resident,
+    _make_evict_autograd_fn,
     _materialize_module_weights,
+    _pack_equal_length_batches,
     _SafetensorsWeightReader,
     _set_nested_attr,
     measure_adjoint_sensitivities_streamed,
@@ -73,16 +77,12 @@ from .recipe import (
     measure_exact_block_kl_recipe,
 )
 from .sensitivity import (
-    _NON_TEXT_MODULE_SUBSTRINGS,
-    _hf_auto_model_classes,
-    _make_evict_autograd_fn,
-    _pack_equal_length_batches,
     build_adjoint_milp_recipe,
     build_adjoint_milp_recipe_streamed,
     measure_adjoint_sensitivities,
 )
-from .shaped_helpers import _is_hf_arch_unsupported_error
 from .shaped_ldlq import measure_shaped_noise_sensitivities
+from .shaped_pullback import _is_hf_arch_unsupported_error
 from .shaped_stream import measure_hout_diag_exl3_native
 
 __all__ = [

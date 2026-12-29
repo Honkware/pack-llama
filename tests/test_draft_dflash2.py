@@ -15,7 +15,7 @@ from safetensors.torch import save_file
 
 import pack_llama.draft as draft_pkg
 import pack_llama.draft.eval as draft_eval
-import pack_llama.draft.polish as draft_polish
+import pack_llama.draft.heads.dflash_ridge as draft_polish
 from pack_llama.draft import (
     DraftJobConfig,
     build_draft_recipe,
@@ -24,16 +24,13 @@ from pack_llama.draft import (
     run_draft_job,
     run_draft_weighted_ridge_polish,
 )
-from pack_llama.draft.dfly import (
+from pack_llama.draft.heads.dflash import _find_dpal_patchable_shards, _optimize_dpal_e2e_blocks
+from pack_llama.draft.heads.dflash_ridge import _capture_target_states_live
+from pack_llama.draft.heads.dfly import (
     _compute_dflash2_hout_loss,
     _dflash2_block_autograd_forward,
     _match_export_layer_key,
     _resolve_verifier_export_params,
-)
-from pack_llama.draft.polish import (
-    _capture_target_states_live,
-    _find_dpal_patchable_shards,
-    _optimize_dpal_e2e_blocks,
 )
 from pack_llama.draft.recipe import DraftTargetCache
 
@@ -357,9 +354,9 @@ def test_verifier_params_for_and_layer_idx_never_raw_index(
 
     # 3) _capture_target_states_live uses verifier_params_for + export_states, NOT raw m_idx.
     fake_exl3 = ModuleType("exllamav3")
-    fake_cal = ModuleType("pack_llama.calibrate")
+    fake_cal = ModuleType("pack_llama.calibration")
     fake_cal.load_auto_cal_rows = lambda *a, **kw: [torch.tensor([[1, 2, 3, 4]], dtype=torch.long)]  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "pack_llama.calibrate", fake_cal)
+    monkeypatch.setitem(sys.modules, "pack_llama.calibration", fake_cal)
 
     class _FakeSTC:
         def begin_deferred_load(self) -> None:

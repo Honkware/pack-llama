@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from pack_llama.eptp import (
+from pack_llama.allocate.eptp import (
     compute_eptp_target_weight,
     run_selective_eptp_repack,
     select_top_kl_tensors,

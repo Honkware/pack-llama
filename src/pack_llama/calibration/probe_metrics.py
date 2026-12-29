@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from .yaqa_fast import is_gdn_recurrent_in_key
+from ..yaqa.moe_hout import is_gdn_recurrent_in_key
 
 _OPENBLAS_THREAD_FNS: list[tuple[Any, Any]] | None = None
 

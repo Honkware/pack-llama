@@ -27,8 +27,8 @@ from pack_llama.allocate import (
     solve_mckp_highs_pruned,
     write_recipe_yaml,
 )
-from pack_llama.specs import LayerGeometry
-from pack_llama.traits import inspect_topology
+from pack_llama.core.specs import LayerGeometry
+from pack_llama.core.traits import inspect_topology
 
 
 def test_exl3_adjoint_law_matches_direct_hessian_trace() -> None:
@@ -440,7 +440,7 @@ def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
         gate_lm_head_bits,
         measure_adjoint_sensitivities,
     )
-    from pack_llama.hessian import unpack_upper_tri
+    from pack_llama.ldlq.hessian import unpack_upper_tri
 
     torch.manual_seed(11)
 
@@ -855,7 +855,7 @@ def test_default_allowed_bits_high_bpw_and_7_rd_entry() -> None:
 
 def test_two_level_milp_hybrid_full_attn_floor() -> None:
     from pack_llama.allocate import build_two_level_tensor_milp_recipe
-    from pack_llama.specs import ModelTopology
+    from pack_llama.core.specs import ModelTopology
 
     topo = ModelTopology(
         arch="GenericHybrid",
@@ -918,7 +918,7 @@ def test_collect_shaped_targets_dense_unties_qkv_and_moe_groups(
     import sys
     import types
 
-    from pack_llama.allocate.shaped_sens import _collect_shaped_targets
+    from pack_llama.allocate.shaped_ldlq import _collect_shaped_targets
 
     class _FakeLinear:
         def __init__(self, key: str) -> None:
@@ -996,7 +996,7 @@ def test_measure_shaped_noise_hc_flush_anchor_rfn_and_ctrl_fallback(
 
     import torch
 
-    from pack_llama.allocate.shaped_sens import measure_shaped_noise_sensitivities
+    from pack_llama.allocate.shaped_ldlq import measure_shaped_noise_sensitivities
 
     torch.manual_seed(0)
     calls: dict[str, int] = {"hc_flush": 0, "quant_preserve_dict": 0, "stale_triggered": 0}
@@ -1141,7 +1141,7 @@ def test_measure_hout_diag_exl3_native_routing_gate_and_rms_bound(
 
     import torch
 
-    from pack_llama.allocate.shaped_sens import measure_hout_diag_exl3_native
+    from pack_llama.allocate.sensitivity import measure_hout_diag_exl3_native
 
     torch.manual_seed(7)
     d = 16
@@ -1320,7 +1320,7 @@ def test_shaped_sens_reuses_secondary_worker_model_handle_and_cleans_up(
 
     import torch
 
-    from pack_llama.allocate.shaped_sens import measure_shaped_noise_sensitivities
+    from pack_llama.allocate.shaped_ldlq import measure_shaped_noise_sensitivities
 
     torch.manual_seed(0)
     lock = threading.Lock()

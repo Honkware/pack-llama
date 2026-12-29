@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .linear_attn import _apply_partial_rope, _rms_norm_fp32
 
 
-class Qwen4QSAIndexerLite(nn.Module):
+class SparseIndexerLite(nn.Module):
     """No-grad QSA block-selection mask generator matching exllamav3 modules/qsa_indexer.py."""
 
     def __init__(
@@ -95,7 +95,7 @@ class Qwen4QSAIndexerLite(nn.Module):
         return mask.unsqueeze(1)
 
 
-class Qwen4QSAAttentionLayer(nn.Module):
+class QuerySparseAttentionLayer(nn.Module):
     """Differentiable QSA full-attention layer with per-head interleaved Q/G gating."""
 
     def __init__(
@@ -111,7 +111,7 @@ class Qwen4QSAAttentionLayer(nn.Module):
         q_norm_w: torch.Tensor,
         k_norm_w: torch.Tensor,
         *,
-        qsa_indexer: Qwen4QSAIndexerLite | None = None,
+        qsa_indexer: SparseIndexerLite | None = None,
         sparse_threshold: int = 2051,
     ) -> None:
         super().__init__()

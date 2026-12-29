@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.specs import ArchTrait
-from ..encode.refit_helpers import Exl3HookConfig
+from ..encode.scale_meta import Exl3HookConfig
 from .contract_check import (
     Exl3AdapterDriftError,
     env_disabled,
@@ -97,18 +97,21 @@ def attach_exl3_adapter(
         "moe_batch": None,
         "ptq": None,
     }
-    summary["fast_2sided"] = stack.install(
-        "fast_2sided",
-        lambda: install_fast_2sided_hooks(
-            qmod,
-            convert_mod,
-            ribbon_width=ribbon_width,
-            lout_cache_dir=lout_cache_dir,
-            vision_cache_dir=vision_cache_dir,
-            refit_chunk=refit_chunk,
-        ),
-        remove_fast_2sided_hooks,
-    )
+    if env_disabled("PACK_LLAMA_DISABLE_FAST_2SIDED"):
+        summary["fast_2sided"] = {"gpu_state_stats": {"disabled": True}}
+    else:
+        summary["fast_2sided"] = stack.install(
+            "fast_2sided",
+            lambda: install_fast_2sided_hooks(
+                qmod,
+                convert_mod,
+                ribbon_width=ribbon_width,
+                lout_cache_dir=lout_cache_dir,
+                vision_cache_dir=vision_cache_dir,
+                refit_chunk=refit_chunk,
+            ),
+            remove_fast_2sided_hooks,
+        )
     summary["encode"] = stack.install(
         "encode_hooks",
         lambda: install_exl3_hooks(encode_config, target_module=qmod),

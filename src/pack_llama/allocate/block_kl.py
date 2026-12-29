@@ -866,7 +866,7 @@ def measure_adjoint_sensitivities_streamed(
     if hout_root is not None:
         from safetensors.torch import save_file
 
-        from ..hessian import shrink_lw_qis
+        from ..ldlq.hessian import shrink_lw_qis
 
         hout_root.mkdir(parents=True, exist_ok=True)
 

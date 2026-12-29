@@ -12,11 +12,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ...polish import solve_diagonal_ridge_fp16
-from ..core.contract import (
+from ...core.contract import (
     patch_tensors_in_place_batched,
     read_safetensors_header,
 )
+from ...polish import solve_diagonal_ridge_fp16
 from ..recipe import (
     DRAFT_CACHE_MAX_BYTES,
     DrafterProfile,
@@ -196,7 +196,7 @@ def _capture_target_states_live(
     draft_model: Any | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Capture aux_hidden_states and top-1 target token confidence from a BF16 or EXL3 target."""
-    from ..calibrate import load_auto_cal_rows
+    from ...calibration import load_auto_cal_rows
 
     batches = load_auto_cal_rows(
         target_dir,

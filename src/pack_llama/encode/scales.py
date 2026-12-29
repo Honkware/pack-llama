@@ -684,3 +684,15 @@ def compute_lpt_permutation(
     perm = torch.tensor(perm_list, dtype=torch.long, device=device)
     inv_perm = torch.argsort(perm)
     return perm, inv_perm
+
+
+def compute_salience_suh(
+    weight: torch.Tensor, h_diag: torch.Tensor, slab_size: int = 128
+) -> tuple[torch.Tensor, float]:
+    """Compute global (e/h)^(1/4) Cauchy-Schwarz input salience scale."""
+    del slab_size
+    w64 = weight.detach().to(torch.float64)
+    hd = h_diag.detach().to(torch.float64).reshape(-1).clamp(min=1e-12)
+    e = (w64 * w64).mean(dim=-1).clamp(min=1e-12)
+    u_opt = (e / hd).pow(0.25)
+    return u_opt.to(weight.dtype), 1.0

@@ -823,7 +823,7 @@ def run_mtp_job(
         if qwen4_handler is None:
             raise ValueError(
                 f"{model_dir} uses Qwen4Exp MoE+QSA MTP; invoke via 'pack-llama mtp' or "
-                "pack_llama.draft.qwen4_mtp_quant.quantize_qwen4_mtp"
+                "pack_llama.draft.qwen4_mtp_quant.quantize_embedded_mtp"
             )
         return qwen4_handler(cfg, log_fn=log_fn)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from pack_llama.core.specs import ArchTrait
 from pack_llama.encode import (
     FP16_OVERFLOW_LIMIT,
     Exl3HookConfig,
@@ -14,12 +15,10 @@ from pack_llama.encode import (
     compute_eh14_scales_with_guards,
     compute_lpt_permutation,
     compute_vo_equivalence_transform,
-    install_exl3_hooks,
     refit_scales_kronecker_fp16,
-    remove_exl3_hooks,
 )
-from pack_llama.hessian import compute_kronecker_coreq
-from pack_llama.specs import ArchTrait
+from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
+from pack_llama.ldlq.hessian import compute_kronecker_coreq
 
 
 def test_vo_equivalence_transform_three_way_dispatch_and_invariance() -> None:
@@ -813,7 +812,10 @@ def test_block_vo_external_hin_hook_invariance_and_disk_immutability(tmp_path: P
 
     from safetensors.torch import save_file
 
-    from pack_llama.encode import install_block_vo_hooks, remove_block_vo_hooks
+    from pack_llama.exl3_adapter.patches_block_vo import (
+        install_block_vo_hooks,
+        remove_block_vo_hooks,
+    )
 
     d_model = 128
     n_q = 128
@@ -893,8 +895,8 @@ def test_block_vo_external_hin_hook_invariance_and_disk_immutability(tmp_path: P
 def test_block_vo_skips_v_proj_ctx_has_v_norm_and_missing_hin(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
-    from pack_llama.encode import (
-        apply_block_vo_diagonal_transform,
+    from pack_llama.encode import apply_block_vo_diagonal_transform
+    from pack_llama.exl3_adapter.patches_block_vo import (
         install_block_vo_hooks,
         remove_block_vo_hooks,
     )

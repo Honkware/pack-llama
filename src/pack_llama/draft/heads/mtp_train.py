@@ -22,7 +22,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from ...core.traits import read_safetensors_header
 from .mtp import assert_no_wiki_c4_drafter_rows, require_quantized_target_dir
-from .mtp_model import Qwen4ExpMTPConfig, Qwen4ExpMTPModel
+from .mtp_model import EmbeddedMTPConfig, EmbeddedMTPModel
 
 # Balanced multi-domain prompt pools matching 40% code/agentic, 25% math/reasoning <think>,
 # 20% chat, 15% long-ctx/translation.
@@ -114,7 +114,7 @@ DOMAIN_WEIGHTS: dict[str, float] = {
 
 
 @dataclass(frozen=True)
-class Qwen4HSMDistillConfig:
+class MTPHSMDistillConfig:
     """Hyperparameters for decoupled 2-GPU D=3 HSM distillation."""
 
     total_steps: int = 256
@@ -392,7 +392,7 @@ def compute_chunked_top_k_tail_kl_loss(
 
 
 def build_param_groups(
-    model: Qwen4ExpMTPModel,
+    model: EmbeddedMTPModel,
     *,
     lr_dense: float = 1e-4,
     lr_experts: float = 5e-5,
@@ -444,7 +444,7 @@ def build_param_groups(
 
 
 def snapshot_initial_params(
-    model: Qwen4ExpMTPModel,
+    model: EmbeddedMTPModel,
     *,
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
@@ -460,7 +460,7 @@ def snapshot_initial_params(
 
 
 def apply_masked_l2_anchor_(
-    model: Qwen4ExpMTPModel,
+    model: EmbeddedMTPModel,
     init_params: dict[str, torch.Tensor],
     *,
     anchor_lambda: float = 2e-4,
@@ -603,7 +603,7 @@ def _sample_cal_window(
 def _target_producer_worker(
     target_quant_dir: Path,
     ring: PinnedRingBuffer,
-    cfg: Qwen4HSMDistillConfig,
+    cfg: MTPHSMDistillConfig,
     num_microbatches: int,
     gpu0: torch.device,
     log_fn: Callable[[str], None],
@@ -764,19 +764,19 @@ def _target_producer_worker(
                 torch.cuda.empty_cache()
 
 
-def distill_qwen4_mtp_hsm(
+def distill_embedded_mtp_hsm(
     bf16_dir: Path | str,
     target_quant_dir: Path | str,
     out_file: Path | str,
     *,
-    cfg: Qwen4HSMDistillConfig | None = None,
+    cfg: MTPHSMDistillConfig | None = None,
     log_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """Run decoupled 2-GPU D=3 HSM distillation and save distilled BF16 mtp.safetensors."""
-    dcfg = cfg or Qwen4HSMDistillConfig()
+    dcfg = cfg or MTPHSMDistillConfig()
     validated_target = require_quantized_target_dir(
         target_quant_dir,
-        context="distill_qwen4_mtp_hsm",
+        context="distill_embedded_mtp_hsm",
     )
     assert validated_target is not None
     assert_no_wiki_c4_drafter_rows(list(DOMAIN_PROMPT_POOLS.keys()))
@@ -790,7 +790,7 @@ def distill_qwen4_mtp_hsm(
 
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         raise RuntimeError(
-            "distill_qwen4_mtp_hsm requires at least 2 CUDA GPUs "
+            "distill_embedded_mtp_hsm requires at least 2 CUDA GPUs "
             "(GPU 0 frozen EXL3 target, GPU 1 BF16/FP32 student)"
         )
 
@@ -821,9 +821,9 @@ def distill_qwen4_mtp_hsm(
         gc.collect()
         torch.cuda.empty_cache()
 
-    # Initialize student Qwen4ExpMTPModel with FP32 master weights on GPU 1 from BF16 mtp.* keys.
-    mtp_cfg = Qwen4ExpMTPConfig.from_model_config(bf16_root)
-    student = Qwen4ExpMTPModel(mtp_cfg).to(device=gpu1, dtype=torch.float32)
+    # Initialize student EmbeddedMTPModel with FP32 master weights on GPU 1 from BF16 mtp.* keys.
+    mtp_cfg = EmbeddedMTPConfig.from_model_config(bf16_root)
+    student = EmbeddedMTPModel(mtp_cfg).to(device=gpu1, dtype=torch.float32)
     src_mtp = load_mtp_source_tensors(bf16_root, prefix="mtp.")
     missing, unexpected = student.load_from_mtp_state_dict(src_mtp)
     if missing:
@@ -984,12 +984,12 @@ __all__ = [
     "DOMAIN_WEIGHTS",
     "DistillBatch",
     "PinnedRingBuffer",
-    "Qwen4HSMDistillConfig",
+    "MTPHSMDistillConfig",
     "apply_masked_l2_anchor_",
     "build_param_groups",
     "compute_chunked_top_k_tail_kl_loss",
     "cosine_lr_multiplier",
-    "distill_qwen4_mtp_hsm",
+    "distill_embedded_mtp_hsm",
     "linear_p_mix",
     "load_mtp_source_tensors",
     "sample_domain_prompt",

@@ -1,4 +1,4 @@
-"""CPU unit tests for native DFly2 / DFly2-LC MTP support and pack_llama.mtp_opt."""
+"""CPU unit tests for native DFly2 / DFly2-LC MTP support and pack_llama.draft.heads.mtp."""
 
 from __future__ import annotations
 
@@ -12,24 +12,19 @@ from safetensors.torch import save_file
 
 from pack_llama.allocate import _find_decoder_layer_list
 from pack_llama.cli import main as cli_main
-from pack_llama.contract import allow_global_r1
-from pack_llama.contract import inspect_model_topology as detect_topology
-from pack_llama.geometry import _FORCE_BF16_ROLES, classify_tensor_role
-from pack_llama.mtp_opt import (
+from pack_llama.core.contract import allow_global_r1
+from pack_llama.core.contract import inspect_model_topology as detect_topology
+from pack_llama.core.geometry import _FORCE_BF16_ROLES, classify_tensor_role
+from pack_llama.core.specs import ArchTrait
+from pack_llama.core.traits import inspect_topology as inspect_model_topology
+from pack_llama.draft.heads.mtp import (
     DEFAULT_MTP_CAL_PROMPTS,
     apply_svh_scale_inplace,
     build_mtp_h_data,
     solve_gated_svh_ridge,
     solve_mtp_mixed_recipe,
 )
-from pack_llama.publish import (
-    FidelityVariant,
-    build_deterministic_shard_plan,
-    render_model_card,
-)
 from pack_llama.runner import estimate_model_footprint
-from pack_llama.specs import ArchTrait
-from pack_llama.traits import inspect_topology as inspect_model_topology
 
 
 def _make_dfly_dir(
@@ -122,45 +117,6 @@ def test_dfly_geometry_roles_and_bf16_pins() -> None:
 
     role_eh, _ = classify_tensor_role("model.dfly_layers.eh_proj.weight")
     assert role_eh == "mtp_eh"
-
-
-def test_publish_dfly_shard_isolation_and_v176_default() -> None:
-    sizes = {
-        "model.embed_tokens.weight": 100,
-        "model.layers.0.mlp.down_proj.weight": 200,
-        "model.dfly_layers.0.self_attn.q_proj.weight": 50,
-        "model.dfly_layers.eh_proj.weight": 60,
-        "lm_head.weight": 100,
-    }
-    plan = build_deterministic_shard_plan(sizes)
-    assert (
-        plan["model.dfly_layers.0.self_attn.q_proj.weight"]
-        == plan["model.dfly_layers.eh_proj.weight"]
-    )
-    assert plan["model.dfly_layers.eh_proj.weight"] != plan["model.layers.0.mlp.down_proj.weight"]
-    assert plan["model.dfly_layers.eh_proj.weight"] != plan["lm_head.weight"]
-    assert plan["model.dfly_layers.eh_proj.weight"] != plan["model.embed_tokens.weight"]
-
-    card = render_model_card(
-        title="Hy4.1-flash EXL3 4.0bpw",
-        repo_id="Honkware/Hy4.1-flash-EXL3-4.00bpw",
-        base_model="tencent/Hy4.1-flash",
-        license_id="apache-2.0",
-        bpw=4.0,
-        vram_gib=78.0,
-        variants=[
-            FidelityVariant(
-                name="4.0bpw",
-                vram_gib=78.0,
-                mean_kld=0.05,
-                is_active=True,
-            )
-        ],
-        capability_cols=[("GPQA-Diamond", None, True)],
-    )
-    assert "exllamav3 >= 1.7.6" in card
-    assert chr(0x2014) not in card
-    assert ("&" + "mdash;") not in card
 
 
 def test_runner_and_allocate_exclude_dfly_layers(tmp_path: Path) -> None:
@@ -260,7 +216,7 @@ def test_cli_mtp_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     d = _make_dfly_dir(tmp_path / "cli_dfly", dfly_layers=5, include_dfly_tensors=True)
     rc = cli_main(
         [
-            "mtp",
+            "draft",
             "-i",
             str(d),
             "-w",
@@ -269,6 +225,8 @@ def test_cli_mtp_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
             str(tmp_path / "mtp.safetensors"),
             "-b",
             "4.0",
+            "--head-type",
+            "dfly",
             "--dry-run",
         ]
     )

@@ -613,3 +613,28 @@ def refit_scales_kronecker_batch_fp16(
         [float(v) for v in packed_losses[1]],
         [float(v) for v in packed_losses[2]],
     )
+
+
+def refit_scales_2hess_als(
+    weight: torch.Tensor,
+    weight_q: torch.Tensor,
+    h_in: torch.Tensor,
+    h_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two-round alternating least-squares 2-sided diagonal scale refit."""
+    w = weight.detach().to(torch.float64)
+    wq = weight_q.detach().to(torch.float64)
+    d_in = torch.diagonal(h_in.detach().to(torch.float64)).clamp(min=1e-12)
+    d_out = torch.diagonal(h_out.detach().to(torch.float64)).clamp(min=1e-12)
+    r = torch.ones((w.shape[0],), dtype=torch.float64, device=w.device)
+    c = torch.ones((w.shape[1],), dtype=torch.float64, device=w.device)
+    for _ in range(2):
+        q_c = wq * c.unsqueeze(0)
+        num_r = ((w * q_c) * d_out.unsqueeze(0)).sum(dim=1)
+        den_r = ((q_c * q_c) * d_out.unsqueeze(0)).sum(dim=1).clamp(min=1e-12)
+        r = torch.where(den_r > 1e-12, (num_r / den_r).clamp(0.25, 4.0), torch.ones_like(r))
+        q_r = wq * r.unsqueeze(1)
+        num_c = ((w * q_r) * d_in.unsqueeze(1)).sum(dim=0)
+        den_c = ((q_r * q_r) * d_in.unsqueeze(1)).sum(dim=0).clamp(min=1e-12)
+        c = torch.where(den_c > 1e-12, (num_c / den_c).clamp(0.25, 4.0), torch.ones_like(c))
+    return r.to(weight.dtype), c.to(weight.dtype)

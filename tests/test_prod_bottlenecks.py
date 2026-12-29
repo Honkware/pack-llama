@@ -120,8 +120,8 @@ def test_topk_cakld_loss_matches_exact_fkl_and_backprops() -> None:
 
 def test_checkpoint_interval_passthrough(tmp_path: Path) -> None:
     from pack_llama.cli import build_parser
+    from pack_llama.core.specs import ModelTopology
     from pack_llama.runner import build_convert_argv
-    from pack_llama.specs import ModelTopology
 
     work = tmp_path / "convert_3.5bpw"
     work.mkdir()
@@ -173,7 +173,7 @@ def test_checkpoint_interval_passthrough(tmp_path: Path) -> None:
             str(tmp_path / "out"),
             "-b",
             "3.5",
-            "-cpi",
+            "--checkpoint-interval",
             "1800",
         ]
     )

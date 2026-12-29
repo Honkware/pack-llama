@@ -12,16 +12,16 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from pack_llama.polish import (
+    DenseSwiGLUMLP,
     EXL3GroupedProjection,
-    Qwen4DenseMLP,
-    Qwen4GroupedMoEExperts,
+    GroupedMoEExperts,
     _save_teacher_cache,
     exl3_bilateral_linear,
     grouped_mm_dispatch,
     polish_acceleration_status,
-    run_qwen4_exl3_polish,
+    run_trait_trunk_polish,
 )
-from pack_llama.polish.moe_grouped import (
+from pack_llama.polish.blocks.moe import (
     _BitrateGroup,
     _GroupedProjectionMeta,
     _reconstruct_grouped_weights,
@@ -76,7 +76,7 @@ def test_grouped_moe_forward_backward_matches_per_expert_with_empty_expert() -> 
     # Reference per-expert path.
     x_ref = x_base.clone().requires_grad_(True)
     ref_experts = [
-        Qwen4DenseMLP(
+        DenseSwiGLUMLP(
             gate_proj=_PerExpertBilateralLinear(w_g[e], suh_g[e], svh_g[e]),
             up_proj=_PerExpertBilateralLinear(w_u[e], suh_u[e], svh_u[e]),
             down_proj=_PerExpertBilateralLinear(w_d[e], suh_d[e], svh_d[e]),
@@ -95,7 +95,7 @@ def test_grouped_moe_forward_backward_matches_per_expert_with_empty_expert() -> 
 
     # Grouped path.
     x_grp = x_base.clone().requires_grad_(True)
-    grp_mod = Qwen4GroupedMoEExperts(
+    grp_mod = GroupedMoEExperts(
         gate_proj=EXL3GroupedProjection(w_g, svh_g, suh_g, is_rotated=True),
         up_proj=EXL3GroupedProjection(w_u, svh_u, suh_u, is_rotated=True),
         down_proj=EXL3GroupedProjection(w_d, svh_d, suh_d, is_rotated=True),
@@ -244,7 +244,7 @@ def test_grouped_mm_dispatch_zero_rows_and_reference() -> None:
 
 
 def test_qwen4_polish_grouped_moe_end_to_end_matches_per_expert(tmp_path: Path) -> None:
-    from test_qwen4_polish import _write_tiny_qwen4_ckpt
+    from test_trait_trunk_polish import _write_tiny_qwen4_ckpt
 
     base_ckpt = tmp_path / "base"
     _write_tiny_qwen4_ckpt(base_ckpt, seed=41)
@@ -265,7 +265,7 @@ def test_qwen4_polish_grouped_moe_end_to_end_matches_per_expert(tmp_path: Path) 
             calls["n"] += 1
             return ([t_val[0] + 2.0] if calls["n"] == 1 else [t_val[0].clone()]), None
 
-        res = run_qwen4_exl3_polish(
+        res = run_trait_trunk_polish(
             ckpt,
             ckpt,
             bits=3.5,
@@ -297,7 +297,8 @@ def test_qwen4_polish_grouped_moe_end_to_end_matches_per_expert(tmp_path: Path) 
 
 def test_qwen4_grouped_row_keys_export_unpack(tmp_path: Path) -> None:
     """Verify stacked [E, N] grouped export_fn._row_keys unpacks back to per-expert shard keys."""
-    from pack_llama.polish.qwen4_polish import _build_qwen4_runner_from_shards, parse_qwen4_config
+    from pack_llama.polish.blocks import parse_trait_trunk_config
+    from pack_llama.polish.blocks.trunk_builder import _build_trait_runner_from_shards
 
     ckpt = tmp_path / "rowkey_ckpt"
     ckpt.mkdir()
@@ -369,15 +370,15 @@ def test_qwen4_grouped_row_keys_export_unpack(tmp_path: Path) -> None:
             sd[f"{kp}.mul1"] = torch.zeros((1,), dtype=torch.int16)
     save_file(sd, str(ckpt / "model.safetensors"))
 
-    from pack_llama.contract import load_shard_map
-    from pack_llama.polish.qwen4_polish import _Qwen4FallbackCompressedLinear
+    from pack_llama.core.contract import load_shard_map
+    from pack_llama.polish.blocks import _FallbackCompressedLinear
 
-    res_tuple = _build_qwen4_runner_from_shards(
+    res_tuple = _build_trait_runner_from_shards(
         ckpt,
-        parse_qwen4_config(cfg),
+        parse_trait_trunk_config(cfg),
         load_shard_map(ckpt),
         torch.device("cpu"),
-        compressed_linear_cls=_Qwen4FallbackCompressedLinear,
+        compressed_linear_cls=_FallbackCompressedLinear,
         multi_gpu=False,
         use_grouped_moe=True,
     )

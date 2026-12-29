@@ -26,7 +26,7 @@ from .milp import (
     solve_joint_milp,
     write_recipe_yaml,
 )
-from .shaped_helpers import _is_hf_arch_unsupported_error
+from .shaped_pullback import _is_hf_arch_unsupported_error
 from .shaped_stream import measure_hout_diag_exl3_native
 
 

@@ -1,36 +1,35 @@
 # Architecture
 
-`pack-llama` wraps stock `exllamav3` conversion with a reversible, strictly layered pipeline. Checkpoints remain binary-compatible with upstream `exllamav3`.
+`pack-llama` wraps stock `exllamav3` conversion with a reversible, strictly layered pipeline. Output checkpoints stay binary-compatible with upstream `exllamav3` and end locally at contract verification and benchmarking.
 
 ## Tiered DAG
 
-Every top-level module and subpackage under `src/pack_llama/` belongs to one tier and may only import from the same or lower tiers. `tests/test_dag_acyclic.py` enforces 100% tier coverage, zero upward edges, zero package cycles, and zero intra-package file cycles.
+Every subpackage under `src/pack_llama/` belongs to one tier and may import only from the same or lower tiers. `tests/test_dag_acyclic.py` enforces 100% tier coverage, zero upward edges, zero package or intra-package cycles (including nested `polish/blocks`, `draft/heads`, and `cli`), a 1,200-line cap per module, no model-named or phase-named source filenames, and plain ASCII punctuation.
 
-| Tier | Modules | Responsibility |
+| Tier | Subpackages | Responsibility |
 |---:|---|---|
-| 0 | `specs`, `cuda_patch`, `calibrate`, `config`, `sym_ops`, `hooks`, `draft_opt`, `fast_2sided`, `mistral_convert`, `moe_batch` | Dataclasses, shared upper-tri/Cholesky ops, `Exl3HookStack`, CUDA patcher, fast 2-sided LDLQ, batched MoE hooks, calibration packing |
-| 1 | `traits`, `pool`, `hessian`, `fast_convert`, `yaqa_fast`, `mtp_opt` | Canonical model topology and trait detection, host probing, Hessian utilities, YAQA collection, DFly MTP optimization |
-| 2 | `contract`, `encode` | Stock EXL3 export contract verification, schema v2 provenance stamping, quantization hooks (`scales`, `kron`, `hooks`, `block_vo`) |
-| 3 | `geometry`, `polish` | Tensor role/geometry classification and post-quantization polish (`autograd`, `stage5`, `ridge`, `stream`) |
-| 4 | `allocate`, `eptp`, `verify` | GA-EB anchoring, HiGHS MCKP MILP allocation (`milp`, `sensitivity`, `recipe`, `shaped_sens`), EPTP, red-flag checks |
-| 5 | `draft`, `publish` | DFlash-2 drafter pipeline (`recipe`, `dfly`, `polish`, `eval`) and Xet/HF publishing with contract gate |
-| 6 | `runner` | Job orchestration (`hooks`, `convert_args`, `prep`, `orchestrator`) |
-| 7 | `cli`, `__init__` | Stdlib `argparse` CLI with lazy imports and lightweight package root |
+| 0 | `core` | Lean schemas (`specs`), YAML run configs (`config`), topology traits (`traits`), binary contract (`contract`), geometry (`geometry`), consolidated MXFP4/FP8 normalizer (`normalize`), host pool (`pool`), canonical symmetric pack/unpack kernels (`sym_ops`) |
+| 1 | `ldlq` | Hessian damping (`hessian`), zero-sync staircase solver (`ribbon_2s`), opt-in 2D push and jagged solvers (`push_2d`), unrotate and fingerprint cache helpers (`unrotate`), pinned state pool (`state_pool`), optional CUDA encoder patches (`ext_kernels`) |
+| 2 | `yaqa`, `encode` | 1-pass and streamed YAQA `H_out` collection (`dma`, `syrk`, `ckpt`, `moe_hout`, `stream_layers`, `collector`) and pure EXL3 scale/Kronecker/block-V/O math (`scales`, `kron`, `block_vo`, `scale_meta`) |
+| 3 | `calibration`, `exl3_adapter` | Calibration pools, prompts, decontamination, adaptive packs, D-optimal mix solver, CountSketch probe, and the single fail-loud `exllamav3` hook boundary (`stack`, `contract_check`, `patches_*`) |
+| 4 | `polish` | Autograd wrappers, Triton kernels, chunked skewed-FKL + OnQ loss streaming, teacher pre-head cache, closed-form ridge, in-place HF `AutoModel` surgery (`surgery_hf`, `trunk_surgery`, `trunk_engine`), trait-composed fallback blocks (`blocks/`), and shared `PolishEngine` (`engine`) |
+| 5 | `allocate`, `bench` | Sensitivity measurement (`sensitivity`, `block_kl`, `shaped_ldlq`, `shaped_stream`, `shaped_pullback`), HiGHS MCKP MILP (`milp`, `anchors`), EPTP (`eptp`), and local verification gates/stats (`verify_metrics`, `verify_gates`, `manifest`, `stats`, `runners`, `tier1`) |
+| 6 | `draft` | Speculative drafter recipes (`recipe`), embedded quantization (`quant`), acceptance-rate benchmarking (`eval`), and head adapters (`heads/{mtp,mtp_model,mtp_train,mtp_prompts,dfly,dfly_capture,dflash,dflash_ridge,dflash_opt}`) routed into `PolishEngine` |
+| 7 | `runner` | Conversion arg compilation (`convert_args`), preflight/normalization (`prep`), single-run orchestration (`orchestrator`), SC/batch/async I/O helpers (`job_stages`), and multi-rung ladder reuse (`ladder`) |
+| 8 | `cli`, `__init__` | Stdlib `argparse` CLI (`parser`, `commands`) exposing 9 verb-first subcommands with lazy imports |
 
-## Hook Lifecycle (`Exl3HookStack`)
+## Fail-Loud Adapter Boundary
 
-In-process monkey-patches against `exllamav3` are owned by `Exl3HookStack` (`src/pack_llama/hooks.py`). During `run_quant_job`, environment overrides (`EXL3_SIDE_QTENSORS_CACHE`), `fast_2sided` hooks, `encode` hooks, block V/O hooks, `moe_batch` hooks, and runner hooks are registered on one re-entrant LIFO stack. On normal exit or exception, every teardown callback runs in strict reverse order, stats are captured before hooks are removed, and individual teardown errors are collected without blocking remaining cleanups.
+All runtime monkey-patches against `exllamav3` live inside `src/pack_llama/exl3_adapter/` on one re-entrant LIFO `Exl3HookStack`. `attach_exl3_adapter(..., strict=True)` verifies expected callable symbols and signatures before patching and raises `Exl3AdapterDriftError` if upstream internals drift, with no duplicate fallback math. Explicit `PACK_LLAMA_DISABLE_*` environment variables are the sole opt-out path.
 
-## Canonical Shared Primitives
+## Generalized Polish Architecture
 
-Symmetric upper-triangular packing, unpacking, and batched Cholesky factorization live in `src/pack_llama/sym_ops.py`. Model topology and trait detection live in `src/pack_llama/traits.py` (`inspect_topology`); `contract.inspect_model_topology` delegates directly to it. Safe bounded safetensors header parsing (`MAX_SAFETENSORS_HEADER_BYTES = 64 MiB`) lives in `src/pack_llama/traits.py`.
+`PolishEngine` (`src/pack_llama/polish/engine.py`) drives both trunk and speculative-head optimization:
 
-## Lean Imports
+1. HF `AutoModel` submodule surgery (`surgery_hf.py` + `trunk_surgery.py`) swaps `nn.Linear`, 3D MoE expert banks, and non-differentiable linear-attention/PLE submodules in-place.
+2. Trait-composed blocks (`polish/blocks/`) run only when no HF `AutoModel` class can load the checkpoint architecture.
+3. Speculative heads (`draft/heads/`) implement `PolishTargetAdapter` and dispatch through `PolishEngine.polish_target`.
 
-`import pack_llama` and `pack-llama --help` avoid importing `torch`, `scipy`, `transformers`, and `exllamav3`. `src/pack_llama/cli.py` resolves `runner` symbols lazily via `_runner_attr` and module-level `__getattr__`. This is guarded by subprocess tests in `tests/test_lean_import.py`.
+## Provenance Schema v3
 
-## Provenance Schema v2
-
-`stamp_provenance` (`src/pack_llama/contract.py`) writes `quantization_config.json` with `pack_llama_method = "pack_llama_v2"` alongside stock EXL3 fields plus `schema_version: 2`, `package_version`, `git_sha`, `exllamav3_version`, `torch_version`, `cuda_version`, `hardware`, `config_digest` (SHA-256 of canonical sorted config JSON), and `created_at_utc`.
-
-`publish_checkpoint` enforces `assert_export_contract(root)` by default before uploading.
+`stamp_provenance` (`src/pack_llama/core/contract.py`) writes `quantization_config.json` with `pack_llama_method = "pack_llama_v3"` and `schema_version = 3` alongside stock EXL3 fields. Contract checks accept legacy `pack_llama_v2` and `honkquant_v1` checkpoints when auditing existing exports.

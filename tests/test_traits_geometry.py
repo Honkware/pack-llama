@@ -8,9 +8,13 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from pack_llama.geometry import classify_tensor_role, compute_tensor_geometry, inspect_checkpoint
-from pack_llama.specs import ArchTrait
-from pack_llama.traits import detect_traits, inspect_topology
+from pack_llama.core.geometry import (
+    classify_tensor_role,
+    compute_tensor_geometry,
+    inspect_checkpoint,
+)
+from pack_llama.core.specs import ArchTrait
+from pack_llama.core.traits import detect_traits, inspect_topology
 
 
 def test_detect_traits_zero_model_name_hardcoding() -> None:
@@ -307,7 +311,7 @@ def test_inspect_topology_dflash_draft_variants_and_target_distinction(tmp_path:
 
 
 def test_geometry_dflash_fc_kernel_projection_and_bare_norms() -> None:
-    from pack_llama.geometry import _FORCE_BF16_NAME_RE
+    from pack_llama.core.geometry import _FORCE_BF16_NAME_RE
 
     for fc_name in ("fc.weight", "encoder.fc.weight", "fc"):
         role, idx = classify_tensor_role(fc_name)

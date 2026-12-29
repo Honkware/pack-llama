@@ -10,19 +10,18 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.hessian import (
+from pack_llama.ldlq.hessian import (
     accumulate_moe_hessians_with_cold_supplement,
     generate_feed_boundary_vectors,
     shrink_lw_qis,
 )
-from pack_llama.yaqa_fast import (
+from pack_llama.yaqa import collect_yaqa_1pass
+from pack_llama.yaqa.dma import (
     _apply_row_token_weight_scale,
     _fallback_slice_8k_rows,
-    _finalize_moe_accum_state,
-    _init_moe_accum_state,
     _load_cal_token_weights_and_multimodal,
-    collect_yaqa_1pass,
 )
+from pack_llama.yaqa.moe_hout import _finalize_moe_accum_state, _init_moe_accum_state
 
 
 def test_generate_feed_boundary_vectors_router_verified_topk() -> None:
@@ -188,7 +187,7 @@ def test_yaqa_fallback_slice_8k_rows_50_50_split() -> None:
 def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    import pack_llama.yaqa_fast as yf
+    import pack_llama.yaqa.collector as yf_col
 
     torch.manual_seed(77)
 
@@ -237,7 +236,7 @@ def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
             m.lm_head,
         ),
     )
-    monkeypatch.setattr(yf, "_import_yaqa_hessians", lambda: fake_yh)
+    monkeypatch.setattr(yf_col, "_import_yaqa_hessians", lambda: fake_yh)
 
     out_dir = tmp_path / "h_out"
     saved = collect_yaqa_1pass(

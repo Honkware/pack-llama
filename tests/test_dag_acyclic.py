@@ -1,57 +1,42 @@
-"""AST-based acyclic tier DAG checker (package + intra-package) and forbidden-import guard."""
+"""AST-based 9-tier DAG, nested cycle, LoC budget, naming hygiene, and punctuation guards."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
-PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src" / "pack_llama"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_ROOT = REPO_ROOT / "src" / "pack_llama"
 
 MODULE_TIERS: dict[str, int] = {
-    # Tier 0: leaf specs, primitives, standalone helpers
-    "specs": 0,
-    "cuda_patch": 0,
-    "calibrate": 0,
-    "cal_prompts": 0,
-    "cal_pools": 0,
-    "decontam": 0,
-    "config": 0,
-    "sym_ops": 0,
-    "hooks": 0,
-    "draft_opt": 0,
-    "fast_2sided": 0,
-    "mistral_convert": 0,
-    "moe_batch": 0,
-    # Tier 1: traits, host probing, hessian math, standalone converters/drafter opts
-    "traits": 1,
-    "pool": 1,
-    "hessian": 1,
-    "fast_convert": 1,
-    "yaqa_fast": 1,
-    "mtp_opt": 1,
-    # Tier 2: binary contract and quantization hooks
-    "contract": 2,
+    "core": 0,
+    "ldlq": 1,
+    "yaqa": 2,
     "encode": 2,
-    "cal_probe": 2,
-    # Tier 3: geometry and polish
-    "geometry": 3,
-    "polish": 3,
-    # Tier 4: bit allocation, EPTP, verification
-    "allocate": 4,
-    "eptp": 4,
-    "verify": 4,
-    "bench": 4,
-    # Tier 5: drafter pipeline and publishing
-    "draft": 5,
-    "publish": 5,
-    # Tier 6: orchestrator
-    "runner": 6,
-    # Tier 7: CLI and package entry
-    "cli": 7,
-    "__init__": 7,
+    "calibration": 3,
+    "exl3_adapter": 3,
+    "polish": 4,
+    "allocate": 5,
+    "bench": 5,
+    "draft": 6,
+    "runner": 7,
+    "cli": 8,
+    "__init__": 8,
 }
 
+MAX_MODULE_LOC = 1200
 FORBIDDEN_ROOT_IMPORTS: frozenset[str] = frozenset({"honkquant", "blockquant"})
+FORBIDDEN_FILENAME_TOKENS: tuple[str, ...] = (
+    "qwen",
+    "glimmer",
+    "mistral",
+    "nemochonk",
+    "llama3",
+    "stage5",
+    "phase4",
+    "publish",
+    "_helpers",
+)
 
 
 def _top_level_units() -> set[str]:
@@ -65,10 +50,11 @@ def _top_level_units() -> set[str]:
 
 
 def _extract_file_imports(path: Path) -> tuple[set[str], set[str], set[str]]:
-    """Return (top_level_internal_targets, intra_package_targets, root_external_imports)."""
+    """Return (top_level_internal_targets, intra_pkg_rel_targets, root_external_imports)."""
     rel = path.relative_to(PACKAGE_ROOT)
-    is_subpkg = len(rel.parts) > 1
-    subpkg = rel.parts[0] if is_subpkg else None
+    parts_dir = rel.parts[:-1]
+    is_subpkg = bool(parts_dir)
+    subpkg = parts_dir[0] if is_subpkg else None
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     top_internal: set[str] = set()
     intra_internal: set[str] = set()
@@ -82,8 +68,14 @@ def _extract_file_imports(path: Path) -> tuple[set[str], set[str], set[str]]:
                 external_roots.add(root)
                 if root == "pack_llama" and len(parts) >= 2:
                     top_internal.add(parts[1])
-                    if is_subpkg and parts[1] == subpkg and len(parts) >= 3:
-                        intra_internal.add(parts[2])
+                    if (
+                        is_subpkg
+                        and parts[1] == subpkg
+                        and len(parts) >= 3
+                        and parts[1 : len(parts_dir) + 1] == list(parts_dir)
+                        and len(parts) > len(parts_dir) + 1
+                    ):
+                        intra_internal.add(parts[len(parts_dir) + 1])
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if node.level == 0 and mod:
@@ -92,29 +84,43 @@ def _extract_file_imports(path: Path) -> tuple[set[str], set[str], set[str]]:
                 external_roots.add(root)
                 if root == "pack_llama" and len(parts) >= 2:
                     top_internal.add(parts[1])
-                    if is_subpkg and parts[1] == subpkg and len(parts) >= 3:
-                        intra_internal.add(parts[2])
-            elif node.level == 1:
-                if is_subpkg:
+                    if (
+                        is_subpkg
+                        and parts[1] == subpkg
+                        and len(parts) >= 3
+                        and parts[1 : len(parts_dir) + 1] == list(parts_dir)
+                        and len(parts) > len(parts_dir) + 1
+                    ):
+                        intra_internal.add(parts[len(parts_dir) + 1])
+            elif node.level in (1, 2, 3):
+                # Resolve relative import anchor depth from rel.parts[:-1].
+                if node.level == 1:
                     if mod:
-                        intra_internal.add(mod.split(".")[0])
-                    else:
+                        target_parts = [*parts_dir, *mod.split(".")]
+                        if target_parts and target_parts[: len(parts_dir)] == list(parts_dir):
+                            intra_internal.add(target_parts[len(parts_dir)])
+                    elif is_subpkg:
                         for alias in node.names:
                             if alias.name != "*":
                                 intra_internal.add(alias.name.split(".")[0])
-                elif mod:
-                    top_internal.add(mod.split(".")[0])
                 else:
-                    for alias in node.names:
-                        if alias.name != "*":
-                            top_internal.add(alias.name.split(".")[0])
-            elif node.level == 2 and is_subpkg:
-                if mod:
-                    top_internal.add(mod.split(".")[0])
-                else:
-                    for alias in node.names:
-                        if alias.name != "*":
-                            top_internal.add(alias.name.split(".")[0])
+                    up = node.level - 1
+                    anchor = parts_dir[:-up] if up <= len(parts_dir) else ()
+                    if not anchor:
+                        if mod:
+                            top_internal.add(mod.split(".")[0])
+                        else:
+                            for alias in node.names:
+                                if alias.name != "*":
+                                    top_internal.add(alias.name.split(".")[0])
+                    elif mod:
+                        # Relative jump inside a nested subpackage (e.g. polish/blocks -> polish/*).
+                        first = mod.split(".")[0]
+                        if anchor[0] == subpkg and len(anchor) == 1:
+                            # Cross-sibling import within same top-level subpackage.
+                            top_internal.add(subpkg)
+                        else:
+                            intra_internal.add(first)
     return top_internal, intra_internal, external_roots
 
 
@@ -198,13 +204,15 @@ def test_pack_llama_strictly_acyclic_tier_dag() -> None:
 
 
 def test_subpackages_strictly_acyclic() -> None:
-    subpkgs = sorted(
-        d
-        for d in PACKAGE_ROOT.iterdir()
-        if d.is_dir() and d.name != "__pycache__" and (d / "__init__.py").is_file()
+    pkg_dirs = sorted(
+        {
+            p.parent
+            for p in PACKAGE_ROOT.rglob("__init__.py")
+            if "__pycache__" not in p.parts and p.parent != PACKAGE_ROOT
+        }
     )
-    assert subpkgs, "expected at least one subpackage"
-    for pkg_dir in subpkgs:
+    assert pkg_dirs, "expected nested subpackages"
+    for pkg_dir in pkg_dirs:
         files = sorted(p for p in pkg_dir.glob("*.py") if p.name != "__init__.py")
         names = {p.stem for p in files}
         graph: dict[str, set[str]] = {}
@@ -212,4 +220,46 @@ def test_subpackages_strictly_acyclic() -> None:
             _, intra_targets, _ = _extract_file_imports(py_file)
             graph[py_file.stem] = {t for t in intra_targets if t in names and t != py_file.stem}
         cycle = _find_cycle(graph)
-        assert cycle is None, f"Intra-package cycle in {pkg_dir.name}: {' -> '.join(cycle)}"
+        rel_dir = pkg_dir.relative_to(PACKAGE_ROOT)
+        assert cycle is None, f"Intra-package cycle in {rel_dir}: {' -> '.join(cycle)}"
+
+
+def test_source_file_loc_budget() -> None:
+    oversized: list[str] = []
+    for py_file in sorted(PACKAGE_ROOT.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        loc = len(py_file.read_text(encoding="utf-8").splitlines())
+        if loc > MAX_MODULE_LOC:
+            rel = py_file.relative_to(PACKAGE_ROOT)
+            oversized.append(f"{rel}: {loc} lines > {MAX_MODULE_LOC}")
+    assert not oversized, "Source files exceed LoC budget:\n" + "\n".join(oversized)
+
+
+def test_source_filenames_model_and_phase_agnostic() -> None:
+    bad: list[str] = []
+    for py_file in sorted(PACKAGE_ROOT.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        low = py_file.name.lower()
+        hits = [tok for tok in FORBIDDEN_FILENAME_TOKENS if tok in low]
+        if hits:
+            rel = py_file.relative_to(PACKAGE_ROOT)
+            bad.append(f"{rel}: forbidden token(s) {hits}")
+    assert not bad, "Forbidden source filenames:\n" + "\n".join(bad)
+
+
+def test_repo_zero_em_and_en_dashes() -> None:
+    scan_paths: list[Path] = [REPO_ROOT / "README.md"]
+    for sub in ("src", "tests", "docs", "configs", "bench"):
+        root = REPO_ROOT / sub
+        if root.is_dir():
+            for ext in ("*.py", "*.md", "*.yaml", "*.yml"):
+                scan_paths.extend(p for p in root.rglob(ext) if "__pycache__" not in p.parts)
+    hits: list[str] = []
+    for path in sorted(set(scan_paths)):
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if "\u2014" in line or "\u2013" in line:
+                hits.append(f"{path.relative_to(REPO_ROOT)}:{lineno}")
+    assert not hits, "Found em/en dash characters:\n" + "\n".join(hits)

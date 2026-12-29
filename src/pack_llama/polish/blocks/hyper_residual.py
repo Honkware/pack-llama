@@ -38,7 +38,7 @@ class _FrozenCastLinear(nn.Module):
         return y.to(x.dtype)
 
 
-class _Qwen4FallbackCompressedLinear(nn.Module):
+class _FallbackCompressedLinear(nn.Module):
     """Minimal EXL3BilateralAutograd wrapper used when Qwen4 polish runs standalone."""
 
     def __init__(
@@ -123,7 +123,7 @@ class _Qwen4FallbackCompressedLinear(nn.Module):
         )
 
 
-class Qwen4GatedResidual(nn.Module):
+class GatedResidualConnection(nn.Module):
     """Exact differentiable 4-stream GatedResidual matching exllamav3 hyperconnections.py."""
 
     def __init__(
@@ -182,7 +182,7 @@ class Qwen4GatedResidual(nn.Module):
         return mixed
 
 
-class Qwen4PLELayer(nn.Module):
+class PerLayerEmbeddingBlock(nn.Module):
     """Differentiable PLE gate + dilated short conv matching exllamav3 modules/ple.py."""
 
     def __init__(
@@ -280,7 +280,7 @@ class Qwen4PLELayer(nn.Module):
         if emb is None:
             if self._ple_embedding_fn is None or token_history is None:
                 raise ValueError(
-                    "Qwen4PLELayer requires either emb or (token_history + ple_embedding_fn)"
+                    "PerLayerEmbeddingBlock requires either emb or (token_history + ple_embedding_fn)"
                 )
             with torch.no_grad():
                 emb = self._ple_embedding_fn(token_history)
@@ -288,7 +288,7 @@ class Qwen4PLELayer(nn.Module):
         return out
 
 
-class Qwen4DenseMLP(nn.Module):
+class DenseSwiGLUMLP(nn.Module):
     """SwiGLU MLP used for Qwen4 dense blocks and MoE shared experts."""
 
     def __init__(self, gate_proj: nn.Module, up_proj: nn.Module, down_proj: nn.Module) -> None:
@@ -301,17 +301,17 @@ class Qwen4DenseMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x).float()).to(x.dtype) * self.up_proj(x))
 
 
-class Qwen4DecoderBlock(nn.Module):
+class TraitDecoderBlock(nn.Module):
     """Single Qwen4 decoder block with 4-stream GatedResidual hyper-connections."""
 
     def __init__(
         self,
-        attn_hc: Qwen4GatedResidual,
+        attn_hc: GatedResidualConnection,
         attn: nn.Module,
-        mlp_hc: Qwen4GatedResidual,
+        mlp_hc: GatedResidualConnection,
         mlp: nn.Module,
         *,
-        ple: Qwen4PLELayer | None = None,
+        ple: PerLayerEmbeddingBlock | None = None,
     ) -> None:
         super().__init__()
         self.ple = ple

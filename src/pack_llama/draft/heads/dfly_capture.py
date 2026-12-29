@@ -74,7 +74,7 @@ def capture_draft_hessians_prefill(
     from exllamav3.modules import Linear
     from safetensors.torch import save_file
 
-    from ..hessian import pack_upper_tri
+    from ...ldlq.hessian import pack_upper_tri
 
     h_root = Path(hess_dir)
     h_root.mkdir(parents=True, exist_ok=True)

@@ -7,15 +7,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from pack_llama.fast_2sided import (
+from pack_llama.core.sym_ops import (
     _PackedSymHandle,
-    install_fast_2sided_hooks,
     pack_tril_fast,
-    remove_fast_2sided_hooks,
-    ribbon_ldlq_2hess,
     unpack_sym_fast,
     unpack_tril_fast,
 )
+from pack_llama.exl3_adapter.patches_2sided import (
+    install_fast_2sided_hooks,
+    remove_fast_2sided_hooks,
+)
+from pack_llama.ldlq.ribbon_2s import ribbon_ldlq_2hess
 
 
 def _reference_stock_ldlq_2hess(
@@ -279,7 +281,7 @@ def test_packed_sym_handle_diag_matches_dense() -> None:
 
 def test_encode_hooks_stack_kron_refit_and_sign_search_with_packed_2sided_hout() -> None:
     from pack_llama import encode as enc_mod
-    from pack_llama.config import BUILT_IN_DEFAULTS, EFFORT_PRESETS
+    from pack_llama.core.config import BUILT_IN_DEFAULTS, EFFORT_PRESETS
 
     assert BUILT_IN_DEFAULTS["kron_refit"] is True
     assert BUILT_IN_DEFAULTS["salience_suh"] is False
@@ -325,7 +327,9 @@ def test_encode_hooks_stack_kron_refit_and_sign_search_with_packed_2sided_hout()
         sign_search_trials=4,
         refit_rounds=2,
     )
-    enc_mod.install_exl3_hooks(enc_cfg, target_module=qmod)
+    __import__(
+        "pack_llama.exl3_adapter.patches_encode", fromlist=["install_exl3_hooks"]
+    ).install_exl3_hooks(enc_cfg, target_module=qmod)
     try:
         qa = {"H_out": hout_handle, "seed": 0, "scaled_hessian": True}
         _aos, _w, _gs, su_out, sv_out = qmod.regularize(
@@ -350,12 +354,14 @@ def test_encode_hooks_stack_kron_refit_and_sign_search_with_packed_2sided_hout()
         assert calls.get("kron_refit", 0) >= 1
         assert calls.get("kron_refit_batch", 0) >= 2
     finally:
-        enc_mod.remove_exl3_hooks(target_module=qmod)
+        __import__(
+            "pack_llama.exl3_adapter.patches_encode", fromlist=["remove_exl3_hooks"]
+        ).remove_exl3_hooks(target_module=qmod)
         remove_fast_2sided_hooks(f_handle)
 
 
 def test_packed_sym_with_diag_div_and_lout_fingerprint_content() -> None:
-    from pack_llama.fast_2sided import _lout_fingerprint
+    from pack_llama.ldlq.unrotate import _lout_fingerprint
 
     gen = torch.Generator().manual_seed(77)
     n = 32

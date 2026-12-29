@@ -9,6 +9,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from pack_llama.bench.verify_metrics import (
+    check_super_weight_preservation,
+    compute_divergence_64,
+    compute_tempquant_table,
+    detect_reasoning_loop,
+    fit_global_tempquant,
+)
 from pack_llama.polish import (
     DiagonalFisherTrustRegion,
     EXL3BilateralAutograd,
@@ -21,13 +28,6 @@ from pack_llama.polish import (
     exl3_svh_linear,
     should_run_polish,
     validate_reconstruct_slice_args,
-)
-from pack_llama.verify import (
-    check_super_weight_preservation,
-    compute_divergence_64,
-    compute_tempquant_table,
-    detect_reasoning_loop,
-    fit_global_tempquant,
 )
 
 

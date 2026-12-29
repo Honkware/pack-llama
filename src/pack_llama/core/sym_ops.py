@@ -128,6 +128,12 @@ if _HAS_TRITON:
         tl.store(packed_ptr + idx, vals, mask=valid)
 
 
+else:
+    _unpack_sym_scaled_kernel = None
+    _pack_tril_kernel = None
+    _unpack_tril_kernel = None
+    _pack_sym_kernel = None
+
 
 def symmetrize(mat: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
     """Return 0.5 * (mat + mat^T) detached in target dtype."""
@@ -418,7 +424,9 @@ def block_tri_diag(packed: torch.Tensor, dim: int, block: int = 64) -> torch.Ten
     return torch.cat(diag_parts, dim=0)[:dim]
 
 
-def block_tri_scale_diag(packed: torch.Tensor, dim: int, scale: torch.Tensor, block: int = 64) -> None:
+def block_tri_scale_diag(
+    packed: torch.Tensor, dim: int, scale: torch.Tensor, block: int = 64
+) -> None:
     """Apply diagonal congruence scaling D @ H @ D in-place to a PACK_BLOCK upper-tri tensor."""
     nb = (dim + block - 1) // block
     blocks = packed.view(nb * (nb + 1) // 2, block, block)

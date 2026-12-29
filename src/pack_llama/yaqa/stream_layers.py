@@ -381,7 +381,6 @@ def collect_yaqa_batch_over_layer(
         out = layer_forward_fn(mod, x_in) if layer_forward_fn is not None else mod(x_in)
         return out[0] if isinstance(out, tuple) else out
 
-    # Step 1: Embed all calibration rows once.
     acts: list[torch.Tensor] = [embed_fn(row).detach().cpu() for row in cal_rows]
     per_layer_act_bytes = sum(a.numel() * a.element_size() for a in acts)
     total_act_bytes = per_layer_act_bytes * int(num_layers)
@@ -413,7 +412,6 @@ def collect_yaqa_batch_over_layer(
                 unload_layer_fn(l_idx, layer_mod)
                 del layer_mod
 
-        # Step 3: Compute dL/dh gradients at lm_head for all rows and samples.
         grads: list[list[torch.Tensor]] = [
             [lm_head_grad_fn(acts[r_idx], r_idx, k).detach().cpu() for k in range(n_samples)]
             for r_idx in range(n_rows)

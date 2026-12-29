@@ -44,7 +44,15 @@ def install_fast_2sided_hooks(
     Returns a handle dict that can be passed to `remove_fast_2sided_hooks`.
     """
     if env_disabled("PACK_LLAMA_DISABLE_FAST_2SIDED"):
-        return {"exl3_quant_mod": exl3_quant_mod, "convert_mod": convert_mod, "originals": {}, "conv_originals": {}, "unrot_cache": {}, "pinned_pool": None, "gpu_state_stats": {"disabled": True}}
+        return {
+            "exl3_quant_mod": exl3_quant_mod,
+            "convert_mod": convert_mod,
+            "originals": {},
+            "conv_originals": {},
+            "unrot_cache": {},
+            "pinned_pool": None,
+            "gpu_state_stats": {"disabled": True},
+        }
     originals: dict[str, Any] = {}
     conv_originals: dict[str, Any] = {}
     cache_root = Path(lout_cache_dir) if lout_cache_dir else None
@@ -794,5 +802,6 @@ def remove_fast_2sided_hooks(handle: dict[str, Any]) -> None:
     pool = handle.get("pinned_pool")
     if pool is not None and hasattr(pool, "clear"):
         pool.clear()
+
 
 __all__ = ["install_fast_2sided_hooks", "remove_fast_2sided_hooks"]

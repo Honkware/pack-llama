@@ -13,7 +13,7 @@ import torch
 
 from ..core.contract import VALID_EXL3_BITS
 from ..core.specs import POLISH_AUTO_MAX_BPW, POLISH_HARD_DISABLE_BPW
-from .stream import (
+from .loss_stream import (
     _can_use_hgemm,
     prepare_fp16_with_pow2_scale,
     run_unified_chunked_skewed_fkl,

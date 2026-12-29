@@ -8,13 +8,9 @@ from typing import Any
 import pytest
 import torch
 
-import pack_llama.fast_2sided as f2s
-from pack_llama.fast_2sided import (
-    _antidiag_gather_perm,
-    _antidiag_scatter_de,
-    _is_diagonal_lout,
-    ldlq_2hess_fast,
-)
+import pack_llama.core.sym_ops as f2s
+from pack_llama.ldlq.ribbon_2s import _is_diagonal_lout, ldlq_2hess_fast
+from pack_llama.ldlq.unrotate import _antidiag_gather_perm, _antidiag_scatter_de
 
 
 def _reference_stock_ldlq_2hess(

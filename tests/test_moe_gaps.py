@@ -16,13 +16,13 @@ from safetensors.torch import load_file, save_file
 
 import pack_llama.allocate as alloc_mod
 from pack_llama.allocate import (
-    _compute_exact_logit_fisher_diag,
     build_adjoint_milp_recipe_streamed,
     measure_hout_diag_exl3_native,
     measure_shaped_noise_sensitivities,
 )
-from pack_llama.contract import inspect_model_topology
-from pack_llama.geometry import inspect_checkpoint
+from pack_llama.allocate.shaped_pullback import _compute_exact_logit_fisher_diag
+from pack_llama.core.contract import inspect_model_topology
+from pack_llama.core.geometry import inspect_checkpoint
 from pack_llama.runner import (
     QuantJobConfig,
     _measure_hout_diag_with_fallback,
@@ -869,11 +869,10 @@ def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kro
     from pack_llama import encode as enc_mod
     from pack_llama.encode import (
         Exl3HookConfig,
-        install_exl3_hooks,
         refit_scales_kronecker_batch_fp16,
         refit_scales_kronecker_fp16,
-        remove_exl3_hooks,
     )
+    from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
 
     torch.manual_seed(101)
     bsz, k_dim, n_dim = 6, 32, 24
@@ -971,10 +970,9 @@ def test_select_low_kurtosis_hadamard_signs_exact_and_scaled_ldl_nonconstant_byp
         _ACTIVE_HOOKS,
         Exl3HookConfig,
         _block_fwht,
-        install_exl3_hooks,
-        remove_exl3_hooks,
         select_low_kurtosis_hadamard_signs,
     )
+    from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
 
     torch.manual_seed(55)
     k_dim, n_dim, had_k, had_n = 64, 64, 32, 32
@@ -1025,7 +1023,7 @@ def test_select_low_kurtosis_hadamard_signs_exact_and_scaled_ldl_nonconstant_byp
 
 
 def test_pack_upper_triangle_matches_pack_upper_tri_and_cpu_neff() -> None:
-    from pack_llama.hessian import _adaptive_neff_quadratic_weights, pack_upper_tri
+    from pack_llama.ldlq.hessian import _adaptive_neff_quadratic_weights, pack_upper_tri
     from pack_llama.runner import pack_upper_triangle
 
     torch.manual_seed(19)

@@ -186,7 +186,7 @@ def _finalize_moe_accum_state(
 
     feed_counts = [0] * num_experts
     if feed_cold_experts and router_weight is not None and cold_tau > 0:
-        from .hessian import generate_feed_boundary_vectors
+        from ..ldlq.hessian import generate_feed_boundary_vectors
 
         base_counts = state["counts"]
         for e in range(num_experts):

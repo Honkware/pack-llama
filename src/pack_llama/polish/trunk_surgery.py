@@ -298,7 +298,6 @@ def prepare_teacher_and_cache(
                 shard_tensors[rel] = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
         return shard_tensors[rel].get(key)
 
-
     return {
         "train_batches": train_batches,
         "eff_token_weights_in": eff_token_weights_in,
@@ -328,7 +327,9 @@ def apply_exl3_decoder_surgery(
     polish_suh: bool,
     polish_norms: bool,
     polish_bias: bool,
-) -> tuple[list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]], int]:
+) -> tuple[
+    list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]], int
+]:
     """Replace quantized decoder nn.Linear submodules in-place with compressed EXL3 wrappers."""
     shard_tensors: dict[str, dict[str, torch.Tensor]] = {}
 
@@ -491,6 +492,5 @@ def apply_exl3_decoder_surgery(
 
     if not trainable:
         return [], used_compressed
-
 
     return trainable, used_compressed

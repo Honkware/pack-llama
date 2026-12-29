@@ -10,9 +10,10 @@ import torch
 import torch.nn as nn
 
 from pack_llama.polish import autograd as ag_mod
-from pack_llama.polish import moe_grouped as moeg_mod
-from pack_llama.polish import stage5 as s5_mod
-from pack_llama.polish import stream as str_mod
+from pack_llama.polish import loss_stream as str_mod
+from pack_llama.polish import surgery_hf as s5_surg_mod
+from pack_llama.polish import teacher_cache as s5_cache_mod
+from pack_llama.polish.blocks import moe as moeg_mod
 
 
 class _DummyDecoderLayer(nn.Module):
@@ -76,7 +77,7 @@ def test_b1_zero_dropout_guard_passes_at_zero_and_sets_stride(
     mdl = _DummyModel(num_layers=6, dropout_p=0.0, config=cfg)
     mdl.eval()
 
-    info = s5_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
+    info = s5_surg_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
     assert info["training_enabled"] is True
     assert info["gc_enabled"] is True
     assert info["failed_closed"] is False
@@ -95,7 +96,7 @@ def test_b1_zero_dropout_guard_passes_at_zero_and_sets_stride(
     ]
 
     monkeypatch.setenv("PACK_LLAMA_STAGE5_CKPT_STRIDE", "3")
-    info3 = s5_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
+    info3 = s5_surg_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
     assert info3["ckpt_stride"] == 3
     assert [bool(layer.gradient_checkpointing) for layer in mdl.model.layers] == [
         True,
@@ -113,7 +114,7 @@ def test_b1_zero_dropout_guard_pins_submodule_and_fails_closed_on_config(
     monkeypatch.delenv("PACK_LLAMA_DISABLE_GC_TRAIN", raising=False)
     cfg_zero = SimpleNamespace(attention_dropout=0.0, hidden_dropout=0.0)
     mdl = _DummyModel(num_layers=2, dropout_p=0.1, config=cfg_zero)
-    info = s5_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
+    info = s5_surg_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
     assert info["training_enabled"] is True
     assert info["failed_closed"] is False
     assert len(info["pinned_dropouts"]) == 2
@@ -127,7 +128,7 @@ def test_b1_zero_dropout_guard_pins_submodule_and_fails_closed_on_config(
 
     cfg_nested = SimpleNamespace(text_config=SimpleNamespace(attention_dropout=0.1))
     mdl_bad = _DummyModel(num_layers=2, dropout_p=0.0, config=cfg_nested)
-    info_bad = s5_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl_bad)
+    info_bad = s5_surg_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl_bad)
     assert info_bad["training_enabled"] is False
     assert info_bad["gc_enabled"] is False
     assert info_bad["failed_closed"] is True
@@ -138,7 +139,7 @@ def test_b1_zero_dropout_guard_pins_submodule_and_fails_closed_on_config(
 def test_b1_zero_dropout_guard_env_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PACK_LLAMA_DISABLE_GC_TRAIN", "1")
     mdl = _DummyModel(num_layers=2, dropout_p=0.0, config=SimpleNamespace(attention_dropout=0.0))
-    info = s5_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
+    info = s5_surg_mod._enable_train_for_grad_ckpt_with_zero_dropout_guard(mdl)
     assert info["training_enabled"] is False
     assert info["gc_enabled"] is False
     assert info["reason"] == "disabled_by_env"
@@ -149,14 +150,16 @@ def test_b2_length_bucketed_planner_and_mbs4_vs_mbs1_grad_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seq_lens = [512, 1536, 512, 512, 3072, 1536, 512, 512]
-    groups = s5_mod._plan_length_bucketed_microbatches(
+    groups = s5_cache_mod._plan_length_bucketed_microbatches(
         list(range(len(seq_lens))), seq_lens, base_mbs=2
     )
     assert groups == [[0, 2, 3, 6], [1, 5], [4], [7]]
 
     monkeypatch.setenv("PACK_LLAMA_STAGE5_MBS", "1")
-    assert s5_mod._resolve_stage5_mbs(4) == 1
-    assert s5_mod._plan_length_bucketed_microbatches([0, 1, 2], [512, 512, 512], base_mbs=1) == [
+    assert s5_cache_mod._resolve_stage5_mbs(4) == 1
+    assert s5_cache_mod._plan_length_bucketed_microbatches(
+        [0, 1, 2], [512, 512, 512], base_mbs=1
+    ) == [
         [0],
         [1],
         [2],
@@ -253,7 +256,9 @@ def test_b2_length_bucketed_planner_and_mbs4_vs_mbs1_grad_parity(
         torch.randint(0, 32, (1, 6)),
     ]
     ref_h = [enc(b).to(torch.float16) for b in seq_batches]
-    bat_h = s5_mod._collect_pre_head_batched(enc, seq_batches, get_pre_head_fn=lambda m, b: m(b))
+    bat_h = s5_cache_mod._collect_pre_head_batched(
+        enc, seq_batches, get_pre_head_fn=lambda m, b: m(b)
+    )
     for h_r, h_b in zip(ref_h, bat_h, strict=True):
         assert torch.equal(h_r, h_b)
 
@@ -323,7 +328,7 @@ def test_b3_unified_weighted_fkl_and_fused_onq_parity() -> None:
         assert torch.allclose(h_s_got.grad, h_s_ref.grad, rtol=1e-5, atol=1e-6)
 
         # _chunked_kl_per_token parity at alpha=0.0.
-        kl_got = s5_mod._chunked_kl_per_token(
+        kl_got = s5_surg_mod._chunked_kl_per_token(
             h_s_ref.detach(),
             h_t,
             w_head,
@@ -515,7 +520,7 @@ def test_reg_high3_try_finally_restores_teacher_train_and_gc_flags() -> None:
     import ast
     from pathlib import Path
 
-    src = Path("src/pack_llama/polish/stage5.py").read_text(encoding="utf-8")
+    src = Path("src/pack_llama/polish/trunk_engine.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_exl3_torch_polish"

@@ -18,32 +18,30 @@ import torch
 from ..allocate import (
     default_allowed_bits,
 )
-from ..config import EFFORT_PRESETS, normalize_effort
-from ..contract import (
+from ..bench.verify_metrics import evaluate_red_flags
+from ..core.config import EFFORT_PRESETS, normalize_effort
+from ..core.contract import (
     inspect_model_topology,
     min_cal_seqlen,
     read_safetensors_header,
     validate_export_contract,
 )
-from ..pool import probe_host
-from ..specs import (
+from ..core.pool import probe_host
+from ..core.specs import (
     POLISH_AUTO_MAX_BPW,
     POLISH_HARD_DISABLE_BPW,
     ArchTrait,
     DiagReport,
     HostProfile,
     ModelTopology,
+    QuantJobConfig,
+    parse_device_indices,
     resolve_polish_auto_action,
 )
-from ..verify import evaluate_red_flags
-from .hooks import (
-    _DECODER_LINEAR_SUFFIXES,
-    _DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES,
-    _DFLASH_DRAFT_TOP_LINEAR_KEYS,
-    QuantJobConfig,
-    _optional_import,
-    parse_device_indices,
-)
+
+_DECODER_LINEAR_SUFFIXES = ("_proj.weight", ".w1.weight", ".w2.weight", ".w3.weight")
+_DFLASH_DRAFT_TOP_LINEAR_KEYS = ("fc.weight", "encoder.fc.weight")
+_DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES = (".kernel_projection.weight",)
 
 
 def parse_primary_device(devices: str | None) -> str:
@@ -485,7 +483,7 @@ def format_preflight_banner(plan: dict[str, Any]) -> str:
 
 def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None) -> Path:
     """Stamp pack_llama_v2 provenance into quantization_config.json without altering stock EXL3 fields."""
-    from ..contract import stamp_provenance as _stamp_provenance
+    from ..core.contract import stamp_provenance as _stamp_provenance
 
     return _stamp_provenance(out_dir, extra=extra)
 
@@ -502,28 +500,27 @@ def inspect_model(
     profile_out: Path | str | None = None,
 ) -> dict[str, Any]:
     """Stage 1: inspect model topology, traits, and optional checkpoint geometry (0 VRAM)."""
-    traits_mod = _optional_import("traits")
-    geometry_mod = _optional_import("geometry")
-    p = Path(model_path)
+    from ..core.geometry import inspect_checkpoint
+    from ..core.traits import inspect_topology
 
-    if traits_mod is not None and hasattr(traits_mod, "inspect_topology"):
-        try:
-            topo = traits_mod.inspect_topology(p)
-        except Exception:
-            topo = inspect_model_topology(model_path)
-    else:
+    p = Path(model_path)
+    try:
+        topo = inspect_topology(p)
+    except (
+        Exception
+    ):  # ignore: fall back to lightweight config topology when safetensors incomplete
         topo = inspect_model_topology(model_path)
 
     detected_traits = topo.traits
     layers_geo: list[dict[str, Any]] = []
     pinned_bf16: list[str] = []
     scan_summary: dict[str, int] = {}
-    if geometry_mod is not None and p.is_dir() and hasattr(geometry_mod, "inspect_checkpoint"):
+    if p.is_dir():
         try:
             try:
-                _, scanned = geometry_mod.inspect_checkpoint(p, summary_out=scan_summary)
+                _, scanned = inspect_checkpoint(p, summary_out=scan_summary)
             except TypeError:
-                _, scanned = geometry_mod.inspect_checkpoint(p)
+                _, scanned = inspect_checkpoint(p)
             for item in scanned:
                 entry = {
                     "name": item.name,
@@ -582,18 +579,15 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
     profile = probe_host(work_dir)
     exl3_spec = importlib.util.find_spec("exllamav3")
     has_exllamav3 = exl3_spec is not None
-    cuda_patch_mod = _optional_import("cuda_patch")
+    from ..ldlq.ext_kernels import verify_cuda_patch
+
     viterbi_v2_ready = False
-    if (
-        has_exllamav3
-        and cuda_patch_mod is not None
-        and hasattr(cuda_patch_mod, "verify_cuda_patch")
-    ):
+    if has_exllamav3:
         origin = getattr(exl3_spec, "origin", None)
         if origin:
             qdir = Path(origin).parent / "exllamav3_ext" / "quant"
             if qdir.is_dir():
-                status = cuda_patch_mod.verify_cuda_patch(qdir)
+                status = verify_cuda_patch(qdir)
                 viterbi_v2_ready = bool(status) and all(status.values())
 
     triton_gather_ready = False
@@ -923,3 +917,23 @@ def _measure_hout_diag_with_fallback(
             del hf_model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def maybe_normalize_consolidated_input(
+    in_dir: Path | str,
+    work_dir: Path | str,
+    *,
+    log: Any = None,
+) -> Path:
+    """Auto-normalize consolidated MXFP4/FP8 checkpoints into HF layout under work_dir."""
+    from ..core.normalize import normalize_consolidated_checkpoint
+    from ..core.traits import is_consolidated_mxfp4_checkpoint
+
+    src = Path(in_dir)
+    if not is_consolidated_mxfp4_checkpoint(src):
+        return src
+    dst = Path(work_dir) / "normalized_hf"
+    if (dst / "config.json").is_file() and (dst / "model.safetensors.index.json").is_file():
+        return dst
+    normalize_consolidated_checkpoint(src, dst, log=log)
+    return dst

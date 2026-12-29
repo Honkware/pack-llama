@@ -19,7 +19,9 @@ def _ref_winsorized_quadratic_weights(rw: torch.Tensor, winsor_q: float = 0.99) 
 
 
 def test_winsorized_quadratic_weights_parity_no_sync() -> None:
-    from pack_llama.runner import _winsorized_quadratic_weights
+    from pack_llama.exl3_adapter.patches_ptq import (
+        winsorized_quadratic_weights as _winsorized_quadratic_weights,
+    )
 
     torch.manual_seed(7)
     cases = [
@@ -40,7 +42,7 @@ def test_winsorized_quadratic_weights_parity_no_sync() -> None:
 
 
 def test_moe_eb_shared_hessian_fast_parity_and_cold() -> None:
-    from pack_llama.hessian import moe_eb_shared_hessian, moe_eb_shared_hessian_fast
+    from pack_llama.ldlq.hessian import moe_eb_shared_hessian, moe_eb_shared_hessian_fast
 
     torch.manual_seed(13)
     d = 32
@@ -79,7 +81,10 @@ def test_moe_eb_shared_hessian_fast_parity_and_cold() -> None:
 
 
 def test_fast_original_h_defaults_cache_false() -> None:
-    from pack_llama.fast_2sided import install_fast_2sided_hooks, remove_fast_2sided_hooks
+    from pack_llama.exl3_adapter.patches_2sided import (
+        install_fast_2sided_hooks,
+        remove_fast_2sided_hooks,
+    )
 
     seen_cache: list[bool] = []
 
@@ -100,7 +105,7 @@ def test_fast_original_h_defaults_cache_false() -> None:
 
 
 def test_adaptive_moe_batch_budgets() -> None:
-    from pack_llama import moe_batch
+    from pack_llama.exl3_adapter import patches_moe as moe_batch
 
     # 16 GB low VRAM, 128 SMs
     with (
@@ -142,7 +147,7 @@ def test_adaptive_moe_batch_budgets() -> None:
 
 
 def test_install_moe_batch_hooks_and_restore() -> None:
-    from pack_llama import moe_batch
+    from pack_llama.exl3_adapter import patches_moe as moe_batch
 
     cleared = {"n": 0}
 
@@ -180,7 +185,8 @@ def test_install_moe_batch_hooks_and_restore() -> None:
 
 
 def test_encode_cache_scaled_ldl_opt_out() -> None:
-    from pack_llama.encode import Exl3HookConfig, install_exl3_hooks, remove_exl3_hooks
+    from pack_llama.encode import Exl3HookConfig
+    from pack_llama.exl3_adapter.patches_encode import install_exl3_hooks, remove_exl3_hooks
 
     def _mock_scaled_ldl(h, su, qa):
         return h

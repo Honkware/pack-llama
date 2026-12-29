@@ -276,7 +276,7 @@ def chunk_gated_delta_rule_differentiable(
     )
 
 
-class Qwen4GDNLayer(nn.Module):
+class GatedDeltaNetLayer(nn.Module):
     """Differentiable GatedDeltaNet block matching exllamav3 gated_delta_net.py."""
 
     def __init__(

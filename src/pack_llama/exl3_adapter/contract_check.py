@@ -51,7 +51,9 @@ def require_symbols(
     """
     if mod is None:
         hint = f" (or set {disable_env}=1 to disable)" if disable_env else ""
-        raise Exl3AdapterDriftError(f"{module_label} is unavailable; required {list(symbols)}{hint}")
+        raise Exl3AdapterDriftError(
+            f"{module_label} is unavailable; required {list(symbols)}{hint}"
+        )
 
     missing: list[str] = []
     for sym in symbols:

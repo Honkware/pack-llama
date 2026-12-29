@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from pack_llama.pool import (
+from pack_llama.core.pool import (
     PoolEvent,
     PoolTask,
     ShmLayerRing,
@@ -15,7 +15,7 @@ from pack_llama.pool import (
     probe_host,
     step_pool,
 )
-from pack_llama.specs import GpuInfo
+from pack_llama.core.specs import GpuInfo
 
 
 def _make_gpus(specs: list[tuple[str, float, float]]) -> tuple[GpuInfo, ...]:

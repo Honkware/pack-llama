@@ -19,7 +19,7 @@ from .milp import (
     _move_tensor_tree,
 )
 from .shaped_ldlq import _load_mod_deferred
-from .shaped_helpers import (
+from .shaped_pullback import (
     _act_and_deriv_sq,
     _apply_norm_2d,
     _collapse_state_2d,

@@ -17,9 +17,9 @@ from typing import Any
 
 import torch
 
+from pack_llama.core.sym_ops import pack_upper_tri, unpack_upper_tri
 from pack_llama.encode.kron import refit_scales_kronecker_batch_fp16, refit_scales_kronecker_fp16
-from pack_llama.fast_2sided import ribbon_ldlq_2hess
-from pack_llama.sym_ops import pack_upper_tri, unpack_upper_tri
+from pack_llama.ldlq.ribbon_2s import ribbon_ldlq_2hess
 
 
 def _git_sha() -> str:

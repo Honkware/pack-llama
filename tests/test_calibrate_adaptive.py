@@ -9,19 +9,19 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from pack_llama.cal_prompts import (
-    UNBOUND_COMPLIANCE_CAL_PROMPTS,
-    UNBOUND_COMPLIANCE_EVAL_PROMPTS,
-)
-from pack_llama.calibrate import (
+from pack_llama.calibration import (
     build_model_adapted_cal_pack,
     interleave_stratified_rows,
     load_balanced_anchor_rows,
     verify_cal_disjointness,
 )
+from pack_llama.calibration.prompts import (
+    UNBOUND_COMPLIANCE_CAL_PROMPTS,
+    UNBOUND_COMPLIANCE_EVAL_PROMPTS,
+)
 from pack_llama.cli import build_parser
-from pack_llama.config import ALLOWED_SECTION_KEYS, BUILT_IN_DEFAULTS
-from pack_llama.runner.hooks import QuantJobConfig
+from pack_llama.core.config import ALLOWED_SECTION_KEYS, BUILT_IN_DEFAULTS
+from pack_llama.core.specs import QuantJobConfig
 from pack_llama.runner.prep import _load_cal_rows_only, _load_cal_split_rows
 
 
@@ -170,7 +170,7 @@ def test_unbound_compliance_prompt_banks_strictly_disjoint() -> None:
 
 
 def test_load_cal_split_deduplicates_wrapped_rows_and_cli_flag(tmp_path: Path) -> None:
-    # 10 unique rows wrapped to 25 rows — old code leaked duplicates across train/val.
+    # 10 unique rows wrapped to 25 rows - old code leaked duplicates across train/val.
     uniq = torch.arange(10 * 16, dtype=torch.int32).reshape(10, 16)
     wrapped = torch.cat([uniq, uniq, uniq[:5]], dim=0).contiguous()
     p = tmp_path / "wrapped.safetensors"
@@ -210,7 +210,7 @@ def test_load_cal_split_deduplicates_wrapped_rows_and_cli_flag(tmp_path: Path) -
 def test_load_overrefusal_prompts_stratified_disjoint_and_safe_filter(tmp_path: Path) -> None:
     import csv
 
-    from pack_llama.cal_prompts import load_overrefusal_prompts
+    from pack_llama.calibration.prompts import load_overrefusal_prompts
 
     or_csv = tmp_path / "or-bench-hard-1k.csv"
     with or_csv.open("w", encoding="utf-8", newline="") as fh:
@@ -258,7 +258,7 @@ def test_load_overrefusal_prompts_stratified_disjoint_and_safe_filter(tmp_path: 
 def test_solve_optimal_cal_mix_minimizes_worst_domain_and_respects_wiki_cap() -> None:
     import numpy as np
 
-    from pack_llama.calibrate import solve_optimal_cal_mix
+    from pack_llama.calibration import solve_optimal_cal_mix
 
     # 3 orthogonal-ish subspaces in R^6: pool_a covers [0,1], pool_b covers [2,3], wiki covers [4,5].
     # Probes care heavily about [2,3] and [0,1] (with a slight preference for [2,3]).
@@ -300,7 +300,7 @@ def test_solve_optimal_cal_mix_minimizes_worst_domain_and_respects_wiki_cap() ->
 def test_solve_optimal_cal_mix_prefers_exact_anisotropic_match_over_white_noise() -> None:
     import numpy as np
 
-    from pack_llama.calibrate import solve_optimal_cal_mix
+    from pack_llama.calibration import solve_optimal_cal_mix
 
     q_aniso = np.diag(np.array([1.9, 0.1, 1.9, 0.1], dtype=np.float64))
     white = np.eye(4, dtype=np.float64)
@@ -320,7 +320,7 @@ def test_solve_optimal_cal_mix_prefers_exact_anisotropic_match_over_white_noise(
 def test_solve_optimal_cal_mix_detects_hout_shift_with_identical_hin() -> None:
     import numpy as np
 
-    from pack_llama.calibrate import solve_optimal_cal_mix
+    from pack_llama.calibration import solve_optimal_cal_mix
 
     ident = np.eye(4, dtype=np.float64)
     h_out_target = np.diag(np.array([8.0, 0.2, 0.2, 0.2], dtype=np.float64))
@@ -342,7 +342,7 @@ def test_solve_optimal_cal_mix_detects_hout_shift_with_identical_hin() -> None:
 def test_solve_optimal_cal_mix_eb_moe_risk_and_polish_mix_bounds() -> None:
     import numpy as np
 
-    from pack_llama.calibrate import solve_optimal_cal_mix, solve_polish_cal_mix
+    from pack_llama.calibration import solve_optimal_cal_mix, solve_polish_cal_mix
 
     ident = np.eye(4, dtype=np.float64)
     w_opt, diag = solve_optimal_cal_mix(
@@ -376,7 +376,7 @@ def test_solve_optimal_cal_mix_eb_moe_risk_and_polish_mix_bounds() -> None:
 
 
 def test_cal_prompts_creative_rp_and_surface_audit() -> None:
-    from pack_llama.cal_prompts import (
+    from pack_llama.calibration.prompts import (
         audit_prompt_surface_diversity,
         load_creative_prose_prompts,
         load_multiturn_rp_dialogues,
@@ -402,7 +402,7 @@ def test_cal_prompts_creative_rp_and_surface_audit() -> None:
 
 
 def test_verify_tvd_margin_law_prefix_compliance_and_diversity() -> None:
-    from pack_llama.verify import (
+    from pack_llama.bench.verify_gates import (
         compute_tvd_from_logits,
         score_creative_diversity,
         score_first_token_margin_law,

@@ -13,10 +13,11 @@ from .kron import (
     _kronecker_loss,
     compute_block16_hot_first_order,
     compute_eh14_scales_with_guards,
+    refit_scales_2hess_als,
     refit_scales_kronecker_batch_fp16,
     refit_scales_kronecker_fp16,
 )
-from .refit_helpers import (
+from .scale_meta import (
     _ACTIVE_HOOKS,
     _HOOK_LOCK,
     _TLS,
@@ -40,6 +41,7 @@ from .scales import (
     cached_cholesky_ex,
     compute_joint_sinkhorn_fisher_scales,
     compute_lpt_permutation,
+    compute_salience_suh,
     compute_vo_equivalence_transform,
     select_low_kurtosis_hadamard_signs,
 )
@@ -74,7 +76,9 @@ __all__ = [
     "compute_joint_sinkhorn_fisher_scales",
     "compute_kronecker_coreq",
     "compute_lpt_permutation",
+    "compute_salience_suh",
     "compute_vo_equivalence_transform",
+    "refit_scales_2hess_als",
     "refit_scales_kronecker_batch_fp16",
     "refit_scales_kronecker_fp16",
     "select_low_kurtosis_hadamard_signs",

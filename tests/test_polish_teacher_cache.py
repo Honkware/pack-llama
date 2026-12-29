@@ -19,7 +19,8 @@ from pack_llama.polish import (
     _teacher_cache_fingerprint,
     run_exl3_torch_polish,
 )
-from pack_llama.polish import stage5 as stage5_mod
+from pack_llama.polish import trunk_engine as engine_mod
+from pack_llama.polish import trunk_surgery as surg_mod
 
 
 def test_teacher_cache_roundtrip_and_fingerprint(tmp_path: Path) -> None:
@@ -145,9 +146,10 @@ def test_stage5_env_teacher_cache_autosave_reuse_and_invalidation(
         calls.append(len(tr_b) + len(va_b))
         return h_tr_ref, h_va_ref, lm_head_ref, 1.25, 30.0
 
-    monkeypatch.setattr(stage5_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
+    monkeypatch.setattr(engine_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
+    monkeypatch.setattr(surg_mod, "_collect_streamed_teacher_pre_head", _fake_collect)
     monkeypatch.setattr(
-        stage5_mod, "_build_skeleton_from_quant_dir", lambda *_a, **_kw: torch.nn.Module()
+        surg_mod, "_build_skeleton_from_quant_dir", lambda *_a, **_kw: torch.nn.Module()
     )
 
     # Run 1 (miss): collects once and auto-saves atomically to PACK_LLAMA_TEACHER_CACHE.
@@ -479,9 +481,9 @@ def test_stage5_non_streamed_teacher_cache_miss_frees_teacher_and_hit_skips_hf_l
         replaced_linear_weakrefs.append(weakref.ref(skel.model.layers[0].proj))
         return skel
 
-    monkeypatch.setattr(stage5_mod, "_build_skeleton_from_quant_dir", _fake_skeleton)
+    monkeypatch.setattr(surg_mod, "_build_skeleton_from_quant_dir", _fake_skeleton)
     monkeypatch.setattr(
-        stage5_mod,
+        surg_mod,
         "_reconstruct_exl3_unit_weight",
         lambda *_a, **_kw: w_unit_q.clone(),
     )
