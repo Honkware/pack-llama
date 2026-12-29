@@ -563,14 +563,22 @@ def write_multiscale_cal(
     pad_token_id: int = 0,
     max_cols: int = 8192,
     token_weights: Sequence[Sequence[float]] | None = None,
+    tmask: Sequence[Sequence[float]] | None = None,
+    pool_labels: Sequence[str] | None = None,
 ) -> Path:
-    """Write stock exllamav3 cal.safetensors with native variable-length 'lengths' and optional 'token_weights'."""
+    """Write stock exllamav3 cal.safetensors with lengths and optional token_weights/tmask/pool_ids."""
+    import json
+
     if not rows:
         raise ValueError("rows must be non-empty")
     if token_weights is not None and len(token_weights) != len(rows):
         raise ValueError(
             f"token_weights length ({len(token_weights)}) must match rows ({len(rows)})"
         )
+    if tmask is not None and len(tmask) != len(rows):
+        raise ValueError(f"tmask length ({len(tmask)}) must match rows ({len(rows)})")
+    if pool_labels is not None and len(pool_labels) != len(rows):
+        raise ValueError(f"pool_labels length ({len(pool_labels)}) must match rows ({len(rows)})")
     trimmed = [list(r[:max_cols]) for r in rows]
     cols = max(len(r) for r in trimmed)
     ids = torch.full((len(trimmed), cols), pad_token_id, dtype=torch.int32)
@@ -591,9 +599,28 @@ def write_multiscale_cal(
             if w_row:
                 weights_t[i, : len(w_row)] = torch.tensor(w_row, dtype=torch.float32)
         tensors["token_weights"] = weights_t
+    if tmask is not None:
+        mask_t = torch.zeros((len(trimmed), cols), dtype=torch.float32)
+        for i, r in enumerate(trimmed):
+            m_row = list(tmask[i][: len(r)])
+            if len(m_row) != len(r):
+                raise ValueError(
+                    f"tmask[{i}] length ({len(m_row)}) must match trimmed row length ({len(r)})"
+                )
+            if m_row:
+                mask_t[i, : len(m_row)] = torch.tensor(m_row, dtype=torch.float32)
+        tensors["tmask"] = mask_t
+    metadata: dict[str, str] | None = None
+    if pool_labels is not None:
+        pool_names = sorted({str(lbl) for lbl in pool_labels})
+        name_to_id = {nm: idx for idx, nm in enumerate(pool_names)}
+        tensors["pool_ids"] = torch.tensor(
+            [name_to_id[str(lbl)] for lbl in pool_labels], dtype=torch.int32
+        )
+        metadata = {"pool_names": json.dumps(pool_names)}
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, str(path))
+    save_file(tensors, str(path), metadata=metadata)
     return path
 
 

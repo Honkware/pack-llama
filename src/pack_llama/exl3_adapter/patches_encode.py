@@ -518,7 +518,12 @@ def install_exl3_hooks(
                         ho_eff: Any = None
                     else:
                         ho_eff = ho_meta if ho_meta is not None else ho
-                        ho_chk = _coerce_hout_tensor(ho_eff)
+                        ho_chk = _coerce_hout_tensor(
+                            ho_eff,
+                            pr_target=active_cfg.hout_pr_target,
+                            rho_max=active_cfg.hout_rho_max,
+                            diag_cap=active_cfg.hout_diag_cap,
+                        )
                         if (
                             ho_meta is None
                             and ho_chk is not None

@@ -136,6 +136,7 @@ def test_reversible_pack_llama_hooks_and_pre_ldl_order() -> None:
             "ungated_moe_affinity_experts": 2,
             "eb_shared_hessian_calls": 2,
             "viterbi_v2_enabled": 1,
+            "capture_tmask_calls": 0,
         }
 
     # Verify pre-block_ldl hot_first ordering permutes H before block_ldl and unpermutes weight_q + encoded.
@@ -283,7 +284,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
         ),
         topo,
     )
-    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "yaqa"
+    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "auto"
     assert "-hreg" in argv_h and argv_h[argv_h.index("-hreg") + 1] == "0.1"
     assert "-h1" not in argv_h
 
@@ -1555,7 +1556,7 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
         ),
         topo,
     )
-    assert argv_yaqa[argv_yaqa.index("--out_scales") + 1] == "yaqa"
+    assert argv_yaqa[argv_yaqa.index("--out_scales") + 1] == "auto"
 
     # plan_preflight exposes compressed_exl3_fits and compat wrapper does not break.
     host = HostProfile(

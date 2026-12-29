@@ -350,11 +350,23 @@ def exl3_svh_linear(
     return EXL3SvhAutograd.apply(x, svh, suh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear)
 
 
+def ste_bf16(x: torch.Tensor) -> torch.Tensor:
+    """Straight-through estimator simulating BF16 storage rounding during forward."""
+    return x + (x.to(torch.bfloat16).to(x.dtype) - x).detach()
+
+
 _EXT_SCRATCH_FWD: dict[tuple[int, int], torch.Tensor] = {}
 _EXT_SCRATCH_BWD: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _EXT_SCRATCH_BWD_WORK: dict[tuple[int, int, int, int, int], dict[str, torch.Tensor]] = {}
 _CUDA_BF16_OK: bool | None = None
 _L2_CACHE_BYTES: dict[int, int] = {}
+
+
+def clear_autograd_scratch_caches() -> None:
+    """Release cached EXL3 autograd scratch tensors after Stage-5 polish finishes."""
+    _EXT_SCRATCH_FWD.clear()
+    _EXT_SCRATCH_BWD.clear()
+    _EXT_SCRATCH_BWD_WORK.clear()
 
 
 def _cuda_bf16_supported() -> bool:

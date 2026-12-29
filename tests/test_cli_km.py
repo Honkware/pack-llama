@@ -433,10 +433,13 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(
     monkeypatch.setattr("pack_llama.polish.run_exl3_torch_polish", _fake_polish)
     monkeypatch.setattr(
         orch_mod,
-        "_load_cal_split_rows",
+        "_load_polish_bundle",
         lambda *a, **kw: (
             [torch.zeros(1, 8, dtype=torch.long)],
             [torch.zeros(1, 8, dtype=torch.long)],
+            None,
+            None,
+            None,
         ),
     )
     monkeypatch.setattr(orch_mod, "assert_export_contract", lambda *a, **kw: None)

@@ -172,6 +172,64 @@ def _add_shared_quant_args(parser: argparse.ArgumentParser, *, bits_help: str) -
         "--no-onq", dest="no_onq", action="store_true", help="Disable OnQ anti-loop loss term"
     )
     parser.add_argument(
+        "--polish-train-data",
+        dest="polish_train_data",
+        default=None,
+        help="Optional polish training safetensors pack",
+    )
+    parser.add_argument(
+        "--polish-general-val",
+        dest="polish_general_val",
+        default=None,
+        help="Optional held-out general validation safetensors pack for dual-domain guard",
+    )
+    parser.add_argument(
+        "--polish-max-general-regress",
+        dest="polish_max_general_regress",
+        type=float,
+        default=None,
+        help="Max allowed relative regression on general validation KLD",
+    )
+    parser.add_argument(
+        "--hout-pr-target",
+        dest="hout_pr_target",
+        type=float,
+        default=None,
+        help="PR-targeted H_out shrinkage floor (0 disables)",
+    )
+    parser.add_argument(
+        "--hout-rho-max",
+        dest="hout_rho_max",
+        type=float,
+        default=None,
+        help="Max retention weight for PR-targeted H_out shrinkage",
+    )
+    parser.add_argument(
+        "--hout-diag-cap",
+        dest="hout_diag_cap",
+        type=float,
+        default=None,
+        help="Max H_out diagonal ratio cap",
+    )
+    parser.add_argument(
+        "--no-up-down-fold",
+        dest="no_up_down_fold",
+        action="store_true",
+        help="Disable pre-quant SwiGLU/GeGLU up->down folding",
+    )
+    parser.add_argument(
+        "--no-ssm-norm-fold",
+        dest="no_ssm_norm_fold",
+        action="store_true",
+        help="Disable pre-quant SSM norm->o_proj folding",
+    )
+    parser.add_argument(
+        "--enable-rms-norm-fold",
+        dest="enable_rms_norm_fold",
+        action="store_true",
+        help="Enable opt-in RMSNorm input folding",
+    )
+    parser.add_argument(
         "--sign-search", dest="sign_search", action="store_true", help="Enable Hadamard sign search"
     )
     parser.add_argument(
@@ -489,6 +547,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bn.add_argument(
         "--kv-modes", dest="kv_modes", default="fp16", help="Comma-separated KV cache modes"
+    )
+    bn.add_argument(
+        "--profile",
+        dest="profile",
+        choices=("main", "unbound"),
+        default="main",
+        help="Benchmark profile (main or unbound)",
+    )
+    bn.add_argument(
+        "--suites",
+        dest="suites",
+        default="wiki2,owt,selfgen",
+        help="Comma-separated held-out evaluation suites",
+    )
+    bn.add_argument(
+        "--selfgen-trace",
+        dest="selfgen_trace",
+        default=None,
+        help="Held-out BF16 self-gen trace JSON path",
+    )
+    bn.add_argument(
+        "--baseline-dir",
+        dest="baseline_dir",
+        default=None,
+        help="Optional baseline EXL3 checkpoint directory for parity check",
     )
     bn.add_argument(
         "--manifest-path",

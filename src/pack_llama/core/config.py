@@ -82,6 +82,9 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "auto_hout",
             "probe_bpw",
             "mode",
+            "hout_pr_target",
+            "hout_rho_max",
+            "hout_diag_cap",
         }
     ),
     "encode": frozenset(
@@ -98,6 +101,9 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "fp16_gauge_balance",
             "moe_affinity_eps",
             "sigma_reg_out_floor",
+            "enable_up_down_fold",
+            "enable_ssm_norm_fold",
+            "enable_rms_norm_fold",
         }
     ),
     "polish": frozenset(
@@ -110,6 +116,9 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "auto_polish_mix",
             "onpolicy_frac",
             "disable_onq",
+            "train_data",
+            "general_val",
+            "max_general_regress",
         }
     ),
     "eptp": frozenset({"enabled", "max_tensors"}),
@@ -145,6 +154,9 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "auto_hout": False,
     "probe_bpw": 2.5,
     "alloc_mode": "auto",
+    "hout_pr_target": 0.05,
+    "hout_rho_max": 0.95,
+    "hout_diag_cap": 16.0,
     "salience_suh": False,
     "sinkhorn_fisher": True,
     "slab_out_scales": True,
@@ -157,14 +169,20 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "fp16_gauge_balance": True,
     "moe_affinity_eps": 0.01,
     "sigma_reg_out_floor": 0.05,
+    "enable_up_down_fold": True,
+    "enable_ssm_norm_fold": True,
+    "enable_rms_norm_fold": False,
     "polish_mode": "auto",
     "polish_norms": True,
     "polish_ulp_snap": True,
-    "polish_huber_delta": -1.0,
-    "polish_conf_gamma": 0.5,
+    "polish_huber_delta": 0.0,
+    "polish_conf_gamma": 0.0,
     "auto_polish_mix": True,
     "polish_onpolicy_frac": None,
     "disable_onq": False,
+    "polish_train_data": None,
+    "polish_general_val": None,
+    "polish_max_general_regress": None,
     "eptp_enabled": False,
     "eptp_max_tensors": 48,
     "no_swap": False,
@@ -188,6 +206,9 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("alloc", "auto_hout"): "auto_hout",
     ("alloc", "probe_bpw"): "probe_bpw",
     ("alloc", "mode"): "alloc_mode",
+    ("alloc", "hout_pr_target"): "hout_pr_target",
+    ("alloc", "hout_rho_max"): "hout_rho_max",
+    ("alloc", "hout_diag_cap"): "hout_diag_cap",
     ("encode", "salience_suh"): "salience_suh",
     ("encode", "sinkhorn_fisher"): "sinkhorn_fisher",
     ("encode", "slab_out_scales"): "slab_out_scales",
@@ -200,6 +221,9 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("encode", "fp16_gauge_balance"): "fp16_gauge_balance",
     ("encode", "moe_affinity_eps"): "moe_affinity_eps",
     ("encode", "sigma_reg_out_floor"): "sigma_reg_out_floor",
+    ("encode", "enable_up_down_fold"): "enable_up_down_fold",
+    ("encode", "enable_ssm_norm_fold"): "enable_ssm_norm_fold",
+    ("encode", "enable_rms_norm_fold"): "enable_rms_norm_fold",
     ("polish", "mode"): "polish_mode",
     ("polish", "norms"): "polish_norms",
     ("polish", "ulp_snap"): "polish_ulp_snap",
@@ -208,6 +232,9 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("polish", "auto_polish_mix"): "auto_polish_mix",
     ("polish", "onpolicy_frac"): "polish_onpolicy_frac",
     ("polish", "disable_onq"): "disable_onq",
+    ("polish", "train_data"): "polish_train_data",
+    ("polish", "general_val"): "polish_general_val",
+    ("polish", "max_general_regress"): "polish_max_general_regress",
     ("eptp", "enabled"): "eptp_enabled",
     ("eptp", "max_tensors"): "eptp_max_tensors",
     ("runtime", "no_swap"): "no_swap",
@@ -382,6 +409,9 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "auto_hout": bool(resolved.get("auto_hout", False)),
             "probe_bpw": float(resolved.get("probe_bpw", 2.5)),
             "mode": str(resolved.get("alloc_mode", "auto")),
+            "hout_pr_target": float(resolved.get("hout_pr_target", 0.05)),
+            "hout_rho_max": float(resolved.get("hout_rho_max", 0.95)),
+            "hout_diag_cap": float(resolved.get("hout_diag_cap", 16.0)),
         },
         "encode": {
             "salience_suh": bool(resolved.get("salience_suh", False)),
@@ -396,13 +426,16 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "fp16_gauge_balance": bool(resolved.get("fp16_gauge_balance", True)),
             "moe_affinity_eps": float(resolved.get("moe_affinity_eps", 0.01)),
             "sigma_reg_out_floor": float(resolved.get("sigma_reg_out_floor", 0.05)),
+            "enable_up_down_fold": bool(resolved.get("enable_up_down_fold", True)),
+            "enable_ssm_norm_fold": bool(resolved.get("enable_ssm_norm_fold", True)),
+            "enable_rms_norm_fold": bool(resolved.get("enable_rms_norm_fold", False)),
         },
         "polish": {
             "mode": str(resolved.get("polish_mode", "auto")),
             "norms": bool(resolved.get("polish_norms", True)),
             "ulp_snap": bool(resolved.get("polish_ulp_snap", True)),
-            "huber_delta": float(resolved.get("polish_huber_delta", -1.0)),
-            "conf_gamma": float(resolved.get("polish_conf_gamma", 0.5)),
+            "huber_delta": float(resolved.get("polish_huber_delta", 0.0)),
+            "conf_gamma": float(resolved.get("polish_conf_gamma", 0.0)),
             "auto_polish_mix": bool(resolved.get("auto_polish_mix", True)),
             **(
                 {"onpolicy_frac": float(resolved["polish_onpolicy_frac"])}
@@ -410,6 +443,21 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
                 else {}
             ),
             "disable_onq": bool(resolved.get("disable_onq", False)),
+            "train_data": (
+                str(resolved["polish_train_data"])
+                if resolved.get("polish_train_data") is not None
+                else None
+            ),
+            "general_val": (
+                str(resolved["polish_general_val"])
+                if resolved.get("polish_general_val") is not None
+                else None
+            ),
+            **(
+                {"max_general_regress": float(resolved["polish_max_general_regress"])}
+                if resolved.get("polish_max_general_regress") is not None
+                else {}
+            ),
         },
         "eptp": {
             "enabled": bool(resolved.get("eptp_enabled", False)),

@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..core.geometry import classify_tensor_role
 from ..core.specs import ArchTrait
 from ..encode.scale_meta import Exl3HookConfig
 from .contract_check import (
@@ -20,6 +21,7 @@ from .contract_check import (
 from .patches_2sided import install_fast_2sided_hooks, remove_fast_2sided_hooks
 from .patches_block_vo import install_block_vo_hooks, remove_block_vo_hooks
 from .patches_encode import install_exl3_hooks, remove_exl3_hooks
+from .patches_fold import install_algebraic_fold_hooks, remove_algebraic_fold_hooks
 from .patches_moe import (
     DISABLE_MOE_BATCH_ENV,
     adaptive_batch_chunk_elems,
@@ -52,7 +54,13 @@ def attach_exl3_adapter(
     lout_cache_dir: str | Path | None = None,
     vision_cache_dir: str | Path | None = None,
     refit_chunk: int = 32768,
+    hout_pr_target: float = 0.05,
+    hout_rho_max: float = 0.95,
+    hout_diag_cap: float = 16.0,
     enable_block_vo: bool = True,
+    enable_up_down_fold: bool = True,
+    enable_ssm_norm_fold: bool = True,
+    enable_rms_norm_fold: bool = False,
     enable_moe_batch: bool = True,
     enable_ptq_hooks: bool = True,
     ptq_kwargs: dict[str, Any] | None = None,
@@ -94,6 +102,7 @@ def attach_exl3_adapter(
         "fast_2sided": None,
         "encode": None,
         "block_vo": None,
+        "algebraic_fold": None,
         "moe_batch": None,
         "ptq": None,
     }
@@ -109,12 +118,19 @@ def attach_exl3_adapter(
                 lout_cache_dir=lout_cache_dir,
                 vision_cache_dir=vision_cache_dir,
                 refit_chunk=refit_chunk,
+                hout_pr_target=hout_pr_target,
+                hout_rho_max=hout_rho_max,
+                hout_diag_cap=hout_diag_cap,
             ),
             remove_fast_2sided_hooks,
         )
     summary["encode"] = stack.install(
         "encode_hooks",
-        lambda: install_exl3_hooks(encode_config, target_module=qmod),
+        lambda: install_exl3_hooks(
+            encode_config,
+            role_resolver=lambda k: classify_tensor_role(k)[0],
+            target_module=qmod,
+        ),
         lambda _h: remove_exl3_hooks(target_module=qmod),
     )
     if enable_block_vo and convert_mod is not None:
@@ -123,6 +139,20 @@ def attach_exl3_adapter(
             lambda: install_block_vo_hooks(convert_mod, traits=traits),
             lambda h: remove_block_vo_hooks(convert_mod, h),
         )
+    if (
+        enable_up_down_fold or enable_ssm_norm_fold or enable_rms_norm_fold
+    ) and convert_mod is not None:
+        summary["algebraic_fold"] = stack.install(
+            "algebraic_fold",
+            lambda: install_algebraic_fold_hooks(
+                convert_mod,
+                enable_up_down_fold=enable_up_down_fold,
+                enable_ssm_norm_fold=enable_ssm_norm_fold,
+                enable_rms_norm_fold=enable_rms_norm_fold,
+                traits=traits,
+            ),
+            lambda h: remove_algebraic_fold_hooks(convert_mod, h),
+        )
     if enable_moe_batch:
         summary["moe_batch"] = stack.enter_context(
             "moe_batch",
@@ -130,6 +160,7 @@ def attach_exl3_adapter(
         )
     if enable_ptq_hooks:
         opts = dict(ptq_kwargs or {})
+        opts.setdefault("hout_diag_cap", hout_diag_cap)
         summary["ptq"] = stack.enter_context(
             "ptq_hooks",
             install_ptq_hooks(
@@ -156,6 +187,7 @@ __all__ = [
     "build_ungated_moe_affinity_hook",
     "clamp_slab_scales",
     "env_disabled",
+    "install_algebraic_fold_hooks",
     "install_block_vo_hooks",
     "install_exl3_hooks",
     "install_fast_2sided_hooks",
@@ -163,6 +195,7 @@ __all__ = [
     "install_ptq_hooks",
     "partition_gpu_pairs",
     "quantize_with_pre_ldl_order",
+    "remove_algebraic_fold_hooks",
     "remove_block_vo_hooks",
     "remove_exl3_hooks",
     "remove_fast_2sided_hooks",

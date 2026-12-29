@@ -191,6 +191,10 @@ def install_ptq_hooks(
     enable_ungated_moe_affinity: bool = True,
     enable_moe_down_lw_qis: bool = True,
     sigma_reg_out_floor: float = 0.05,
+    cal_input_ids: torch.Tensor | None = None,
+    cal_token_weights: torch.Tensor | None = None,
+    cal_lengths: torch.Tensor | None = None,
+    hout_diag_cap: float = 16.0,
     strict: bool = False,
 ) -> Iterator[dict[str, int]]:
     """Reversibly install pack-llama PTQ hooks into stock exllamav3 without duplicate fallback math."""
@@ -204,6 +208,7 @@ def install_ptq_hooks(
         "fp16_gauge_balance_calls": 0,
         "ungated_moe_affinity_experts": 0,
         "eb_shared_hessian_calls": 0,
+        "capture_tmask_calls": 0,
         "viterbi_v2_enabled": 1 if enable_viterbi_v2 else 0,
     }
     if env_disabled(DISABLE_PTQ_HOOKS_ENV):
@@ -267,7 +272,12 @@ def install_ptq_hooks(
         def _pl_sensitivity_out_scales(
             out_channel_scales: torch.Tensor, out_sensitivity: torch.Tensor
         ) -> torch.Tensor | None:
-            res = orig_sens(out_channel_scales, out_sensitivity)
+            eff_sens = out_sensitivity
+            if hout_diag_cap > 0.0 and isinstance(out_sensitivity, torch.Tensor):
+                from ..ldlq.hessian import cap_hout_diag
+
+                eff_sens = cap_hout_diag(out_sensitivity, max_ratio=hout_diag_cap)
+            res = orig_sens(out_channel_scales, eff_sens)
             if res is None:
                 return None
             stats["slab_out_scales_calls"] += 1
@@ -324,12 +334,43 @@ def install_ptq_hooks(
         _patch(q_mod, "regularize", _pl_regularize)
 
     if (
-        enable_quadratic_moe_h
+        (enable_quadratic_moe_h or cal_token_weights is not None)
         and lin_mod is not None
         and hasattr(lin_mod, "Linear")
         and hasattr(lin_mod.Linear, "capture_H")
     ):
         orig_cap = lin_mod.Linear.capture_H
+        w_div = (
+            float(
+                2.0
+                ** math.ceil(
+                    math.log2(max(1.0, float(cal_token_weights.detach().float().max().item())))
+                )
+            )
+            if isinstance(cal_token_weights, torch.Tensor) and cal_token_weights.numel() > 0
+            else 1.0
+        )
+        weight_by_sig: dict[tuple[Any, ...], list[tuple[bytes, torch.Tensor]]] = {}
+        if (
+            isinstance(cal_input_ids, torch.Tensor)
+            and isinstance(cal_token_weights, torch.Tensor)
+            and cal_input_ids.ndim == 2
+            and cal_token_weights.ndim == 2
+        ):
+            n_idx_rows = min(int(cal_input_ids.shape[0]), int(cal_token_weights.shape[0]))
+            for r_i in range(n_idx_rows):
+                r_len = int(cal_input_ids.shape[1])
+                if isinstance(cal_lengths, torch.Tensor) and r_i < int(cal_lengths.numel()):
+                    r_len = min(r_len, int(cal_lengths[r_i].item()))
+                if r_len <= 0:
+                    continue
+                row_id_t = cal_input_ids[r_i, :r_len].detach().cpu().to(torch.int64)
+                head_k = tuple(row_id_t[: min(16, r_len)].tolist())
+                tail_k = tuple(row_id_t[max(0, r_len - 16) :].tolist())
+                sig = (r_len, head_k, tail_k)
+                weight_by_sig.setdefault(sig, []).append(
+                    (row_id_t.numpy().tobytes(), cal_token_weights[r_i, :r_len].detach().cpu())
+                )
 
         def _pl_capture_H(
             self: Any,
@@ -337,22 +378,112 @@ def install_ptq_hooks(
             params: dict[str, Any],
             bad_rows_out: torch.Tensor | None = None,
         ) -> Any:
-            row_w = params.get("capture_row_w")
-            if isinstance(row_w, torch.Tensor):
-                patched_params = dict(params)
-                patched_params["capture_row_w"] = winsorized_quadratic_weights(row_w)
-                stats["quadratic_moe_calls"] += 1
-                return orig_cap(self, x, patched_params, bad_rows_out)
-            aff = params.get("moe_affinity")
-            if isinstance(aff, dict) and aff:
-                patched_params = dict(params)
-                patched_params["moe_affinity"] = {
-                    k: (winsorized_quadratic_weights(v) if isinstance(v, torch.Tensor) else v)
-                    for k, v in aff.items()
-                }
-                stats["quadratic_moe_calls"] += 1
-                return orig_cap(self, x, patched_params, bad_rows_out)
-            return orig_cap(self, x, params, bad_rows_out)
+            patched_params = params
+            x_eff = x
+            if enable_quadratic_moe_h:
+                row_w = params.get("capture_row_w")
+                if isinstance(row_w, torch.Tensor):
+                    patched_params = dict(params)
+                    patched_params["capture_row_w"] = winsorized_quadratic_weights(row_w)
+                    stats["quadratic_moe_calls"] += 1
+                else:
+                    aff = params.get("moe_affinity")
+                    if isinstance(aff, dict) and aff:
+                        patched_params = dict(params)
+                        patched_params["moe_affinity"] = {
+                            k: (
+                                winsorized_quadratic_weights(v)
+                                if isinstance(v, torch.Tensor)
+                                else v
+                            )
+                            for k, v in aff.items()
+                        }
+                        stats["quadratic_moe_calls"] += 1
+
+            tok_w_in = patched_params.get("token_weights")
+            if tok_w_in is None and weight_by_sig:
+                p_ids = patched_params.get("input_ids")
+                if isinstance(p_ids, torch.Tensor) and p_ids.numel() > 0:
+                    p2 = p_ids.unsqueeze(0) if p_ids.ndim == 1 else p_ids
+                    if p2.ndim == 2:
+                        matched_rows: list[torch.Tensor] = []
+                        all_hit = True
+                        seq_p = int(p2.shape[1])
+                        for b_i in range(int(p2.shape[0])):
+                            row_cpu = p2[b_i].detach().cpu().to(torch.int64)
+                            sig = (
+                                seq_p,
+                                tuple(row_cpu[: min(16, seq_p)].tolist()),
+                                tuple(row_cpu[max(0, seq_p - 16) :].tolist()),
+                            )
+                            cands = weight_by_sig.get(sig)
+                            if not cands:
+                                all_hit = False
+                                break
+                            if len(cands) == 1:
+                                matched_rows.append(cands[0][1])
+                            else:
+                                raw_b = row_cpu.numpy().tobytes()
+                                hit_w = next((w for kb, w in cands if kb == raw_b), None)
+                                if hit_w is None:
+                                    all_hit = False
+                                    break
+                                matched_rows.append(hit_w)
+                        if all_hit and matched_rows:
+                            tok_w_in = (
+                                matched_rows[0]
+                                if len(matched_rows) == 1
+                                else torch.stack(matched_rows, dim=0)
+                            )
+            if tok_w_in is None and isinstance(cal_token_weights, torch.Tensor):
+                row_idx = patched_params.get("cal_row_idx")
+                if row_idx is not None and 0 <= int(row_idx) < int(cal_token_weights.shape[0]):
+                    r_len = int(x.shape[0] if x.ndim == 2 else x.shape[1])
+                    if isinstance(cal_lengths, torch.Tensor) and int(row_idx) < int(
+                        cal_lengths.numel()
+                    ):
+                        r_len = min(r_len, int(cal_lengths[int(row_idx)].item()))
+                    tok_w_in = cal_token_weights[int(row_idx), :r_len]
+
+            prev_count: float | None = None
+            cap_entry: dict[str, Any] | None = None
+            eff_w_sum: float | None = None
+            if isinstance(tok_w_in, torch.Tensor) and tok_w_in.numel() > 0:
+                if x.ndim == 2:
+                    raw_tok_cnt = int(x.shape[0])
+                    w_flat = tok_w_in.reshape(-1)[:raw_tok_cnt]
+                    if int(w_flat.numel()) == raw_tok_cnt:
+                        eff_w = w_flat.to(device=x.device, dtype=torch.float32).clamp(min=0.0)
+                        scale = torch.sqrt(eff_w / w_div).to(x.dtype).unsqueeze(-1)
+                        x_eff = x * scale
+                        eff_w_sum = float((eff_w.sum() / w_div).item())
+                elif x.ndim == 3:
+                    bsz, seq = int(x.shape[0]), int(x.shape[1])
+                    raw_tok_cnt = bsz * seq
+                    w_flat = tok_w_in.reshape(-1)[:raw_tok_cnt]
+                    if int(w_flat.numel()) == raw_tok_cnt:
+                        eff_w = w_flat.to(device=x.device, dtype=torch.float32).clamp(min=0.0)
+                        scale = torch.sqrt(eff_w / w_div).to(x.dtype).view(bsz, seq, 1)
+                        x_eff = x * scale
+                        eff_w_sum = float((eff_w.sum() / w_div).item())
+                if eff_w_sum is not None:
+                    stats["capture_tmask_calls"] += 1
+                    capture_map = patched_params.get("capture")
+                    qmap = getattr(self, "qmap", None)
+                    if (
+                        isinstance(capture_map, dict)
+                        and qmap in capture_map
+                        and isinstance(capture_map[qmap], dict)
+                    ):
+                        cap_entry = capture_map[qmap]
+                        prev_count = float(cap_entry.get("count", 0.0))
+
+            res = orig_cap(self, x_eff, patched_params, bad_rows_out)
+            if cap_entry is not None and prev_count is not None and eff_w_sum is not None:
+                cur_count = float(cap_entry.get("count", prev_count))
+                if cur_count > prev_count:
+                    cap_entry["count"] = prev_count + eff_w_sum
+            return res
 
         _patch(lin_mod.Linear, "capture_H", _pl_capture_H)
 

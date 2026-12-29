@@ -18,6 +18,8 @@ from .surgery_hf import (
     _CompressedEXL3Linear,
     _find_decoder_layers,
     _is_non_text_module_name,
+    _LogCoordNormState,
+    _probe_norm_weight_offset,
     _reconstruct_exl3_unit_weight,
     _ScaledFrozenLinear,
 )
@@ -26,7 +28,7 @@ from .teacher_cache import (
     _collect_pre_head_batched,
     _collect_streamed_teacher_pre_head,
     _extract_logit_scaling,
-    _load_teacher_cache,
+    _load_teacher_cache_with_general,
     _read_logit_scaling_from_dir,
     _save_teacher_cache,
     _teacher_cache_fingerprint,
@@ -52,6 +54,7 @@ def prepare_teacher_and_cache(
     load_dt: torch.dtype,
     load_hf_model: Callable[..., Any],
     get_pre_head: Callable[..., torch.Tensor],
+    general_val_batches: list[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Load or collect Pass-1 teacher pre-head states and build the student skeleton."""
     # Pass 1: Collect teacher pre-lm_head hidden states and lm_head weight.
@@ -68,9 +71,11 @@ def prepare_teacher_and_cache(
     eff_row_pool_labels: list[str] | None = (
         [str(lbl) for lbl in row_pool_labels[:n_needed]] if row_pool_labels is not None else None
     )
+    gv_batches = list(general_val_batches or ())
 
     teacher_train: list[torch.Tensor] | None = None
     teacher_val: list[torch.Tensor] | None = None
+    teacher_general_val: list[torch.Tensor] | None = None
     lm_head_w: torch.Tensor | None = None
     eff_out_mult = 1.0 if output_multiplier is None else float(output_multiplier)
     eff_softcap = 0.0 if final_logit_softcapping is None else float(final_logit_softcapping)
@@ -84,7 +89,7 @@ def prepare_teacher_and_cache(
         else None
     )
     cache_fp = (
-        _teacher_cache_fingerprint(ref_path, train_batches, val_batches)
+        _teacher_cache_fingerprint(ref_path, train_batches, val_batches, gv_batches or None)
         if resolved_cache_path is not None
         else None
     )
@@ -92,12 +97,15 @@ def prepare_teacher_and_cache(
     def _prefix_fp(n_cached_tr: int) -> str | None:
         if n_cached_tr <= 0 or n_cached_tr > len(orig_train_batches):
             return None
-        return _teacher_cache_fingerprint(ref_path, orig_train_batches[:n_cached_tr], val_batches)
+        return _teacher_cache_fingerprint(
+            ref_path, orig_train_batches[:n_cached_tr], val_batches, gv_batches or None
+        )
 
     def _try_save_cache(
         lm_head_t: torch.Tensor,
         tr_h: list[torch.Tensor],
         va_h: list[torch.Tensor],
+        gv_h: list[torch.Tensor] | None = None,
     ) -> None:
         if save_cache_target is None:
             return
@@ -107,11 +115,12 @@ def prepare_teacher_and_cache(
                 lm_head_t,
                 tr_h,
                 va_h,
+                teacher_general_val=gv_h,
                 fingerprint=cache_fp,
             )
             print(
                 f"[pack-llama] stage5 saved teacher cache: {save_cache_target} "
-                f"(tr={len(tr_h)}, va={len(va_h)})",
+                f"(tr={len(tr_h)}, va={len(va_h)}, gva={len(gv_h or ())})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -123,16 +132,17 @@ def prepare_teacher_and_cache(
             )
 
     if resolved_cache_path is not None:
-        cached = _load_teacher_cache(
+        cached = _load_teacher_cache_with_general(
             resolved_cache_path,
             len(train_batches),
             len(val_batches),
+            n_general_val=len(gv_batches),
             expected_fingerprint=cache_fp,
             allow_prefix=True,
             prefix_fingerprint_fn=_prefix_fp,
         )
         if cached is not None:
-            lm_head_cpu, teacher_train, teacher_val = cached
+            lm_head_cpu, teacher_train, teacher_val, teacher_general_val = cached
             if len(teacher_train) < len(train_batches):
                 n_used = len(teacher_train)
                 train_batches = train_batches[:n_used]
@@ -149,7 +159,7 @@ def prepare_teacher_and_cache(
                 eff_softcap = c_cap
             print(
                 f"[pack-llama] stage5 reused teacher cache: {resolved_cache_path} "
-                f"(tr={len(teacher_train)}, va={len(teacher_val)})",
+                f"(tr={len(teacher_train)}, va={len(teacher_val)}, gva={len(teacher_general_val or ())})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -157,20 +167,23 @@ def prepare_teacher_and_cache(
     if use_stream:
         if teacher_train is None or teacher_val is None or lm_head_w is None:
             try:
+                all_val_in = val_batches + gv_batches if gv_batches else val_batches
                 (
                     teacher_train,
-                    teacher_val,
+                    all_va_out,
                     lm_head_cpu,
                     s_mult,
                     s_cap,
-                ) = _collect_streamed_teacher_pre_head(ref_path, train_batches, val_batches, dev)
+                ) = _collect_streamed_teacher_pre_head(ref_path, train_batches, all_val_in, dev)
+                teacher_val = all_va_out[: len(val_batches)]
+                teacher_general_val = all_va_out[len(val_batches) :] if gv_batches else None
                 lm_head_dt = torch.float16 if _can_use_hgemm(dev) else load_dt
                 lm_head_w = lm_head_cpu.to(dtype=lm_head_dt).cpu()
                 if output_multiplier is None:
                     eff_out_mult = s_mult
                 if final_logit_softcapping is None:
                     eff_softcap = s_cap
-                _try_save_cache(lm_head_cpu, teacher_train, teacher_val)
+                _try_save_cache(lm_head_cpu, teacher_train, teacher_val, teacher_general_val)
             except (ImportError, RuntimeError, ValueError, OSError, KeyError, AttributeError):
                 teacher_train = None
                 teacher_val = None
@@ -229,12 +242,15 @@ def prepare_teacher_and_cache(
 
                     teacher_train = [_stream_teacher_one(b) for b in train_batches]
                     teacher_val = [_stream_teacher_one(b) for b in val_batches]
+                    teacher_general_val = (
+                        [_stream_teacher_one(b) for b in gv_batches] if gv_batches else None
+                    )
                     t_off.evict_all()
                 except Exception as exc:
                     del t_hf
                     gc.collect()
                     return {"error": f"stream_layers_unsupported: {exc}"}
-            _try_save_cache(lm_head_w, teacher_train, teacher_val)
+            _try_save_cache(lm_head_w, teacher_train, teacher_val, teacher_general_val)
             teacher = t_hf
         else:
             # Avoid loading a 100 GB CPU BF16 model when quant_dir already supplies non-trellis weights.
@@ -271,7 +287,18 @@ def prepare_teacher_and_cache(
                     max_mbs_short=8,
                     max_mbs_mid=4,
                 )
-            _try_save_cache(lm_head_w, teacher_train, teacher_val)
+                teacher_general_val = (
+                    _collect_pre_head_batched(
+                        t_ref,
+                        gv_batches,
+                        get_pre_head_fn=get_pre_head,
+                        max_mbs_short=8,
+                        max_mbs_mid=4,
+                    )
+                    if gv_batches
+                    else None
+                )
+            _try_save_cache(lm_head_w, teacher_train, teacher_val, teacher_general_val)
             # Free the full BF16 teacher from GPU before Pass 2 starts at 0 GiB VRAM.
             del t_ref
             gc.collect()
@@ -304,6 +331,7 @@ def prepare_teacher_and_cache(
         "eff_row_pool_labels": eff_row_pool_labels,
         "teacher_train": teacher_train,
         "teacher_val": teacher_val,
+        "teacher_general_val": teacher_general_val,
         "lm_head_w": lm_head_w,
         "eff_out_mult": eff_out_mult,
         "eff_softcap": eff_softcap,
@@ -327,6 +355,8 @@ def apply_exl3_decoder_surgery(
     polish_suh: bool,
     polish_norms: bool,
     polish_bias: bool,
+    max_scale_delta: float = 0.12,
+    max_norm_delta: float = 0.06,
 ) -> tuple[
     list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]], int
 ]:
@@ -404,6 +434,7 @@ def apply_exl3_decoder_surgery(
                         slice_cols=layer_slice_cols,
                         train_suh=polish_suh,
                         train_bias=polish_bias and (f"{name}.bias" in shard_map),
+                        max_scale_delta=max_scale_delta,
                     )
                     if not use_stream:
                         wrapped = wrapped.to(dev)
@@ -424,6 +455,7 @@ def apply_exl3_decoder_surgery(
                         bias_t.to(param_dev) if bias_t is not None else None,
                         train_suh=polish_suh,
                         train_bias=polish_bias and (f"{name}.bias" in shard_map),
+                        max_scale_delta=max_scale_delta,
                     )
                     if not use_stream:
                         wrapped = wrapped.to(dev)
@@ -478,9 +510,32 @@ def apply_exl3_decoder_surgery(
             w_key = f"{name}.weight"
             w_disk = _load_key(w_key)
             if isinstance(w, torch.nn.Parameter) and w.ndim == 1 and w_disk is not None:
-                w.data = w_disk.detach().to(device=param_dev, dtype=torch.float32).clone()
-                w.requires_grad_(True)
-                trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None))
+                w0_dev = w_disk.detach().to(device=param_dev, dtype=torch.float32).clone()
+                w.data = w0_dev
+                offset_c, mode_n = _probe_norm_weight_offset(mod, w0_dev)
+                if mode_n == "log":
+                    n_state = _LogCoordNormState(
+                        mod,
+                        w_disk,
+                        offset_c=offset_c,
+                        max_norm_delta=max_norm_delta,
+                    )
+                    trainable.append(
+                        (
+                            w_key,
+                            n_state.delta,
+                            n_state.effective_weight,
+                            w_disk.dtype,
+                            True,
+                            float(bits),
+                            n_state.g_base,
+                        )
+                    )
+                else:
+                    w.requires_grad_(True)
+                    trainable.append(
+                        (w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None)
+                    )
             del mod
         else:
             del mod

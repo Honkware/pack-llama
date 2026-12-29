@@ -57,12 +57,13 @@ def recommend_stage5_tuning(
         total_gib = float(vram_gib)
 
     stream_layers = bool(float(model_vram_gib) > total_gib - 6.0)
+    is_large = float(model_vram_gib) >= 10.0
     if total_gib >= 32.0:
         return {
             "vram_gib": total_gib,
             "slice_cols": 4096,
-            "checkpoint_stride": 2,
-            "micro_batch_size": 2,
+            "checkpoint_stride": 1 if is_large else 2,
+            "micro_batch_size": 1 if is_large else 2,
             "chunk_size": 8192,
             "stream_layers": stream_layers,
         }
@@ -71,7 +72,7 @@ def recommend_stage5_tuning(
         "vram_gib": total_gib,
         "slice_cols": 2048,
         "checkpoint_stride": 1,
-        "micro_batch_size": 2 if headroom >= 10.0 else 1,
+        "micro_batch_size": 2 if (headroom >= 10.0 and not is_large) else 1,
         "chunk_size": 8192,
         "stream_layers": stream_layers,
     }
@@ -522,14 +523,20 @@ def _teacher_cache_fingerprint(
     ref_dir: Any,
     train_batches: list[torch.Tensor],
     val_batches: list[torch.Tensor],
+    general_val_batches: list[torch.Tensor] | None = None,
 ) -> str:
     """Deterministic fingerprint for cached Stage-5 teacher pre-head hidden states."""
     import hashlib
 
     h = hashlib.sha256()
     h.update(str(Path(ref_dir).resolve()).encode("utf-8"))
+    gv_list = list(general_val_batches or ())
     h.update(f"|tr={len(train_batches)}|va={len(val_batches)}|".encode())
-    for group_name, batches in (("tr", train_batches), ("va", val_batches)):
+    groups: list[tuple[str, list[torch.Tensor]]] = [("tr", train_batches), ("va", val_batches)]
+    if gv_list:
+        h.update(f"gva={len(gv_list)}|".encode())
+        groups.append(("gva", gv_list))
+    for group_name, batches in groups:
         h.update(group_name.encode())
         for b in batches:
             t = b.detach().cpu().contiguous()
@@ -566,8 +573,34 @@ def _load_teacher_cache(
     expected_fingerprint: str | None = None,
     allow_prefix: bool = False,
     prefix_fingerprint_fn: Any | None = None,
+    n_general_val: int = 0,
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]] | None:
     """Load cached `(lm_head_w, teacher_train, teacher_val)` from a safetensors file if valid."""
+    res = _load_teacher_cache_with_general(
+        cache_file,
+        n_train,
+        n_val,
+        n_general_val=n_general_val,
+        expected_fingerprint=expected_fingerprint,
+        allow_prefix=allow_prefix,
+        prefix_fingerprint_fn=prefix_fingerprint_fn,
+    )
+    if res is None:
+        return None
+    return res[0], res[1], res[2]
+
+
+def _load_teacher_cache_with_general(
+    cache_file: Path,
+    n_train: int,
+    n_val: int,
+    *,
+    n_general_val: int = 0,
+    expected_fingerprint: str | None = None,
+    allow_prefix: bool = False,
+    prefix_fingerprint_fn: Any | None = None,
+) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor] | None] | None:
+    """Load cached ``(lm_head_w, teacher_train, teacher_val, teacher_general_val)`` if valid."""
     if not cache_file.is_file():
         return None
     from safetensors import SafetensorError, safe_open
@@ -579,6 +612,8 @@ def _load_teacher_cache(
             if "lm_head" not in keys:
                 return None
             if not all(f"va_{i}" in keys for i in range(n_val)):
+                return None
+            if n_general_val > 0 and not all(f"gva_{i}" in keys for i in range(n_general_val)):
                 return None
             k_tr = 0
             while k_tr < n_train and f"tr_{k_tr}" in keys:
@@ -607,9 +642,14 @@ def _load_teacher_cache(
             lm_head = sf.get_tensor("lm_head")
             tr = [sf.get_tensor(f"tr_{i}") for i in range(k_tr)]
             va = [sf.get_tensor(f"va_{i}") for i in range(n_val)]
+            gva = (
+                [sf.get_tensor(f"gva_{i}") for i in range(n_general_val)]
+                if n_general_val > 0
+                else None
+            )
     except (OSError, RuntimeError, ValueError, SafetensorError):
         return None
-    return lm_head, tr, va
+    return lm_head, tr, va, gva
 
 
 def _save_teacher_cache(
@@ -618,9 +658,10 @@ def _save_teacher_cache(
     teacher_train: list[torch.Tensor],
     teacher_val: list[torch.Tensor],
     *,
+    teacher_general_val: list[torch.Tensor] | None = None,
     fingerprint: str | None = None,
 ) -> None:
-    """Atomically save `(lm_head_w, teacher_train, teacher_val)` to disk."""
+    """Atomically save `(lm_head_w, teacher_train, teacher_val[, teacher_general_val])` to disk."""
     import os
 
     from safetensors.torch import save_file
@@ -633,6 +674,9 @@ def _save_teacher_cache(
         tensors[f"tr_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
     for i, h in enumerate(teacher_val):
         tensors[f"va_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
+    if teacher_general_val:
+        for i, h in enumerate(teacher_general_val):
+            tensors[f"gva_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
     metadata: dict[str, str] | None = (
         {
             "fingerprint": str(fingerprint),
@@ -800,16 +844,21 @@ def _extract_logit_scaling(config: Any) -> tuple[float, float]:
     return _get("output_multiplier", 1.0), _get("final_logit_softcapping", 0.0)
 
 
-def _resolve_stage5_mbs(requested_mbs: int) -> int:
+def _resolve_stage5_mbs(
+    requested_mbs: int,
+    *,
+    hidden_size: int = 0,
+    n_layers: int = 0,
+    max_seq_len: int = 0,
+) -> int:
     """Resolve effective Stage-5 micro-batch cap respecting PACK_LLAMA_STAGE5_MBS rollback env."""
     env_mbs = os.environ.get("PACK_LLAMA_STAGE5_MBS", "").strip()
-    if env_mbs:
-        try:
-            return max(1, int(env_mbs))
-        except ValueError:
-            pass  # ignore: optional CUDA/model attribute fallback
+    if env_mbs.isdigit() and int(env_mbs) >= 1:
+        return int(env_mbs)
     if int(requested_mbs) > 1:
         return int(requested_mbs)
+    if (hidden_size >= 4096 or n_layers >= 40) and max_seq_len >= 2048:
+        return 1
     return max(1, int(recommend_stage5_tuning().get("micro_batch_size", 1)))
 
 

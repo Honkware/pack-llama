@@ -49,6 +49,8 @@ def apply_block_vo_diagonal_transform(
 
     v_inner = getattr(v_lin, "inner", v_lin)
     o_inner = getattr(o_lin, "inner", o_lin)
+    if hasattr(v_inner, "dequant_weight") or hasattr(o_inner, "dequant_weight"):
+        return False
     w_v = getattr(v_inner, "weight", None)
     w_o = getattr(o_inner, "weight", None)
     o_qmap = getattr(o_lin, "qmap", None)

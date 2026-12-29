@@ -275,7 +275,12 @@ def interleave_stratified_rows(
     return out_rows, out_labels
 
 
-def _collect_ngram_set(rows: Sequence[Sequence[int]], ngram_n: int) -> set[tuple[int, ...]]:
+def _collect_ngram_set(
+    rows: Sequence[Sequence[int]],
+    ngram_n: int,
+    *,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
+) -> set[tuple[int, ...]]:
     grams: set[tuple[int, ...]] = set()
     if ngram_n <= 0:
         return grams
@@ -284,7 +289,10 @@ def _collect_ngram_set(rows: Sequence[Sequence[int]], ngram_n: int) -> set[tuple
         if len(t) < ngram_n:
             continue
         for i in range(len(t) - ngram_n + 1):
-            grams.add(t[i : i + ngram_n])
+            g = t[i : i + ngram_n]
+            if ignore_ngrams and g in ignore_ngrams:
+                continue
+            grams.add(g)
     return grams
 
 
@@ -292,6 +300,8 @@ def _count_ngram_overlap(
     ref_grams: set[tuple[int, ...]],
     rows: Sequence[Sequence[int]],
     ngram_n: int,
+    *,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
 ) -> int:
     if not ref_grams or ngram_n <= 0:
         return 0
@@ -301,7 +311,10 @@ def _count_ngram_overlap(
         if len(t) < ngram_n:
             continue
         for i in range(len(t) - ngram_n + 1):
-            if t[i : i + ngram_n] in ref_grams:
+            g = t[i : i + ngram_n]
+            if ignore_ngrams and g in ignore_ngrams:
+                continue
+            if g in ref_grams:
                 hits += 1
     return hits
 
@@ -311,19 +324,25 @@ def _filter_disjoint_rows(
     forbidden_grams: set[tuple[int, ...]],
     forbidden_rows: set[tuple[int, ...]],
     ngram_n: int,
+    *,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
 ) -> list[list[int]]:
     clean: list[list[int]] = []
     for row in candidates:
         t = tuple(int(x) for x in row)
         if not t or t in forbidden_rows:
             continue
-        if (
-            forbidden_grams
-            and ngram_n > 0
-            and len(t) >= ngram_n
-            and any(t[i : i + ngram_n] in forbidden_grams for i in range(len(t) - ngram_n + 1))
-        ):
-            continue
+        if forbidden_grams and ngram_n > 0 and len(t) >= ngram_n:
+            hit = False
+            for i in range(len(t) - ngram_n + 1):
+                g = t[i : i + ngram_n]
+                if ignore_ngrams and g in ignore_ngrams:
+                    continue
+                if g in forbidden_grams:
+                    hit = True
+                    break
+            if hit:
+                continue
         clean.append(list(t))
     return clean
 
@@ -334,6 +353,7 @@ def verify_cal_disjointness(
     eval_rows: Sequence[Sequence[int]] = (),
     *,
     ngram_n: int = 16,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
     raise_on_overlap: bool = True,
 ) -> dict[str, Any]:
     """Verify zero exact duplicates and zero ngram_n-gram token overlap across train/val/eval."""
@@ -350,11 +370,13 @@ def verify_cal_disjointness(
     exact_te = len(tr_set & ev_set)
     exact_ve = len(va_set & ev_set)
 
-    tr_grams = _collect_ngram_set(tr_t, ngram_n)
-    tv_hits = _count_ngram_overlap(tr_grams, va_t, ngram_n)
-    te_hits = _count_ngram_overlap(tr_grams, ev_t, ngram_n)
-    va_grams = _collect_ngram_set(va_t, ngram_n) if ev_t else set()
-    ve_hits = _count_ngram_overlap(va_grams, ev_t, ngram_n) if ev_t else 0
+    tr_grams = _collect_ngram_set(tr_t, ngram_n, ignore_ngrams=ignore_ngrams)
+    tv_hits = _count_ngram_overlap(tr_grams, va_t, ngram_n, ignore_ngrams=ignore_ngrams)
+    te_hits = _count_ngram_overlap(tr_grams, ev_t, ngram_n, ignore_ngrams=ignore_ngrams)
+    va_grams = _collect_ngram_set(va_t, ngram_n, ignore_ngrams=ignore_ngrams) if ev_t else set()
+    ve_hits = (
+        _count_ngram_overlap(va_grams, ev_t, ngram_n, ignore_ngrams=ignore_ngrams) if ev_t else 0
+    )
 
     passed = (
         dup_train == 0
@@ -378,6 +400,7 @@ def verify_cal_disjointness(
         "train_eval_16gram_hits": te_hits,
         "val_eval_16gram_hits": ve_hits,
         "ngram_n": int(ngram_n),
+        "ignored_boilerplate_ngrams": len(ignore_ngrams) if ignore_ngrams else 0,
         "passed": passed,
     }
     if raise_on_overlap and not passed:
@@ -510,6 +533,7 @@ def build_model_adapted_cal_pack(
     seed: int = 2026,
     eval_rows: Sequence[Sequence[int]] = (),
     ngram_n: int = 16,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
 ) -> dict[str, Any]:
     """Build stratified-interleaved, strictly disjoint train + Stage-5 val calibration safetensors."""
     import random
@@ -522,7 +546,7 @@ def build_model_adapted_cal_pack(
     rng = random.Random(int(seed))
     ev_rows_t = [tuple(int(x) for x in r[:eff_max_cols]) for r in eval_rows if len(r) > 0]
     ev_set = set(ev_rows_t)
-    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
+    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n, ignore_ngrams=ignore_ngrams)
 
     row_weights: dict[tuple[int, ...], list[float]] | None = (
         {} if token_weights_map is not None else None
@@ -557,7 +581,9 @@ def build_model_adapted_cal_pack(
         trimmed = [list(int(x) for x in r[:eff_max_cols]) for r in raw_rows if len(r) >= 2]
         dedup = _dedup_row_lists(trimmed)
         if ev_set or ev_grams:
-            dedup = _filter_disjoint_rows(dedup, ev_grams, ev_set, ngram_n)
+            dedup = _filter_disjoint_rows(
+                dedup, ev_grams, ev_set, ngram_n, ignore_ngrams=ignore_ngrams
+            )
         rng.shuffle(dedup)
         return dedup
 
@@ -603,16 +629,24 @@ def build_model_adapted_cal_pack(
         seed=seed + 1,
     )
     val_set = {tuple(r) for r in val_rows}
-    val_grams = _collect_ngram_set(val_rows, ngram_n)
+    val_grams = _collect_ngram_set(val_rows, ngram_n, ignore_ngrams=ignore_ngrams)
 
     tr_anchor_cand = _filter_disjoint_rows(
-        anchor_pool[val_q["anchor"] :], val_grams, val_set, ngram_n
+        anchor_pool[val_q["anchor"] :], val_grams, val_set, ngram_n, ignore_ngrams=ignore_ngrams
     )
     tr_onp_cand = _filter_disjoint_rows(
-        on_policy_pool[val_q["on_policy"] :], val_grams, val_set, ngram_n
+        on_policy_pool[val_q["on_policy"] :],
+        val_grams,
+        val_set,
+        ngram_n,
+        ignore_ngrams=ignore_ngrams,
     )
     tr_spc_cand = _filter_disjoint_rows(
-        specialized_pool[val_q["specialized"] :], val_grams, val_set, ngram_n
+        specialized_pool[val_q["specialized"] :],
+        val_grams,
+        val_set,
+        ngram_n,
+        ignore_ngrams=ignore_ngrams,
     )
 
     tr_q = _alloc_proportional(
@@ -662,6 +696,7 @@ def build_model_adapted_cal_pack(
         val_rows,
         ev_rows_t,
         ngram_n=ngram_n,
+        ignore_ngrams=ignore_ngrams,
         raise_on_overlap=True,
     )
     write_multiscale_cal(
@@ -670,6 +705,7 @@ def build_model_adapted_cal_pack(
         pad_token_id=pad_token_id,
         max_cols=eff_max_cols,
         token_weights=final_tr_weights,
+        pool_labels=final_tr_labels,
     )
     write_multiscale_cal(
         out_val_path,
@@ -677,6 +713,7 @@ def build_model_adapted_cal_pack(
         pad_token_id=pad_token_id,
         max_cols=eff_max_cols,
         token_weights=val_weights,
+        pool_labels=val_labels,
     )
     return {
         "out_train": str(out_train_path),
@@ -706,14 +743,27 @@ def build_from_solver_weights(
     stage1_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE1_LENGTHS,
     stage5_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE5_LENGTHS,
     token_weights_by_pool: Mapping[str, Sequence[Sequence[float]]] | None = None,
+    tmasks_by_pool: Mapping[str, Sequence[Sequence[float]]] | None = None,
     eval_rows: Sequence[Sequence[int]] = (),
     pad_token_id: int = 0,
     seed: int = 2026,
     ngram_n: int = 16,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
+    eos_token_id: int | None = None,
+    pack_documents: bool = False,
+    length_block_size: int = 1,
+    strict_pool_balance: bool = False,
 ) -> dict[str, Any]:
     """Build Stage-1 train/val (and optional Stage-5 polish) multiscale cal packs from solver weights."""
     import random
     from collections import Counter
+
+    from .packing import (
+        _assign_pool_length_slots,
+        _validate_pool_balance,
+        interleave_length_blocked,
+        pack_pool_documents,
+    )
 
     if not pool_rows:
         raise ValueError("pool_rows must be non-empty")
@@ -729,78 +779,231 @@ def build_from_solver_weights(
 
     norm_w = _norm_w(weights)
     max_cols_s1 = max(int(ln) for ln, _ in stage1_lengths)
+    min_cols_s1 = min(int(ln) for ln, _ in stage1_lengths)
     max_cols_all = max_cols_s1
     norm_pw: dict[str, float] | None = None
     max_cols_s5 = max_cols_s1
+    min_cols_s5 = min_cols_s1
     if out_polish_train_path is not None:
         norm_pw = _norm_w(polish_weights if polish_weights is not None else weights)
         if not stage5_lengths:
             raise ValueError("stage5_lengths must be non-empty when out_polish_train_path is set")
         max_cols_s5 = max(int(ln) for ln, _ in stage5_lengths)
+        min_cols_s5 = min(int(ln) for ln, _ in stage5_lengths)
         max_cols_all = max(max_cols_s1, max_cols_s5)
 
+    use_pack = bool(pack_documents and eos_token_id is not None)
+    eff_eos = int(eos_token_id) if eos_token_id is not None else int(pad_token_id)
     rng = random.Random(int(seed))
     ev_rows_t = [tuple(int(x) for x in r[:max_cols_all]) for r in eval_rows if len(r) > 0]
     ev_set = set(ev_rows_t)
-    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
+    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n, ignore_ngrams=ignore_ngrams)
 
     row_weights: dict[tuple[int, ...], list[float]] | None = (
         {} if token_weights_by_pool is not None else None
     )
+    row_tmasks: dict[tuple[int, ...], list[float]] | None = (
+        {} if tmasks_by_pool is not None else None
+    )
     clean_pools: dict[str, list[list[int]]] = {}
+    retention_stats: dict[str, dict[str, int]] = {}
     for name in sorted(pool_rows.keys()):
         raw_list = pool_rows[name]
         w_list = token_weights_by_pool.get(name) if token_weights_by_pool is not None else None
+        m_list = tmasks_by_pool.get(name) if tmasks_by_pool is not None else None
         if w_list is not None and len(w_list) != len(raw_list):
             raise ValueError(
                 f"token_weights_by_pool[{name!r}] length ({len(w_list)}) != pool rows ({len(raw_list)})"
+            )
+        if m_list is not None and len(m_list) != len(raw_list):
+            raise ValueError(
+                f"tmasks_by_pool[{name!r}] length ({len(m_list)}) != pool rows ({len(raw_list)})"
             )
         trimmed_rows: list[list[int]] = []
         for idx, raw in enumerate(raw_list):
             trimmed = [int(x) for x in raw[:max_cols_all]]
             if len(trimmed) < 2:
                 continue
+            t_key = tuple(trimmed)
             trimmed_rows.append(trimmed)
             if row_weights is not None and w_list is not None:
-                row_weights[tuple(trimmed)] = [float(x) for x in w_list[idx][: len(trimmed)]]
+                row_weights[t_key] = [float(x) for x in w_list[idx][: len(trimmed)]]
+            if row_tmasks is not None and m_list is not None:
+                row_tmasks[t_key] = [float(x) for x in m_list[idx][: len(trimmed)]]
         dedup = _dedup_row_lists(trimmed_rows)
+        n_before_ev = len(dedup)
         if ev_set or ev_grams:
-            dedup = _filter_disjoint_rows(dedup, ev_grams, ev_set, ngram_n)
+            dedup = _filter_disjoint_rows(
+                dedup, ev_grams, ev_set, ngram_n, ignore_ngrams=ignore_ngrams
+            )
+        retention_stats[name] = {
+            "raw": len(raw_list),
+            "dedup": n_before_ev,
+            "after_eval_decontam": len(dedup),
+        }
+        if strict_pool_balance and norm_w.get(name, 0.0) >= 0.05 and not dedup:
+            raise ValueError(
+                f"Pool {name!r} (target={norm_w[name]:.3f}) retained 0/{n_before_ev} rows after eval decontam"
+            )
         rng.shuffle(dedup)
         clean_pools[name] = dedup
 
-    # Reserve val slice first so Stage-1 train and Stage-5 polish stay strictly disjoint from val.
-    val_avail = {
-        k: (len(clean_pools[k]) // 2 if n_train > 0 else len(clean_pools[k]))
-        for k in sorted(norm_w.keys())
-    }
-    val_q = _alloc_proportional(int(n_val), norm_w, val_avail)
-    val_named = [(k, clean_pools[k][: val_q[k]]) for k in sorted(val_q.keys()) if val_q[k] > 0]
-    va_rows, va_weights, va_labels = _interleave_stratified_with_weights(
-        val_named, row_weights=row_weights, seed=seed + 1
-    )
-    va_rows, va_weights, va_labels = _assign_multiscale_lengths_aligned(
-        va_rows, va_weights, va_labels, stage1_lengths
-    )
-    val_set = {tuple(r) for r in va_rows}
-    val_grams = _collect_ngram_set(va_rows, ngram_n)
+    def _pack_and_order(
+        pool_docs: Mapping[str, Sequence[Sequence[int]]],
+        quotas: dict[str, int],
+        lengths_dist: Sequence[tuple[int, float]],
+        *,
+        block_size: int,
+        ord_seed: int,
+    ) -> tuple[list[list[int]], list[list[float]] | None, list[list[float]] | None, list[str]]:
+        if not use_pack:
+            named = [(k, pool_docs[k][: quotas[k]]) for k in sorted(quotas.keys()) if quotas[k] > 0]
+            rows_o, w_o, labels_o = _interleave_stratified_with_weights(
+                named, row_weights=row_weights, seed=ord_seed
+            )
+            m_o: list[list[float]] | None = None
+            if row_tmasks is not None:
+                m_o = [list(row_tmasks.get(tuple(r), [1.0] * len(r))[: len(r)]) for r in rows_o]
+            rows_o, w_o, labels_o = _assign_multiscale_lengths_aligned(
+                rows_o, w_o, labels_o, lengths_dist
+            )
+            if m_o is not None:
+                m_o = [m_o[i][: len(rows_o[i])] for i in range(len(rows_o))]
+            return rows_o, w_o, m_o, labels_o
 
-    # Filter remaining pool rows strictly against val (exact + ngram_n).
-    rem_pools: dict[str, list[list[int]]] = {}
-    for k in sorted(clean_pools.keys()):
-        start = val_q.get(k, 0)
-        rem_pools[k] = _filter_disjoint_rows(clean_pools[k][start:], val_grams, val_set, ngram_n)
+        slot_map = _assign_pool_length_slots(quotas, lengths_dist)
+        packed_named: list[tuple[str, list[list[int]]]] = []
+        packed_w_map: dict[tuple[int, ...], list[float]] | None = (
+            {} if row_weights is not None else None
+        )
+        packed_m_map: dict[tuple[int, ...], list[float]] | None = (
+            {} if row_tmasks is not None else None
+        )
+        for p_idx, k in enumerate(sorted(slot_map.keys())):
+            docs_k = [list(r) for r in pool_docs.get(k, ())]
+            dw_k = (
+                [list(row_weights.get(tuple(r), [1.0] * len(r))) for r in docs_k]
+                if row_weights is not None
+                else None
+            )
+            dm_k = (
+                [list(row_tmasks.get(tuple(r), [1.0] * len(r))) for r in docs_k]
+                if row_tmasks is not None
+                else None
+            )
+            p_rows, p_ws, p_ms = pack_pool_documents(
+                docs_k,
+                target_lengths=slot_map[k],
+                eos_token_id=eff_eos,
+                doc_weights=dw_k,
+                doc_tmasks=dm_k,
+                sep_token_weight=0.0,
+                seed=ord_seed + p_idx * 17,
+            )
+            if packed_w_map is not None and p_ws is not None:
+                for pr, pw in zip(p_rows, p_ws, strict=True):
+                    packed_w_map[tuple(pr)] = pw
+            if packed_m_map is not None and p_ms is not None:
+                for pr, pm in zip(p_rows, p_ms, strict=True):
+                    packed_m_map[tuple(pr)] = pm
+            packed_named.append((k, p_rows))
+        if block_size > 1:
+            return interleave_length_blocked(
+                packed_named,
+                block_size=block_size,
+                row_weights=packed_w_map,
+                row_tmasks=packed_m_map,
+                seed=ord_seed,
+            )
+        rows_u, w_u, labels_u = _interleave_stratified_with_weights(
+            packed_named, row_weights=packed_w_map, seed=ord_seed
+        )
+        m_u: list[list[float]] | None = None
+        if packed_m_map is not None:
+            m_u = [list(packed_m_map.get(tuple(r), [1.0] * len(r))[: len(r)]) for r in rows_u]
+        return rows_u, w_u, m_u, labels_u
 
-    tr_avail = {k: len(rem_pools.get(k, ())) for k in sorted(norm_w.keys())}
-    tr_q = _alloc_proportional(int(n_train), norm_w, tr_avail)
-    tr_named = [(k, rem_pools[k][: tr_q[k]]) for k in sorted(tr_q.keys()) if tr_q[k] > 0]
-    tr_rows, tr_weights, tr_labels = _interleave_stratified_with_weights(
-        tr_named, row_weights=row_weights, seed=seed
+    # Reserve val whole docs first so Stage-1 train and Stage-5 polish stay strictly disjoint from val.
+    if use_pack:
+        val_doc_quotas: dict[str, int] = {}
+        for k in sorted(norm_w.keys()):
+            avail_k = len(clean_pools[k])
+            if n_val <= 0 or avail_k == 0:
+                val_doc_quotas[k] = 0
+                continue
+            target_k = max(1, int(round(int(n_val) * norm_w[k])))
+            # Reserve whole documents proportionally while leaving most docs for train packing.
+            cap_k = max(1, avail_k // 4) if n_train > 0 and avail_k >= 2 else avail_k
+            val_doc_quotas[k] = min(cap_k, target_k)
+        val_source = {k: clean_pools[k][: val_doc_quotas[k]] for k in sorted(norm_w.keys())}
+        val_q = _alloc_proportional(
+            int(n_val), norm_w, {k: len(val_source[k]) for k in sorted(norm_w.keys())}
+        )
+        val_q_eff = {k: val_q[k] for k in sorted(val_q.keys()) if val_source[k]}
+        va_rows, va_weights, va_tmasks, va_labels = _pack_and_order(
+            val_source,
+            val_q_eff,
+            stage1_lengths,
+            block_size=1,
+            ord_seed=seed + 1,
+        )
+        val_set = {tuple(r) for r in va_rows}
+        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=ignore_ngrams)
+        rem_pools = {
+            k: _filter_disjoint_rows(
+                clean_pools[k][val_doc_quotas.get(k, 0) :],
+                val_grams,
+                val_set,
+                ngram_n,
+                ignore_ngrams=ignore_ngrams,
+            )
+            for k in sorted(clean_pools.keys())
+        }
+        tr_q = _alloc_proportional(
+            int(n_train),
+            norm_w,
+            {k: int(n_train) if rem_pools.get(k) else 0 for k in sorted(norm_w.keys())},
+        )
+    else:
+        val_avail = {
+            k: (len(clean_pools[k]) // 2 if n_train > 0 else len(clean_pools[k]))
+            for k in sorted(norm_w.keys())
+        }
+        val_q = _alloc_proportional(int(n_val), norm_w, val_avail)
+        va_rows, va_weights, va_tmasks, va_labels = _pack_and_order(
+            clean_pools,
+            val_q,
+            stage1_lengths,
+            block_size=1,
+            ord_seed=seed + 1,
+        )
+        val_set = {tuple(r) for r in va_rows}
+        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=ignore_ngrams)
+        rem_pools = {
+            k: _filter_disjoint_rows(
+                clean_pools[k][val_q.get(k, 0) :],
+                val_grams,
+                val_set,
+                ngram_n,
+                ignore_ngrams=ignore_ngrams,
+            )
+            for k in sorted(clean_pools.keys())
+        }
+        tr_q = _alloc_proportional(
+            int(n_train), norm_w, {k: len(rem_pools.get(k, ())) for k in sorted(norm_w.keys())}
+        )
+
+    tr_rows, tr_weights, tr_tmasks, tr_labels = _pack_and_order(
+        rem_pools,
+        tr_q,
+        stage1_lengths,
+        block_size=length_block_size,
+        ord_seed=seed,
     )
-    # Remove any cross-pool exact duplicate before bucketing.
     seen_tr: set[tuple[int, ...]] = set()
     uniq_tr_rows: list[list[int]] = []
     uniq_tr_weights: list[list[float]] | None = [] if tr_weights is not None else None
+    uniq_tr_tmasks: list[list[float]] | None = [] if tr_tmasks is not None else None
     uniq_tr_labels: list[str] = []
     for idx, (row, lbl) in enumerate(zip(tr_rows, tr_labels, strict=True)):
         t = tuple(row)
@@ -811,12 +1014,26 @@ def build_from_solver_weights(
         uniq_tr_labels.append(lbl)
         if uniq_tr_weights is not None and tr_weights is not None:
             uniq_tr_weights.append(tr_weights[idx])
+        if uniq_tr_tmasks is not None and tr_tmasks is not None:
+            uniq_tr_tmasks.append(tr_tmasks[idx])
 
-    uniq_tr_rows, uniq_tr_weights, uniq_tr_labels = _assign_multiscale_lengths_aligned(
-        uniq_tr_rows, uniq_tr_weights, uniq_tr_labels, stage1_lengths
+    train_pool_counts = dict(Counter(uniq_tr_labels))
+    val_pool_counts = dict(Counter(va_labels))
+    _validate_pool_balance(
+        "stage1_train",
+        train_pool_counts,
+        norm_w,
+        uniq_tr_rows,
+        min_cols_s1,
+        strict=strict_pool_balance,
     )
     audit_s1 = verify_cal_disjointness(
-        uniq_tr_rows, va_rows, ev_rows_t, ngram_n=ngram_n, raise_on_overlap=True
+        uniq_tr_rows,
+        va_rows,
+        ev_rows_t,
+        ngram_n=ngram_n,
+        ignore_ngrams=ignore_ngrams,
+        raise_on_overlap=True,
     )
     write_multiscale_cal(
         out_train_path,
@@ -824,6 +1041,8 @@ def build_from_solver_weights(
         pad_token_id=pad_token_id,
         max_cols=max_cols_s1,
         token_weights=uniq_tr_weights,
+        tmask=uniq_tr_tmasks,
+        pool_labels=uniq_tr_labels,
     )
     write_multiscale_cal(
         out_val_path,
@@ -831,6 +1050,8 @@ def build_from_solver_weights(
         pad_token_id=pad_token_id,
         max_cols=max_cols_s1,
         token_weights=va_weights,
+        tmask=va_tmasks,
+        pool_labels=va_labels,
     )
 
     result: dict[str, Any] = {
@@ -838,31 +1059,41 @@ def build_from_solver_weights(
         "out_val": str(out_val_path),
         "n_train": len(uniq_tr_rows),
         "n_val": len(va_rows),
-        "train_pool_counts": dict(Counter(uniq_tr_labels)),
-        "val_pool_counts": dict(Counter(va_labels)),
+        "total_train_tokens": sum(len(r) for r in uniq_tr_rows),
+        "min_train_len": min((len(r) for r in uniq_tr_rows), default=0),
+        "train_pool_counts": train_pool_counts,
+        "val_pool_counts": val_pool_counts,
         "train_length_counts": dict(Counter(len(r) for r in uniq_tr_rows)),
         "val_length_counts": dict(Counter(len(r) for r in va_rows)),
         "weights_used": {k: round(v, 6) for k, v in norm_w.items()},
         "has_token_weights": uniq_tr_weights is not None,
+        "has_tmask": uniq_tr_tmasks is not None,
+        "pool_retention": retention_stats,
         "disjoint_audit": audit_s1,
     }
 
     if out_polish_train_path is not None and norm_pw is not None:
-        # Prefer rows unused by Stage-1 first, then fall back to remaining val-disjoint rows.
         pol_cands: dict[str, list[list[int]]] = {}
         for k in sorted(norm_pw.keys()):
-            unused = rem_pools[k][tr_q.get(k, 0) :]
-            reused = rem_pools[k][: tr_q.get(k, 0)]
+            unused = rem_pools[k][tr_q.get(k, 0) :] if not use_pack else rem_pools[k]
+            reused = rem_pools[k][: tr_q.get(k, 0)] if not use_pack else []
             pol_cands[k] = unused + reused
-        pol_avail = {k: len(pol_cands[k]) for k in sorted(norm_pw.keys())}
+        pol_avail = {
+            k: (int(n_polish_train) if pol_cands[k] else 0) if use_pack else len(pol_cands[k])
+            for k in sorted(norm_pw.keys())
+        }
         pol_q = _alloc_proportional(int(n_polish_train), norm_pw, pol_avail)
-        pol_named = [(k, pol_cands[k][: pol_q[k]]) for k in sorted(pol_q.keys()) if pol_q[k] > 0]
-        pol_rows, pol_weights, pol_labels = _interleave_stratified_with_weights(
-            pol_named, row_weights=row_weights, seed=seed + 2
+        pol_rows, pol_weights, pol_tmasks, pol_labels = _pack_and_order(
+            pol_cands,
+            pol_q,
+            stage5_lengths,
+            block_size=1,
+            ord_seed=seed + 2,
         )
         seen_pol: set[tuple[int, ...]] = set()
         uniq_pol_rows: list[list[int]] = []
         uniq_pol_weights: list[list[float]] | None = [] if pol_weights is not None else None
+        uniq_pol_tmasks: list[list[float]] | None = [] if pol_tmasks is not None else None
         uniq_pol_labels: list[str] = []
         for idx, (row, lbl) in enumerate(zip(pol_rows, pol_labels, strict=True)):
             t = tuple(row)
@@ -873,12 +1104,25 @@ def build_from_solver_weights(
             uniq_pol_labels.append(lbl)
             if uniq_pol_weights is not None and pol_weights is not None:
                 uniq_pol_weights.append(pol_weights[idx])
+            if uniq_pol_tmasks is not None and pol_tmasks is not None:
+                uniq_pol_tmasks.append(pol_tmasks[idx])
 
-        uniq_pol_rows, uniq_pol_weights, uniq_pol_labels = _assign_multiscale_lengths_aligned(
-            uniq_pol_rows, uniq_pol_weights, uniq_pol_labels, stage5_lengths
+        pol_pool_counts = dict(Counter(uniq_pol_labels))
+        _validate_pool_balance(
+            "stage5_polish_train",
+            pol_pool_counts,
+            norm_pw,
+            uniq_pol_rows,
+            min_cols_s5,
+            strict=strict_pool_balance,
         )
         audit_s5 = verify_cal_disjointness(
-            uniq_pol_rows, va_rows, ev_rows_t, ngram_n=ngram_n, raise_on_overlap=True
+            uniq_pol_rows,
+            va_rows,
+            ev_rows_t,
+            ngram_n=ngram_n,
+            ignore_ngrams=ignore_ngrams,
+            raise_on_overlap=True,
         )
         write_multiscale_cal(
             out_polish_train_path,
@@ -886,12 +1130,14 @@ def build_from_solver_weights(
             pad_token_id=pad_token_id,
             max_cols=max_cols_s5,
             token_weights=uniq_pol_weights,
+            tmask=uniq_pol_tmasks,
+            pool_labels=uniq_pol_labels,
         )
         result.update(
             {
                 "out_polish_train": str(out_polish_train_path),
                 "n_polish_train": len(uniq_pol_rows),
-                "polish_pool_counts": dict(Counter(uniq_pol_labels)),
+                "polish_pool_counts": pol_pool_counts,
                 "polish_length_counts": dict(Counter(len(r) for r in uniq_pol_rows)),
                 "polish_weights_used": {k: round(v, 6) for k, v in norm_pw.items()},
                 "polish_disjoint_audit": audit_s5,

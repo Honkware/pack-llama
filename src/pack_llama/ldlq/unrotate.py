@@ -77,11 +77,15 @@ def _lout_fingerprint(
     h_out: Any = None,
     *,
     in_dir: str | Path | None = None,
+    pr_target: float = 0.0,
+    rho_max: float = 1.0,
 ) -> str:
-    """Collision-free blake2b fingerprint of `(key, sigma_reg_out, had_n, in_dir, sv, H_out)`."""
+    """Collision-free blake2b fingerprint of `(key, sigma_reg_out, pr_target, rho_max, had_n, in_dir, sv, H_out)`."""
     h = hashlib.blake2b(digest_size=16)
     h.update(key.encode())
     h.update(f"|{sigma_reg_out:.12g}|{had_n}|".encode())
+    if pr_target > 0.0 or rho_max < 1.0:
+        h.update(f"pr:{pr_target:.8g}:{rho_max:.8g}|".encode())
     if in_dir:
         try:
             h.update(str(Path(in_dir).resolve()).encode())

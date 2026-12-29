@@ -10,16 +10,96 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .autograd import EXL3BilateralAutograd, ste_fp16
+from .autograd import EXL3BilateralAutograd, ste_bf16, ste_fp16
 from .loss_stream import _exllamav3_ext as exllamav3_ext
 from .loss_stream import run_unified_chunked_skewed_fkl
+
+
+def _probe_norm_weight_offset(mod: nn.Module, w0: torch.Tensor) -> tuple[float, str]:
+    """Detect whether a 1D norm applies ``w`` (c=0.0) or ``(1 + w)`` (c=1.0) using an odd-symmetric unit-RMS probe."""
+    if w0.ndim != 1 or w0.numel() < 2:
+        return 0.0, "additive"
+    n = int(w0.numel())
+    v = torch.empty((1, 1, n), dtype=torch.float32, device=w0.device)
+    v[..., 0::2] = 1.0
+    v[..., 1::2] = -1.0
+    if n % 2 == 1:
+        # Ensure exact unit RMS for odd vector lengths.
+        v = v / v.square().mean().sqrt().clamp_min(1e-12)
+    try:
+        with torch.no_grad():
+            y_pos = mod(v.to(w0.dtype))
+            y_neg = mod(-v.to(w0.dtype))
+        if isinstance(y_pos, tuple):
+            y_pos = y_pos[0]
+        if isinstance(y_neg, tuple):
+            y_neg = y_neg[0]
+        g_eff = 0.5 * (y_pos.float() - y_neg.float()).reshape(-1) / v.reshape(-1)
+        diff = g_eff - w0.detach().float()
+        offset = float(torch.median(diff).item())
+    except (RuntimeError, TypeError, ValueError):
+        return 0.0, "additive"
+    if abs(offset - 1.0) < 0.05 and float((diff - 1.0).abs().max().item()) < 0.05:
+        return 1.0, "log"
+    if abs(offset) < 0.05 and float(diff.abs().max().item()) < 0.05:
+        return 0.0, "log"
+    return 0.0, "additive"
+
+
+class _LogCoordNormState:
+    """Attach bounded multiplicative log-coordinate delta to a 1D norm via forward_pre_hook."""
+
+    def __init__(
+        self,
+        mod: nn.Module,
+        w_disk: torch.Tensor,
+        *,
+        offset_c: float,
+        max_norm_delta: float = 0.06,
+    ) -> None:
+        self.mod = mod
+        self.offset_c = float(offset_c)
+        self.orig_dtype = w_disk.dtype
+        self.max_norm_delta = float(max_norm_delta)
+        orig_w = mod.weight
+        w_dev = orig_w.device if isinstance(orig_w, torch.Tensor) else w_disk.device
+        w0 = w_disk.detach().to(device=w_dev, dtype=torch.float32).clone()
+        g_base = w0 + self.offset_c
+        active_mask = (g_base.abs() >= 1e-4).to(torch.float32)
+        self.g_base = g_base
+        self.delta = nn.Parameter(torch.zeros_like(w0, dtype=torch.float32))
+        self.orig_weight: nn.Parameter | None = orig_w if isinstance(orig_w, nn.Parameter) else None
+        mod.register_buffer("_pl_norm_g_base", g_base, persistent=False)
+        mod.register_buffer("_pl_norm_active_mask", active_mask, persistent=False)
+        mod.register_parameter("_pl_norm_delta", self.delta)
+        mod._parameters.pop("weight", None)
+        object.__setattr__(mod, "weight", self.effective_weight().detach())
+        self._hook = mod.register_forward_pre_hook(self._pre_hook)
+
+    def effective_weight(self) -> torch.Tensor:
+        delta_p: Any = self.mod._pl_norm_delta
+        g_base: Any = self.mod._pl_norm_g_base
+        active_mask: Any = self.mod._pl_norm_active_mask
+        d = delta_p.clamp(-self.max_norm_delta, self.max_norm_delta) * active_mask
+        g_eff = g_base * torch.exp(d)
+        raw_w = g_eff - self.offset_c
+        return ste_bf16(raw_w) if self.orig_dtype == torch.bfloat16 else ste_fp16(raw_w)
+
+    def _pre_hook(self, mod: nn.Module, _args: Any) -> None:
+        object.__setattr__(mod, "weight", self.effective_weight())
+
+    def detach_hook(self) -> None:
+        self._hook.remove()
+        if "weight" in self.mod.__dict__:
+            object.__delattr__(self.mod, "weight")
+        self.mod._parameters["weight"] = self.orig_weight
 
 
 class _ScaledFrozenLinear(torch.nn.Module):
     """Exact bit-for-bit EXL3 linear surrogate: frozen Hadamard trellis Q_had [out, in] + trainable FP16 suh [in] & svh [out].
 
-    Uses relative multiplicative parameterization (`base * (1 + delta)`) so every channel receives
-    scale-invariant updates regardless of whether `svh` is 0.005 or 2.0.
+    Uses bounded multiplicative log-coordinates (`base * exp(clamp(delta, -d_max, d_max))`)
+    so updates remain strictly sign-preserving and symmetric across scale ratios.
     """
 
     def __init__(
@@ -31,11 +111,13 @@ class _ScaledFrozenLinear(torch.nn.Module):
         *,
         train_suh: bool = True,
         train_bias: bool = True,
+        max_scale_delta: float = 0.12,
     ) -> None:
         super().__init__()
         self.w_unit: torch.Tensor
         self.svh_base: torch.Tensor
         self.suh_base: torch.Tensor | None
+        self.max_scale_delta = max(0.0, float(max_scale_delta))
         self.register_buffer("w_unit", w_unit_oi.detach().to(torch.float16), persistent=False)
         self.register_buffer(
             "svh_base", svh_init.detach().to(torch.float32).clone(), persistent=False
@@ -66,14 +148,24 @@ class _ScaledFrozenLinear(torch.nn.Module):
             self.bias = None
 
     def effective_svh(self) -> torch.Tensor:
-        return self.svh_base * (1.0 + self.svh_delta)
+        d = (
+            self.svh_delta.clamp(-self.max_scale_delta, self.max_scale_delta)
+            if self.max_scale_delta > 0.0
+            else self.svh_delta
+        )
+        return self.svh_base * torch.exp(d)
 
     def effective_suh(self) -> torch.Tensor | None:
         if self.suh_base is None:
             return None
         if self.suh_delta is None:
             return self.suh_base
-        return self.suh_base * (1.0 + self.suh_delta)
+        d = (
+            self.suh_delta.clamp(-self.max_scale_delta, self.max_scale_delta)
+            if self.max_scale_delta > 0.0
+            else self.suh_delta
+        )
+        return self.suh_base * torch.exp(d)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         import torch.nn.functional as F
@@ -121,6 +213,7 @@ class _CompressedEXL3Linear(torch.nn.Module):
         slice_cols: int = 2048,
         train_suh: bool = True,
         train_bias: bool = True,
+        max_scale_delta: float = 0.12,
     ) -> None:
         super().__init__()
         from types import SimpleNamespace
@@ -128,6 +221,7 @@ class _CompressedEXL3Linear(torch.nn.Module):
         self.trellis: torch.Tensor
         self.svh_base: torch.Tensor
         self.suh_base: torch.Tensor
+        self.max_scale_delta = max(0.0, float(max_scale_delta))
         is_packed = w_or_trellis.ndim == 3 and w_or_trellis.dtype == torch.int16
         store_t = w_or_trellis.detach() if is_packed else w_or_trellis.detach().to(torch.float32)
         self.register_buffer("trellis", store_t, persistent=False)
@@ -166,12 +260,22 @@ class _CompressedEXL3Linear(torch.nn.Module):
         self._meta = SimpleNamespace(mcg=self.mcg, mul1=self.mul1)
 
     def effective_svh(self) -> torch.Tensor:
-        return self.svh_base * (1.0 + self.svh_delta)
+        d = (
+            self.svh_delta.clamp(-self.max_scale_delta, self.max_scale_delta)
+            if self.max_scale_delta > 0.0
+            else self.svh_delta
+        )
+        return self.svh_base * torch.exp(d)
 
     def effective_suh(self) -> torch.Tensor:
         if self.suh_delta is None:
             return self.suh_base
-        return self.suh_base * (1.0 + self.suh_delta)
+        d = (
+            self.suh_delta.clamp(-self.max_scale_delta, self.max_scale_delta)
+            if self.max_scale_delta > 0.0
+            else self.suh_delta
+        )
+        return self.suh_base * torch.exp(d)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         su_eff = self.effective_suh()
@@ -554,6 +658,8 @@ def _enable_train_for_grad_ckpt_with_zero_dropout_guard(
             "training_enabled": False,
             "gc_enabled": False,
             "ckpt_stride": 0,
+            "active_gc_layers": 0,
+            "attn_impl": None,
             "pinned_dropouts": [n for n, _ in nonzero_mods],
             "nonzero_config_dropouts": nonzero_cfg,
             "failed_closed": True,
@@ -566,44 +672,93 @@ def _enable_train_for_grad_ckpt_with_zero_dropout_guard(
         mod.eval()
         pinned_names.append(name)
 
-    if ckpt_stride is not None:
-        stride = max(1, int(ckpt_stride))
-    else:
-        env_stride = os.environ.get("PACK_LLAMA_STAGE5_CKPT_STRIDE", "").strip()
-        try:
-            stride = max(1, int(env_stride)) if env_stride else 2
-        except ValueError:
-            stride = 2
+    stride = (
+        max(1, int(ckpt_stride)) if ckpt_stride is not None else resolve_safe_ckpt_stride(model)
+    )
 
     gc_enabled = False
+    active_gc_layers = 0
     gc_fn: Any = getattr(model, "gradient_checkpointing_enable", None)
-    if enable_ckpt and callable(gc_fn):
-        try:
-            gc_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
-            gc_enabled = True
-        except TypeError:
-            gc_fn()
-            gc_enabled = True
-        eirg_fn: Any = getattr(model, "enable_input_require_grads", None)
-        if callable(eirg_fn):
-            eirg_fn()
-        if stride > 1:
-            layers = _find_decoder_layers(model)
-            if layers:
-                for li, layer in enumerate(layers):
-                    if hasattr(layer, "gradient_checkpointing"):
-                        layer_any: Any = layer
-                        layer_any.gradient_checkpointing = li % stride == 0
+    if enable_ckpt:
+        if callable(gc_fn):
+            try:
+                gc_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+                gc_enabled = True
+            except TypeError:
+                gc_fn()
+                gc_enabled = True
+            eirg_fn: Any = getattr(model, "enable_input_require_grads", None)
+            if callable(eirg_fn):
+                eirg_fn()
+        for inner in (
+            getattr(getattr(model, "model", None), "language_model", None),
+            getattr(model, "language_model", None),
+        ):
+            if inner is None:
+                continue
+            if hasattr(inner, "gradient_checkpointing"):
+                inner.gradient_checkpointing = True
+                gc_enabled = True
+            igc_fn: Any = getattr(inner, "gradient_checkpointing_enable", None)
+            if callable(igc_fn) and not getattr(inner, "gradient_checkpointing", False):
+                try:
+                    igc_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+                    gc_enabled = True
+                except TypeError:
+                    igc_fn()
+                    gc_enabled = True
+        active_gc_layers = set_decoder_ckpt_stride(model, stride)
 
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    attn_impl = getattr(text_cfg, "_attn_implementation", None) or getattr(
+        cfg, "_attn_implementation", None
+    )
     return {
         "training_enabled": True,
         "gc_enabled": gc_enabled,
         "ckpt_stride": stride,
+        "active_gc_layers": active_gc_layers,
+        "attn_impl": str(attn_impl) if attn_impl is not None else None,
         "pinned_dropouts": pinned_names,
         "nonzero_config_dropouts": [],
         "failed_closed": False,
         "reason": "ok",
     }
+
+
+def resolve_safe_ckpt_stride(
+    model: nn.Module,
+    *,
+    mbs: int = 1,
+    max_seq_len: int = 2048,
+) -> int:
+    """Choose a VRAM-safe gradient checkpointing stride (1 for >=40-layer or >=4096-hidden models)."""
+    env_stride = os.environ.get("PACK_LLAMA_STAGE5_CKPT_STRIDE", "").strip()
+    if env_stride.isdigit() and int(env_stride) >= 1:
+        return int(env_stride)
+    layers = _find_decoder_layers(model) or []
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    n_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or len(layers))
+    hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
+    if n_layers >= 40 or hidden >= 4096 or (mbs * max_seq_len >= 4096 and n_layers >= 24):
+        return 1
+    return 2
+
+
+def set_decoder_ckpt_stride(model: nn.Module, stride: int) -> int:
+    """Update per-layer gradient_checkpointing flags for dynamic OOM backoff."""
+    eff = max(1, int(stride))
+    layers = _find_decoder_layers(model) or []
+    active = 0
+    for li, layer in enumerate(layers):
+        if hasattr(layer, "gradient_checkpointing"):
+            flag = li % eff == 0
+            layer_any: Any = layer
+            layer_any.gradient_checkpointing = flag
+            if flag:
+                active += 1
+    return active
 
 
 def apply_hf_submodule_surgery(

@@ -33,13 +33,10 @@ def load_cal_token_weights(
     cal_path: Path | str | None,
     num_rows: int,
     max_cols: int | None = None,
+    *,
+    prompt_token_weight: float = 0.15,
 ) -> list[torch.Tensor] | None:
-    """Load optional per-token float32 weights from a calibration .safetensors or .pt file.
-
-    Returns None if ``cal_path`` is missing, unreadable, contains no ``token_weights`` entry,
-    or yields no rows. When a ``lengths`` tensor is present, each row is trimmed to its
-    recorded length (and further truncated to ``max_cols`` when specified).
-    """
+    """Load optional per-token float32 weights (combining ``tmask``/``assistant_mask`` if present)."""
     if cal_path is None or int(num_rows) <= 0:
         return None
     path = Path(cal_path)
@@ -49,7 +46,9 @@ def load_cal_token_weights(
     limit_rows = int(num_rows)
     col_cap = int(max_cols) if max_cols is not None else None
     raw_w: Any = None
+    raw_m: Any = None
     raw_lengths: Any = None
+    p_w = max(0.0, float(prompt_token_weight))
 
     try:
         suffix = path.suffix.lower()
@@ -59,18 +58,26 @@ def load_cal_token_weights(
             try:
                 with safe_open(str(path), framework="pt", device="cpu") as sf:
                     keys = set(sf.keys())
-                    if "token_weights" not in keys:
+                    if "token_weights" in keys:
+                        raw_w = sf.get_tensor("token_weights")
+                    if "tmask" in keys:
+                        raw_m = sf.get_tensor("tmask")
+                    elif "assistant_mask" in keys:
+                        raw_m = sf.get_tensor("assistant_mask")
+                    if raw_w is None and raw_m is None:
                         return None
-                    raw_w = sf.get_tensor("token_weights")
                     if "lengths" in keys:
                         raw_lengths = sf.get_tensor("lengths")
             except (OSError, RuntimeError, ValueError, SafetensorError):
                 return None
         elif suffix in {".pt", ".pth"}:
             payload = torch.load(str(path), map_location="cpu", weights_only=False)
-            if not isinstance(payload, dict) or "token_weights" not in payload:
+            if not isinstance(payload, dict):
                 return None
-            raw_w = payload["token_weights"]
+            raw_w = payload.get("token_weights")
+            raw_m = payload.get("tmask", payload.get("assistant_mask"))
+            if raw_w is None and raw_m is None:
+                return None
             raw_lengths = payload.get("lengths")
         else:
             return None
@@ -83,37 +90,143 @@ def load_cal_token_weights(
     elif isinstance(raw_lengths, Sequence) and not isinstance(raw_lengths, (str, bytes)):
         lengths_list = [int(v) for v in raw_lengths]
 
-    rows: list[torch.Tensor] = []
-    if isinstance(raw_w, torch.Tensor):
-        if raw_w.ndim == 1:
-            n_take = min(limit_rows, 1)
-            for i in range(n_take):
+    def _extract_rows(src: Any) -> list[torch.Tensor] | None:
+        if src is None:
+            return None
+        out: list[torch.Tensor] = []
+        if isinstance(src, torch.Tensor):
+            if src.ndim == 1:
+                for i in range(min(limit_rows, 1)):
+                    r_cap = col_cap
+                    if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
+                        r_cap = (
+                            min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
+                        )
+                    out.append(_sanitize_weight_row(src, r_cap))
+            elif src.ndim >= 2:
+                for i in range(min(limit_rows, int(src.shape[0]))):
+                    r_cap = col_cap
+                    if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
+                        r_cap = (
+                            min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
+                        )
+                    out.append(_sanitize_weight_row(src[i], r_cap))
+            else:
+                return None
+        elif isinstance(src, Sequence) and not isinstance(src, (str, bytes)):
+            for i in range(min(limit_rows, len(src))):
+                item = src[i]
+                t_item = item if isinstance(item, torch.Tensor) else torch.tensor(item)
                 r_cap = col_cap
                 if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
                     r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
-                rows.append(_sanitize_weight_row(raw_w, r_cap))
-        elif raw_w.ndim >= 2:
-            n_take = min(limit_rows, int(raw_w.shape[0]))
-            for i in range(n_take):
-                r_cap = col_cap
-                if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
-                    r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
-                rows.append(_sanitize_weight_row(raw_w[i], r_cap))
+                out.append(_sanitize_weight_row(t_item, r_cap))
         else:
             return None
-    elif isinstance(raw_w, Sequence) and not isinstance(raw_w, (str, bytes)):
-        n_take = min(limit_rows, len(raw_w))
-        for i in range(n_take):
-            item = raw_w[i]
-            t_item = item if isinstance(item, torch.Tensor) else torch.tensor(item)
-            r_cap = col_cap
-            if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
-                r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
-            rows.append(_sanitize_weight_row(t_item, r_cap))
-    else:
-        return None
+        return out if out else None
 
-    return rows if rows else None
+    w_rows = _extract_rows(raw_w)
+    m_rows = _extract_rows(raw_m)
+    if w_rows is not None and m_rows is None:
+        return w_rows
+    if m_rows is not None and w_rows is None:
+        return [
+            torch.where(mr > 0.5, torch.ones_like(mr), torch.full_like(mr, p_w)) for mr in m_rows
+        ]
+    assert w_rows is not None and m_rows is not None
+    combined: list[torch.Tensor] = []
+    for wr, mr in zip(w_rows, m_rows, strict=False):
+        n_c = min(wr.numel(), mr.numel())
+        scale = torch.where(
+            mr[:n_c] > 0.5, torch.ones_like(mr[:n_c]), torch.full_like(mr[:n_c], p_w)
+        )
+        combined.append((wr[:n_c] * scale).contiguous())
+    return combined if combined else None
+
+
+def load_cal_aligned_rows(
+    cal_path: Path | str,
+    *,
+    max_len: int = 2048,
+    max_rows: int | None = None,
+    dedup: bool = True,
+    prompt_token_weight: float = 0.15,
+) -> tuple[
+    list[torch.Tensor],
+    list[torch.Tensor] | None,
+    list[torch.Tensor] | None,
+    list[str] | None,
+]:
+    """Load ``(input_ids, token_weights, tmask, pool_labels)`` in lockstep through filtering and dedup."""
+    import json
+
+    from safetensors import safe_open
+
+    path = Path(cal_path)
+    with safe_open(str(path), framework="pt", device="cpu") as sf:
+        keys = set(sf.keys())
+        ids = sf.get_tensor("input_ids") if "input_ids" in keys else sf.get_tensor(next(iter(keys)))
+        lengths = sf.get_tensor("lengths") if "lengths" in keys else None
+        raw_w = sf.get_tensor("token_weights") if "token_weights" in keys else None
+        raw_m = (
+            sf.get_tensor("tmask")
+            if "tmask" in keys
+            else (sf.get_tensor("assistant_mask") if "assistant_mask" in keys else None)
+        )
+        raw_pids = sf.get_tensor("pool_ids") if "pool_ids" in keys else None
+        meta = sf.metadata() or {}
+
+    pool_names: list[str] | None = None
+    if raw_pids is not None and "pool_names" in meta:
+        try:
+            parsed_names = json.loads(meta["pool_names"])
+            if isinstance(parsed_names, list):
+                pool_names = [str(x) for x in parsed_names]
+        except ValueError:
+            pool_names = None
+
+    p_w = max(0.0, float(prompt_token_weight))
+    n_total = int(ids.shape[0])
+    seen: set[bytes] = set()
+    rows: list[torch.Tensor] = []
+    weights_out: list[torch.Tensor] | None = (
+        [] if (raw_w is not None or raw_m is not None) else None
+    )
+    tmasks_out: list[torch.Tensor] | None = [] if raw_m is not None else None
+    labels_out: list[str] | None = [] if (raw_pids is not None and pool_names is not None) else None
+
+    for i in range(n_total):
+        if max_rows is not None and len(rows) >= int(max_rows):
+            break
+        r_len = min(int(max_len), int(ids.shape[1]))
+        if isinstance(lengths, torch.Tensor) and i < int(lengths.numel()):
+            r_len = min(r_len, int(lengths[i].item()))
+        if r_len < 2:
+            continue
+        r_t = ids[i, :r_len].contiguous()
+        if dedup:
+            key_b = r_t.to(torch.int64).numpy().tobytes()
+            if key_b in seen:
+                continue
+            seen.add(key_b)
+        rows.append(r_t.unsqueeze(0))
+        if weights_out is not None:
+            w_r = (
+                _sanitize_weight_row(raw_w[i], r_len)
+                if raw_w is not None
+                else torch.ones((r_len,), dtype=torch.float32)
+            )
+            if raw_m is not None:
+                m_r = _sanitize_weight_row(raw_m[i], r_len)
+                scale = torch.where(m_r > 0.5, torch.ones_like(m_r), torch.full_like(m_r, p_w))
+                w_r = (w_r * scale).contiguous()
+            weights_out.append(w_r)
+        if tmasks_out is not None and raw_m is not None:
+            tmasks_out.append(_sanitize_weight_row(raw_m[i], r_len))
+        if labels_out is not None and raw_pids is not None and pool_names is not None:
+            pid = int(raw_pids[i].item())
+            labels_out.append(pool_names[pid] if 0 <= pid < len(pool_names) else f"pool_{pid}")
+    return rows, weights_out, tmasks_out, labels_out
 
 
 def resolve_auto_polish_row_weights(
@@ -210,11 +323,13 @@ def build_onq_weights(
     *,
     per_row_len: int | None = None,
     row_weights: Sequence[float] | None = None,
+    token_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build normalized per-token OnQ weights (onq_frac / |S|) * m_i matching onq_loss_from_hidden.
 
     When ``per_row_len`` is provided (equal-length bucketed batch), selects the exact same
     strided suffix subset per row and applies optional ``row_weights`` normalized by their sum.
+    When ``token_weights`` is provided, masks out positions where ``token_weights <= 0``.
     """
     n_total = max(0, int(n_tok))
     frac = float(onq_frac)
@@ -242,15 +357,19 @@ def build_onq_weights(
             inv_denom = frac / float(max(1, n_rows) * sel_local.numel())
             for r_i in range(n_rows):
                 weights[r_i * row_t + sel_local] = inv_denom
-        return weights
-
-    n_sel = max(1, min(n_total, int(round(n_total * frac))))
-    if n_sel < n_total:
-        step = max(1, n_total // n_sel)
-        sel_idx = torch.arange(n_total - 1, -1, -step, device=device)[:n_sel].flip(0)
     else:
-        sel_idx = torch.arange(n_total, device=device)
-    weights[sel_idx] = frac / float(sel_idx.numel())
+        n_sel = max(1, min(n_total, int(round(n_total * frac))))
+        if n_sel < n_total:
+            step = max(1, n_total // n_sel)
+            sel_idx = torch.arange(n_total - 1, -1, -step, device=device)[:n_sel].flip(0)
+        else:
+            sel_idx = torch.arange(n_total, device=device)
+        weights[sel_idx] = frac / float(sel_idx.numel())
+
+    if token_weights is not None and token_weights.numel() >= n_total:
+        mask = token_weights.reshape(-1)[:n_total].to(device=device) > 0.0
+        if bool(mask.any()):
+            weights = torch.where(mask, weights, torch.zeros_like(weights))
     return weights
 
 
@@ -914,7 +1033,7 @@ class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
         eff_onq_frac = max(0.0, min(1.0, float(onq_frac)))
         eff_onq_w: torch.Tensor | None = onq_weights
         if eff_onq_w is None and eff_onq_frac > 0.0:
-            eff_onq_w = build_onq_weights(n_tok, eff_onq_frac, h_student.device)
+            eff_onq_w = build_onq_weights(n_tok, eff_onq_frac, h_student.device, token_weights=wt)
         off_scale = (1.0 - eff_onq_frac) if eff_onq_frac > 0.0 else 1.0
 
         loss, grad_h = run_unified_chunked_skewed_fkl(

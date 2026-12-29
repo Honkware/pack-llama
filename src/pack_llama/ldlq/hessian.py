@@ -566,6 +566,89 @@ def apply_gdn_diag_damping(H: torch.Tensor, sigma_reg: float = 0.025) -> torch.T
     return out
 
 
+def pr_targeted_shrink_hout(
+    H: torch.Tensor,
+    *,
+    pr_target: float = 0.05,
+    rho_max: float = 0.95,
+    in_place: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | float, torch.Tensor | float, torch.Tensor | float]:
+    """Closed-form trace-preserving convex shrinkage ``(1 - rho) I + rho (H / mean_diag)`` targeting ``PR/M >= pr_target``.
+
+    Supports both 2D ``(M, M)`` and batched 3D ``(B, M, M)`` symmetric PSD matrices.
+    Returns ``(A_rho, rho, pr_frac_before, pr_frac_after)``.
+    """
+    if H.ndim not in (2, 3) or H.shape[-1] != H.shape[-2]:
+        raise ValueError(f"Expected (M, M) or (B, M, M) Hessian, got shape {tuple(H.shape)}")
+    m_dim = int(H.shape[-1])
+    if m_dim == 0:
+        return H, 0.0, 1.0, 1.0
+    out = H if in_place else H.clone()
+    if out.dtype not in (torch.float32, torch.float64):
+        out = out.to(torch.float32)
+
+    rm = max(0.0, min(1.0, float(rho_max)))
+    tau = float(pr_target)
+    if H.ndim == 2:
+        mean_d = out.diagonal().to(torch.float64).mean().clamp_min(1e-30)
+        out.div_(mean_d.to(out.dtype))
+        frob_sq = (
+            float(out.to(torch.float64).square().sum().item())
+            if m_dim <= 2048
+            else float((out * out).sum(dtype=torch.float64).item())
+        )
+        v_var = max(0.0, frob_sq / float(m_dim) - 1.0)
+        pr_before = 1.0 / (1.0 + v_var)
+        if tau >= 1.0:
+            rho = 0.0
+        elif tau <= 0.0 or v_var <= 0.0:
+            rho = rm
+        else:
+            rho = min(rm, math.sqrt(max(0.0, (1.0 / tau) - 1.0) / v_var))
+        out.mul_(rho)
+        out.diagonal().add_(1.0 - rho)
+        pr_after = 1.0 / (1.0 + (rho * rho) * v_var)
+        return out, float(rho), float(pr_before), float(pr_after)
+
+    diag = out.diagonal(dim1=-2, dim2=-1)
+    mean_d = diag.to(torch.float64).mean(dim=-1).clamp_min(1e-30)
+    out.div_(mean_d.to(out.dtype).view(-1, 1, 1))
+    frob_sq_t = (out * out).sum(dim=(-2, -1), dtype=torch.float64)
+    v_var_t = (frob_sq_t / float(m_dim) - 1.0).clamp_min(0.0)
+    pr_before_t = 1.0 / (1.0 + v_var_t)
+    if tau >= 1.0:
+        rho_t = torch.zeros_like(v_var_t)
+    elif tau <= 0.0:
+        rho_t = torch.full_like(v_var_t, rm)
+    else:
+        num = max(0.0, (1.0 / tau) - 1.0)
+        raw_rho = torch.where(
+            v_var_t > 0.0,
+            torch.sqrt(num / v_var_t.clamp_min(1e-30)),
+            torch.full_like(v_var_t, rm),
+        )
+        rho_t = raw_rho.clamp(max=rm)
+    out.mul_(rho_t.to(out.dtype).view(-1, 1, 1))
+    diag.add_((1.0 - rho_t).to(out.dtype).unsqueeze(-1))
+    pr_after_t = 1.0 / (1.0 + rho_t.square() * v_var_t)
+    return out, rho_t, pr_before_t, pr_after_t
+
+
+def cap_hout_diag(diag: torch.Tensor, *, max_ratio: float = 16.0) -> torch.Tensor:
+    """Cap upper tail of positive ``hout_diag`` at ``max_ratio * median`` preserving scale."""
+    cap_r = float(max_ratio)
+    if cap_r <= 0.0 or diag.numel() == 0:
+        return diag
+    d32 = diag.detach().to(torch.float32)
+    pos = d32.clamp(min=0.0)
+    pos_nz = pos[pos > 0.0]
+    ref_v = pos_nz.median() if pos_nz.numel() > 0 else pos.mean()
+    if not bool(torch.isfinite(ref_v)) or float(ref_v.item()) <= 1e-30:
+        return diag
+    capped = torch.minimum(pos, ref_v * cap_r)
+    return capped.to(dtype=diag.dtype, device=diag.device)
+
+
 def apply_q_mask_k_keep(token_weights: torch.Tensor, role: str) -> torch.Tensor:
     """Mask BOS position 0 ONLY on q_proj / MLP roles, NEVER on k_proj / v_proj."""
     out = token_weights.detach().clone()

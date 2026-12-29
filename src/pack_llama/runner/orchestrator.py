@@ -49,6 +49,8 @@ from .prep import (
     _hout_cache_valid,
     _load_cal_rows_only,
     _load_cal_split_rows,
+    _load_cal_tmask_tensors,
+    _load_polish_bundle,
     _measure_hout_diag_with_fallback,
     _resolve_polish_auto_action_compat,
     _select_hf_device_map,
@@ -348,6 +350,7 @@ def run_quant_job(
                             cal_batches=cal_batches_s,
                             out_path=shaped_json,
                             devices=s_devs,
+                            hessians_dir=eff_hessians_dir,
                         )
 
                     if need_hout and len(dev_list) >= 2:
@@ -685,6 +688,8 @@ def run_quant_job(
     encode_calls: dict[str, Any] = {}
     cholesky_cache_stats: dict[str, Any] = {}
     vo_applied = 0
+    fold_ud = 0
+    fold_ssm = 0
     convert_ok = False
     hook_stats: dict[str, Any] = {}
     resolved_quant_mod = exl3_quant_mod
@@ -706,6 +711,7 @@ def run_quant_job(
             vision_cache_env = os.environ.get("PACK_LLAMA_VISION_CACHE") or (
                 str(Path(prep_root) / "vision_head_cache") if prep_root is not None else None
             )
+            cal_ids, cal_tw, cal_lens = _load_cal_tmask_tensors(cfg.cal_data)
             enc_cfg = Exl3HookConfig(
                 enable_eh14=cfg.enable_salience_suh,
                 enable_overflow_guard=True,
@@ -719,6 +725,9 @@ def run_quant_job(
                 cache_scaled_ldl=False,
                 refit_rounds=cfg.kron_refit_rounds,
                 traits=topo.traits,
+                hout_pr_target=cfg.hout_pr_target,
+                hout_rho_max=cfg.hout_rho_max,
+                hout_diag_cap=cfg.hout_diag_cap,
             )
             eff_sigma_reg_out_floor = (
                 min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
@@ -737,7 +746,13 @@ def run_quant_job(
                 ribbon_width=int(os.environ.get("PACK_LLAMA_RIBBON_M", "16")),
                 lout_cache_dir=lout_cache_env,
                 vision_cache_dir=vision_cache_env,
+                hout_pr_target=cfg.hout_pr_target,
+                hout_rho_max=cfg.hout_rho_max,
+                hout_diag_cap=cfg.hout_diag_cap,
                 enable_block_vo=True,
+                enable_up_down_fold=cfg.enable_up_down_fold,
+                enable_ssm_norm_fold=cfg.enable_ssm_norm_fold,
+                enable_rms_norm_fold=cfg.enable_rms_norm_fold,
                 enable_moe_batch=True,
                 enable_ptq_hooks=True,
                 ptq_kwargs={
@@ -750,6 +765,10 @@ def run_quant_job(
                     "enable_viterbi_v2": cfg.enable_viterbi_v2,
                     "enable_ungated_moe_affinity": cfg.enable_ungated_moe_affinity,
                     "sigma_reg_out_floor": eff_sigma_reg_out_floor,
+                    "cal_input_ids": cal_ids,
+                    "cal_token_weights": cal_tw,
+                    "cal_lengths": cal_lens,
+                    "hout_diag_cap": cfg.hout_diag_cap,
                 },
                 strict=strict_hooks,
             )
@@ -777,6 +796,11 @@ def run_quant_job(
             bvo_h = adapter_res.get("block_vo")
             if isinstance(bvo_h, dict):
                 vo_applied = int(bvo_h.get("stats", {}).get("vo_applied", 0))
+            fold_h = adapter_res.get("algebraic_fold")
+            if isinstance(fold_h, dict):
+                f_st = fold_h.get("stats", {})
+                fold_ud = int(f_st.get("up_down_applied", 0))
+                fold_ssm = int(f_st.get("ssm_norm_applied", 0))
 
     if convert_ok:
         _store_cached_ngram_file(cfg.out_dir, cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
@@ -906,8 +930,16 @@ def run_quant_job(
                     "reason": "skipped_no_base_weights",
                 }
             try:
-                tr_b, va_b = _load_polish_split()
-                steps = 64 if mode_label == "fast" else (256 if mode_label == "deep" else 128)
+                s5_max_len = min(max(2048, cfg.cal_cols), 4096)
+                tr_b, va_b, tr_w, tr_lbl, gva_b = _load_polish_bundle(
+                    cfg,
+                    max_len=s5_max_len,
+                    load_auto_fn=getattr(
+                        sys.modules.get("pack_llama.runner"),
+                        "_load_auto_cal_rows",
+                        _load_auto_cal_rows,
+                    ),
+                )
                 want_stream = not bool(plan["gpu_only_fits"])
                 polish_kwargs: dict[str, Any] = {
                     "bits": cfg.target_bpw,
@@ -917,12 +949,7 @@ def run_quant_job(
                     "polish_suh": True,
                     "polish_norms": cfg.polish_norms,
                     "polish_bias": True,
-                    "steps": steps,
-                    "warmup_steps": 8,
                     "grad_accum": 8,
-                    "lr": 1.0e-3,
-                    "anchor_wd": 1.0e-3,
-                    "eval_every": max(8, steps // 8),
                     "alpha": 0.1,
                     "shuffle_seed": 42,
                     "force": force,
@@ -935,7 +962,11 @@ def run_quant_job(
                     "device": primary_dev,
                 }
                 phase4_kwargs: dict[str, Any] = {
-                    "cal_data_path": cfg.cal_data,
+                    "cal_data_path": cfg.polish_train_data or cfg.cal_data,
+                    "token_weights": tr_w,
+                    "row_pool_labels": tr_lbl,
+                    "general_val_batches": gva_b,
+                    "max_general_regress": cfg.polish_max_general_regress,
                     "auto_polish_mix": bool(cfg.auto_polish_mix),
                     "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
                     "disable_onq": bool(cfg.disable_onq),
@@ -1016,7 +1047,7 @@ def run_quant_job(
     kron_batch = int(encode_calls.get("kron_refit_batch", 0))
     receipt = (
         f"[pack-llama] receipt: recipe={recipe_source} hout_diag={hout_diag_count} "
-        f"eh14={eh14_calls} kron={kron_single}+{kron_batch} vo={vo_applied} "
+        f"eh14={eh14_calls} kron={kron_single}+{kron_batch} vo={vo_applied} fold={fold_ud}+{fold_ssm} "
         f"polish={polish_result.get('mode', cfg.polish_mode)}({polish_result.get('reason', 'none')}) "
         f"warnings={len(warnings_list)}"
     )
@@ -1052,6 +1083,9 @@ def run_quant_job(
             "auto_hout": cfg.enable_adjoint_alloc,
             "probe_bpw": cfg.probe_bpw,
             "alloc_mode": cfg.alloc_mode,
+            "hout_pr_target": cfg.hout_pr_target,
+            "hout_rho_max": cfg.hout_rho_max,
+            "hout_diag_cap": cfg.hout_diag_cap,
             "salience_suh": cfg.enable_salience_suh,
             "sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
             "slab_out_scales": cfg.enable_slab_out_scales,
@@ -1064,6 +1098,9 @@ def run_quant_job(
             "fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
             "moe_affinity_eps": cfg.moe_affinity_eps,
             "sigma_reg_out_floor": cfg.sigma_reg_out_floor,
+            "enable_up_down_fold": cfg.enable_up_down_fold,
+            "enable_ssm_norm_fold": cfg.enable_ssm_norm_fold,
+            "enable_rms_norm_fold": cfg.enable_rms_norm_fold,
             "polish_mode": cfg.polish_mode,
             "polish_norms": cfg.polish_norms,
             "polish_ulp_snap": cfg.polish_ulp_snap,
@@ -1072,6 +1109,9 @@ def run_quant_job(
             "auto_polish_mix": cfg.auto_polish_mix,
             "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
             "disable_onq": cfg.disable_onq,
+            "polish_train_data": cfg.polish_train_data,
+            "polish_general_val": cfg.polish_general_val,
+            "polish_max_general_regress": cfg.polish_max_general_regress,
             "eptp_enabled": cfg.enable_eptp,
             "eptp_max_tensors": cfg.eptp_max_tensors,
             "no_swap": cfg.no_swap,
@@ -1084,6 +1124,7 @@ def run_quant_job(
             "eh14": eh14_calls,
             "kron": f"{kron_single}+{kron_batch}",
             "vo": vo_applied,
+            "fold": f"{fold_ud}+{fold_ssm}",
             "polish": polish_result.get("mode", cfg.polish_mode),
         },
     )
@@ -1097,6 +1138,7 @@ def run_quant_job(
             "pack_llama_recipe_source": recipe_source,
             "pack_llama_hout_diag_count": hout_diag_count,
             "pack_llama_vo_applied": vo_applied,
+            "pack_llama_fold_applied": f"{fold_ud}+{fold_ssm}",
             "pack_llama_encode_calls": encode_calls,
             "pack_llama_cholesky_cache_stats": cholesky_cache_stats,
             "pack_llama_warnings": warnings_list,

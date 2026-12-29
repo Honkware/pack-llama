@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,6 @@ from .ckpt import (
     _yaqa_partial_ckpt_path,
 )
 from .dma import (
-    _apply_row_token_weight_scale,
     _detect_available_ram_bytes,
     _fallback_slice_8k_rows,
     _load_cal_token_weights_and_multimodal,
@@ -95,8 +95,9 @@ def collect_yaqa_1pass(
     processor: Any = None,
     model_key_prefix: str | None = None,
     backend: str = "auto",
+    diag_only_suffixes: Sequence[str] | None = None,
 ) -> int:
-    """Collect full FP32 unweighted `Hout` for decoder layers, auto-batching by host RAM.
+    """Collect full FP32 `Hout` (or diag-only for `diag_only_suffixes`) for decoder layers, auto-batching by host RAM.
 
     Streams BF16 backward gradients `d` asynchronously to pinned host RAM for
     `flush_rows` rows, then runs Triton BF16 upper-triangular packed SYRK on all GPUs
@@ -461,9 +462,12 @@ def collect_yaqa_1pass(
                         flush=True,
                     )
 
+            diag_only_sfx = tuple(str(s) for s in (diag_only_suffixes or ()) if s)
+            diag_only_keys: set[str] = set()
             hout_packed: dict[str, torch.Tensor] = {}
             hout_diag: dict[str, torch.Tensor] = {}
             tok_counts: dict[str, int] = {}
+            tok_weight_sums: dict[str, float] = {}
             d_buffers: dict[str, list[torch.Tensor]] = {}
             out_dims: dict[str, int] = {}
             key_dev: dict[str, int] = {}
@@ -478,11 +482,16 @@ def collect_yaqa_1pass(
                     n = int(mod.out_features)
                     out_dims[key] = n
                     key_dev[key] = dev_idx
-                    hout_packed[key] = torch.zeros(
-                        (n * (n + 1) // 2,), dtype=torch.float32, device=acc_device
-                    )
+                    if diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx):
+                        diag_only_keys.add(key)
+                        hout_packed[key] = torch.zeros((0,), dtype=torch.float32, device="cpu")
+                    else:
+                        hout_packed[key] = torch.zeros(
+                            (n * (n + 1) // 2,), dtype=torch.float32, device=acc_device
+                        )
                     hout_diag[key] = torch.zeros((n,), dtype=torch.float32, device=acc_device)
                     tok_counts[key] = 0
+                    tok_weight_sums[key] = 0.0
                     d_buffers[key] = []
 
             ckpt_path = _yaqa_partial_ckpt_path(out_path, pass_idx)
@@ -504,7 +513,7 @@ def collect_yaqa_1pass(
             )
             start_row = 0
             moe_accum_init: dict[int, tuple[str, dict[str, Any]]] | None = None
-            if resume:
+            if resume and not diag_only_keys:
                 loaded_ckpt = _load_partial_ckpt(
                     ckpt_path,
                     ckpt_meta,
@@ -513,10 +522,12 @@ def collect_yaqa_1pass(
                 )
                 if loaded_ckpt is not None:
                     start_row = int(loaded_ckpt["completed_rows"])
+                    loaded_tws = loaded_ckpt.get("tok_weight_sums") or {}
                     for key in out_dims:
                         hout_packed[key].copy_(loaded_ckpt["hout_packed"][key])
                         hout_diag[key].copy_(loaded_ckpt["hout_diag"][key])
                         tok_counts[key] = int(loaded_ckpt["tok_counts"][key])
+                        tok_weight_sums[key] = float(loaded_tws.get(key, tok_counts[key]))
                     if active_moe_blocks and loaded_ckpt.get("moe_accum") is not None:
                         moe_accum_init = loaded_ckpt["moe_accum"]
                     print(
@@ -535,7 +546,6 @@ def collect_yaqa_1pass(
                 force_sync=(_save_partial_ckpt is not _DEFAULT_SAVE_PARTIAL_CKPT),
             )
 
-            # Belt-and-suspenders dedup guard so gradient checkpointing recomputation never double-counts.
             cur_step = [0, 0]
             cur_row_w: list[torch.Tensor | None] = [None]
             seen_lock = threading.Lock()
@@ -549,6 +559,10 @@ def collect_yaqa_1pass(
                 _seen_lock=seen_lock,
                 _d_buffers=d_buffers,
                 _slab_pools=slab_pools,
+                _diag_only=key in diag_only_keys,
+                _hout_diag=hout_diag,
+                _tok_counts=tok_counts,
+                _tok_w_sums=tok_weight_sums,
             ):
                 def _fwd(_mod, _inp, mod_out):
                     if mod_out.requires_grad:
@@ -561,8 +575,20 @@ def collect_yaqa_1pass(
                                     return
                                 _seen_bwd.add(tag)
                             g2 = grad.detach().reshape(-1, grad.shape[-1])
-                            if rw_snap is not None:
-                                g2 = _apply_row_token_weight_scale(g2.float(), rw_snap)
+                            n_g = int(g2.shape[0])
+                            if rw_snap is not None and rw_snap.numel() > 0:
+                                w_use = (
+                                    rw_snap.reshape(-1)[:n_g].to(dtype=torch.float32).clamp(min=0.0)
+                                )
+                                w_sum = float(w_use.sum().item())
+                            else:
+                                w_sum = float(n_g)
+                            _tok_w_sums[key] += w_sum
+                            if _diag_only:
+                                d_acc = g2.float().square().sum(dim=0)
+                                _hout_diag[key].add_(d_acc.to(_hout_diag[key].device))
+                                _tok_counts[key] += n_g
+                                return
                             g2 = g2.to(torch.bfloat16)
                             if g2.is_cuda:
                                 dev_idx = g2.device.index
@@ -623,7 +649,6 @@ def collect_yaqa_1pass(
                         y = mod_out[0] if isinstance(mod_out, tuple) else mod_out
                         if not isinstance(y, torch.Tensor) or not y.requires_grad:
                             return
-                        rw_snap = _cur_row_w[0]
 
                         def _bwd_moe(grad: torch.Tensor):
                             tag = (_cur_step[0], _cur_step[1], f"__moe_mlp_{layer_idx}")
@@ -637,8 +662,6 @@ def collect_yaqa_1pass(
                             if n_exp <= 0 or dw is None:
                                 return
                             g2 = grad.detach().reshape(-1, int(grad.shape[-1]))
-                            if rw_snap is not None:
-                                g2 = _apply_row_token_weight_scale(g2.float(), rw_snap)
                             if layer_idx not in _moe_accum:
                                 _moe_accum[layer_idx] = (
                                     pref,
@@ -850,8 +873,18 @@ def collect_yaqa_1pass(
                                 probs_c.scatter_add_(
                                     -1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype)
                                 )
-                                grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
-                                del probs_c, toks
+                                grad_c = probs_c
+                                rw_cur = cur_row_w[0]
+                                if rw_cur is not None and rw_cur.numel() > 0:
+                                    w_slice = (
+                                        rw_cur.reshape(-1)[t0_idx:t1_idx]
+                                        .to(device=probs_c.device, dtype=probs_c.dtype)
+                                        .clamp(min=0.0)
+                                    )
+                                    if w_slice.numel() == (t1_idx - t0_idx):
+                                        grad_c = probs_c * torch.sqrt(w_slice).unsqueeze(-1)
+                                grad_flat[t0_idx:t1_idx] = grad_c.to(logits.dtype)
+                                del probs_c, toks, grad_c
                             keep_graph = (not gc_active) and (k < samples - 1)
                             if not keep_graph:
                                 grad_logits = grad_flat.reshape(logits.shape)
@@ -915,6 +948,7 @@ def collect_yaqa_1pass(
                                 "hout_packed": hout_packed,
                                 "hout_diag": hout_diag,
                                 "tok_counts": tok_counts,
+                                "tok_weight_sums": tok_weight_sums,
                             }
                             if active_moe_blocks:
                                 ckpt_payload["moe_accum"] = moe_accum
@@ -986,12 +1020,21 @@ def collect_yaqa_1pass(
                 _hout_packed=hout_packed,
                 _hout_diag=hout_diag,
                 _tok_counts=tok_counts,
+                _tok_w_sums=tok_weight_sums,
+                _diag_only_keys=diag_only_keys,
             ) -> str:
-                cnt = max(1, _tok_counts[key])
-                tensors = {
-                    "hout": (_hout_packed[key] / float(cnt)).detach().cpu().contiguous(),
-                    "hout_diag": (_hout_diag[key] / float(cnt)).detach().cpu().contiguous(),
-                }
+                denom = max(
+                    1e-12, float(_tok_w_sums.get(key, 0.0)) or float(max(1, _tok_counts[key]))
+                )
+                if key in _diag_only_keys:
+                    tensors = {
+                        "hout_diag": (_hout_diag[key] / denom).detach().cpu().contiguous(),
+                    }
+                else:
+                    tensors = {
+                        "hout": (_hout_packed[key] / denom).detach().cpu().contiguous(),
+                        "hout_diag": (_hout_diag[key] / denom).detach().cpu().contiguous(),
+                    }
                 tmp = out_path / f"{key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
                 dst = out_path / f"{key}.safetensors"
                 save_file(tensors, str(tmp))
@@ -1013,6 +1056,7 @@ def collect_yaqa_1pass(
                 hout_diag,
                 d_buffers,
                 tok_counts,
+                tok_weight_sums,
                 out_dims,
                 slab_pools,
                 gpu_accum_devs,
@@ -1066,6 +1110,7 @@ def run_fast_yaqa_hessians(
     processor: Any = None,
     model_key_prefix: str | None = None,
     backend: str = "auto",
+    diag_only_suffixes: Sequence[str] | None = None,
 ) -> int:
     """High-level entry point for fast YAQA H_out collection with GDN guard and routed MoE support."""
     return collect_yaqa_1pass(
@@ -1100,4 +1145,5 @@ def run_fast_yaqa_hessians(
         processor=processor,
         model_key_prefix=model_key_prefix,
         backend=backend,
+        diag_only_suffixes=diag_only_suffixes,
     )

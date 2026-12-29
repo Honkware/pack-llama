@@ -137,10 +137,11 @@ def measure_shaped_noise_sensitivities(
     cal_batches: Sequence[Any] | None = None,
     out_path: Path | str | None = None,
     devices: str = "0",
-    rfn_hi: float = 0.15,
+    rfn_hi: float = 0.09,
     rfn_lo: float | None = None,
     had_k: int = 128,
     max_wave_gb: float = 6.0,
+    hessians_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Measure probe-free 2-point per-tensor-group LDLQ-shaped noise KL sensitivities.
 
@@ -314,6 +315,24 @@ def measure_shaped_noise_sensitivities(
         w_sq = max(float(col_sq.sum().item()), 1e-20)
         col_scale = col_sq.sqrt()
         col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
+        if hessians_dir is not None:
+            h_file = Path(str(hessians_dir)) / f"{getattr(lin, 'key', '')}.safetensors"
+            if h_file.is_file():
+                from safetensors import safe_open
+
+                from ..ldlq.hessian import cap_hout_diag
+
+                with safe_open(str(h_file), framework="pt", device="cpu") as f_h:
+                    if "hout_diag" in set(f_h.keys()):
+                        hd_t = f_h.get_tensor("hout_diag").to(device=w.device, dtype=torch.float32)
+                        if hd_t.numel() == n:
+                            hd_cap = cap_hout_diag(hd_t, max_ratio=16.0)
+                            hd_norm = hd_cap / hd_cap.mean().clamp_min(1e-20)
+                            yaqa_sv = (
+                                (col_scale.square() / (hd_norm + 0.02)).clamp_min(1e-12).pow(0.25)
+                            )
+                            yaqa_sv /= yaqa_sv.square().mean().sqrt().clamp_min(1e-20)
+                            col_scale = col_scale * yaqa_sv
         col_scale.clamp_(min=1e-4)
 
         # Isotropic reference E[||su_col * col_scale * Z||_F^2] when L = I; sqrt(dw_sq / iso_sq) is exact LDLQ amp.
@@ -884,9 +903,10 @@ def measure_shaped_noise_sensitivities(
                             m_anchor = hi_val
                             if fid in factors:
                                 L_mat, su_vec = factors[fid]
-                                x_crn, dw_sq, w_sq_m, _ldlq_amp = _build_shaped_noise_crn(
+                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(
                                     lin, seed, L_mat, su_vec
                                 )
+                                m_anchor = hi_val * max(1.0, float(ldlq_amp))
                                 member_specs.append(
                                     {
                                         "lin": lin,
@@ -899,6 +919,7 @@ def measure_shaped_noise_sensitivities(
                                         "dw_sq": dw_sq,
                                         "w_sq": w_sq_m,
                                         "anchor_rfn": m_anchor,
+                                        "ldlq_amp": float(ldlq_amp),
                                     }
                                 )
                             else:
@@ -921,10 +942,15 @@ def measure_shaped_noise_sensitivities(
                                         "dw_sq": dw_sq,
                                         "w_sq": w_sq_m,
                                         "anchor_rfn": m_anchor,
+                                        "ldlq_amp": 1.0,
                                     }
                                 )
 
-                        group_anchor_rfn = hi_val
+                        group_anchor_rfn = (
+                            sum(float(s["anchor_rfn"]) for s in member_specs) / len(member_specs)
+                            if member_specs
+                            else hi_val
+                        )
                         lo_ratio = lo_val / max(hi_val, 1e-12)
                         t_levels: list[dict[str, Any]] = []
                         try:

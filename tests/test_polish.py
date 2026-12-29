@@ -503,12 +503,16 @@ def test_align_moe_router_ridge_and_recommend_stage5_tuning() -> None:
     t32 = recommend_stage5_tuning(vram_gib=32.0, model_vram_gib=10.5)
     t80 = recommend_stage5_tuning(vram_gib=80.0, model_vram_gib=15.0)
     assert (
-        t24["slice_cols"] == 2048 and t24["checkpoint_stride"] == 1 and t24["micro_batch_size"] == 2
+        t24["slice_cols"] == 2048 and t24["checkpoint_stride"] == 1 and t24["micro_batch_size"] == 1
     )
     assert (
-        t32["slice_cols"] == 4096 and t32["checkpoint_stride"] == 2 and t32["micro_batch_size"] == 2
+        t32["slice_cols"] == 4096 and t32["checkpoint_stride"] == 1 and t32["micro_batch_size"] == 1
     )
-    assert t80["slice_cols"] == 4096 and t80["checkpoint_stride"] == 2
+    assert t80["slice_cols"] == 4096 and t80["checkpoint_stride"] == 1
+    t_small_24 = recommend_stage5_tuning(vram_gib=24.0, model_vram_gib=4.0)
+    t_small_32 = recommend_stage5_tuning(vram_gib=32.0, model_vram_gib=4.0)
+    assert t_small_24["micro_batch_size"] == 2
+    assert t_small_32["checkpoint_stride"] == 2 and t_small_32["micro_batch_size"] == 2
     t_tight = recommend_stage5_tuning(vram_gib=18.0, model_vram_gib=10.5)
     assert t_tight["micro_batch_size"] == 1
     assert t24["stream_layers"] is False

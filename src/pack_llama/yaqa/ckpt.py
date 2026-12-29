@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import struct
 import sys
@@ -203,6 +204,7 @@ def _save_partial_ckpt_raw(ckpt_path: Path, payload: dict[str, Any]) -> bool:
         hp = payload.get("hout_packed") or {}
         hd = payload.get("hout_diag") or {}
         tc = payload.get("tok_counts") or {}
+        tws = payload.get("tok_weight_sums") or {}
         meta = payload.get("meta") or {}
         moe_raw = payload.get("moe_accum")
 
@@ -272,6 +274,7 @@ def _save_partial_ckpt_raw(ckpt_path: Path, payload: dict[str, Any]) -> bool:
             "key_index": key_index,
             "extra_hd_keys": extra_hd_keys,
             "tok_counts": {str(k): tc[k] for k in sorted(tc.keys())},
+            "tok_weight_sums": {str(k): float(tws[k]) for k in sorted(tws.keys())},
             "moe_accum": moe_manifest,
             "digests": digests,
         }
@@ -370,12 +373,14 @@ class _AsyncPartialCkptWriter:
             for k, v in (payload.get("hout_diag") or {}).items()
         }
         tc_snap = dict(payload.get("tok_counts") or {})
+        tws_snap = dict(payload.get("tok_weight_sums") or {})
         meta_snap = dict(payload.get("meta") or {})
         snap: dict[str, Any] = {
             "meta": meta_snap,
             "hout_packed": hp_snap,
             "hout_diag": hd_snap,
             "tok_counts": tc_snap,
+            "tok_weight_sums": tws_snap,
         }
         moe_raw = payload.get("moe_accum")
         if moe_raw is not None:
@@ -575,9 +580,13 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
         key_index = manifest.get("key_index")
         extra_hd_keys = manifest.get("extra_hd_keys") or {}
         tok_counts = manifest.get("tok_counts")
+        tok_weight_sums = manifest.get("tok_weight_sums") or {}
         meta = manifest.get("meta")
         if not (
-            isinstance(key_index, dict) and isinstance(tok_counts, dict) and isinstance(meta, dict)
+            isinstance(key_index, dict)
+            and isinstance(tok_counts, dict)
+            and isinstance(tok_weight_sums, dict)
+            and isinstance(meta, dict)
         ):
             return None, "incomplete manifest fields"
 
@@ -599,6 +608,7 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
             "hout_packed": hp,
             "hout_diag": hd,
             "tok_counts": tok_counts,
+            "tok_weight_sums": tok_weight_sums,
             "moe_accum": None,
         }
         moe_manifest = manifest.get("moe_accum")
@@ -687,8 +697,26 @@ def _load_partial_ckpt(
         return None
 
     hp, hd, tc = payload.get("hout_packed"), payload.get("hout_diag"), payload.get("tok_counts")
+    tws_raw = payload.get("tok_weight_sums")
     if not (isinstance(hp, dict) and isinstance(hd, dict) and isinstance(tc, dict)):
         _discard("missing accumulator dicts")
+        return None
+    if tws_raw is None:
+        tws: dict[str, float] = {}
+    elif isinstance(tws_raw, dict):
+        tws = {}
+        for k, v in tws_raw.items():
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+                or float(v) < 0.0
+            ):
+                _discard(f"invalid tok_weight_sums value for {k}: {v!r}")
+                return None
+            tws[str(k)] = float(v)
+    else:
+        _discard("invalid tok_weight_sums container")
         return None
 
     exp_keys = set(expected_dims.keys())
@@ -713,6 +741,7 @@ def _load_partial_ckpt(
         "hout_packed": hp,
         "hout_diag": hd,
         "tok_counts": tc,
+        "tok_weight_sums": tws,
         "moe_accum": None,
     }
     if expected_moe_layers:

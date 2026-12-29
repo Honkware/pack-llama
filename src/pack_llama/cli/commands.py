@@ -85,6 +85,15 @@ def _build_quant_cfg(
         "feed_cold_experts": False if args.no_feed_cold_experts else None,
         "polish_onpolicy_frac": raw_frac,
         "disable_onq": True if args.no_onq else None,
+        "polish_train_data": args.polish_train_data,
+        "polish_general_val": args.polish_general_val,
+        "polish_max_general_regress": args.polish_max_general_regress,
+        "hout_pr_target": args.hout_pr_target,
+        "hout_rho_max": args.hout_rho_max,
+        "hout_diag_cap": args.hout_diag_cap,
+        "enable_up_down_fold": False if args.no_up_down_fold else None,
+        "enable_ssm_norm_fold": False if args.no_ssm_norm_fold else None,
+        "enable_rms_norm_fold": True if args.enable_rms_norm_fold else None,
         "sign_search": True if args.sign_search else None,
         "sign_search_trials": args.sign_search_trials,
         "kron_refit_rounds": args.kron_refit_rounds,
@@ -176,6 +185,23 @@ def _build_quant_cfg(
         feed_cold_experts=bool(resolved["feed_cold_experts"]),
         polish_onpolicy_frac=resolved_frac,
         disable_onq=bool(resolved["disable_onq"]),
+        polish_train_data=(
+            Path(resolved["polish_train_data"]) if resolved.get("polish_train_data") else None
+        ),
+        polish_general_val=(
+            Path(resolved["polish_general_val"]) if resolved.get("polish_general_val") else None
+        ),
+        polish_max_general_regress=(
+            float(resolved["polish_max_general_regress"])
+            if resolved.get("polish_max_general_regress") is not None
+            else None
+        ),
+        hout_pr_target=float(resolved["hout_pr_target"]),
+        hout_rho_max=float(resolved["hout_rho_max"]),
+        hout_diag_cap=float(resolved["hout_diag_cap"]),
+        enable_up_down_fold=bool(resolved["enable_up_down_fold"]),
+        enable_ssm_norm_fold=bool(resolved["enable_ssm_norm_fold"]),
+        enable_rms_norm_fold=bool(resolved["enable_rms_norm_fold"]),
         sigma_reg_out_floor=float(resolved["sigma_reg_out_floor"]),
         probe_bpw=float(resolved["probe_bpw"]),
         alloc_mode=str(resolved["alloc_mode"]),
@@ -493,7 +519,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
             require_provenance=not bool(args.skip_provenance),
         )
         _print_json(res)
-        return 0 if res.get("ok", True) else 1
+        return 0 if res.get("passed", res.get("ok", True)) else 1
 
     from ..bench.tier1 import run_standard_bench
 
@@ -502,6 +528,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
     res = run_standard_bench(
         args.model_dir,
         args.ref_dir,
+        baseline_dir=args.baseline_dir,
+        profile=str(args.profile),
+        suites=[s.strip() for s in str(args.suites).split(",") if s.strip()],
+        selfgen_trace=args.selfgen_trace,
         kv_modes=[m.strip() for m in str(args.kv_modes).split(",") if m.strip()],
         manifest_path=args.manifest_path,
         manifest_repo=args.manifest_repo,

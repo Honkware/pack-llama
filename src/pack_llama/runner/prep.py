@@ -782,6 +782,157 @@ def _load_cal_split_rows(
     return shuffled[:train_n], shuffled[train_n:]
 
 
+def _load_cal_tmask_tensors(
+    cal_data_path: Path | str | None,
+    *,
+    prompt_token_weight: float = 0.15,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Load (input_ids, effective_token_weights, lengths) when tmask or token_weights exist."""
+    if cal_data_path is None:
+        return None, None, None
+    path = Path(cal_data_path)
+    if not path.is_file() or path.suffix.lower() != ".safetensors":
+        return None, None, None
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as sf:
+            keys = set(sf.keys())
+            raw_w = sf.get_tensor("token_weights") if "token_weights" in keys else None
+            raw_m = (
+                sf.get_tensor("tmask")
+                if "tmask" in keys
+                else (sf.get_tensor("assistant_mask") if "assistant_mask" in keys else None)
+            )
+            if raw_w is None and raw_m is None:
+                return None, None, None
+            cal_ids = sf.get_tensor("input_ids") if "input_ids" in keys else None
+            cal_lens = sf.get_tensor("lengths") if "lengths" in keys else None
+    except (OSError, RuntimeError, ValueError, SafetensorError):
+        return None, None, None
+    p_w = max(0.0, float(prompt_token_weight))
+    if raw_w is not None and raw_m is None:
+        eff_w = raw_w.detach().to(dtype=torch.float32)
+    elif raw_m is not None and raw_w is None:
+        m_f = raw_m.detach().to(dtype=torch.float32)
+        eff_w = torch.where(m_f > 0.5, torch.ones_like(m_f), torch.full_like(m_f, p_w))
+    else:
+        assert raw_w is not None and raw_m is not None
+        w_f = raw_w.detach().to(dtype=torch.float32)
+        m_f = raw_m.detach().to(dtype=torch.float32)
+        n0 = min(int(w_f.shape[0]), int(m_f.shape[0]))
+        n1 = min(int(w_f.shape[1]), int(m_f.shape[1])) if w_f.ndim >= 2 and m_f.ndim >= 2 else -1
+        if n1 >= 0:
+            scale = torch.where(
+                m_f[:n0, :n1] > 0.5,
+                torch.ones_like(m_f[:n0, :n1]),
+                torch.full_like(m_f[:n0, :n1], p_w),
+            )
+            eff_w = w_f[:n0, :n1] * scale
+        else:
+            scale = torch.where(m_f > 0.5, torch.ones_like(m_f), torch.full_like(m_f, p_w))
+            eff_w = w_f * scale
+    eff_w = torch.nan_to_num(eff_w, nan=1.0, posinf=1.0, neginf=0.0).clamp(min=0.0).contiguous()
+    return cal_ids, eff_w, cal_lens
+
+
+def _load_polish_bundle(
+    cfg: QuantJobConfig,
+    *,
+    max_len: int,
+    max_rows: int | None = None,
+    load_auto_fn: Any = None,
+) -> tuple[
+    list[torch.Tensor],
+    list[torch.Tensor],
+    list[torch.Tensor] | None,
+    list[str] | None,
+    list[torch.Tensor] | None,
+]:
+    """Load lockstep (train, val, token_weights, row_pool_labels, general_val) for Stage-5."""
+    from ..polish.loss_stream import load_cal_aligned_rows
+
+    tr_src = (
+        Path(cfg.polish_train_data)
+        if cfg.polish_train_data is not None and Path(cfg.polish_train_data).is_file()
+        else (Path(cfg.cal_data) if cfg.cal_data and Path(cfg.cal_data).is_file() else None)
+    )
+    va_src = (
+        Path(cfg.polish_val_data)
+        if cfg.polish_val_data is not None and Path(cfg.polish_val_data).is_file()
+        else None
+    )
+    gva_src = (
+        Path(cfg.polish_general_val)
+        if cfg.polish_general_val is not None and Path(cfg.polish_general_val).is_file()
+        else None
+    )
+
+    tr_rows: list[torch.Tensor]
+    va_rows: list[torch.Tensor]
+    tr_w: list[torch.Tensor] | None = None
+    tr_lbl: list[str] | None = None
+    va_lbl: list[str] | None = None
+
+    if tr_src is not None and va_src is not None:
+        tr_rows, tr_w, _, tr_lbl = load_cal_aligned_rows(
+            tr_src, max_len=max_len, max_rows=max_rows, dedup=True
+        )
+        va_rows, _, _, va_lbl = load_cal_aligned_rows(
+            va_src, max_len=max_len, max_rows=None, dedup=True
+        )
+        print(
+            f"[pack-llama] stage5 split: train={len(tr_rows)} "
+            f"disjoint_val={len(va_rows)} ({va_src})",
+            flush=True,
+        )
+    elif tr_src is not None:
+        rows, w_all, _, lbl_all = load_cal_aligned_rows(
+            tr_src, max_len=max_len, max_rows=None, dedup=True
+        )
+        g_shuf = torch.Generator(device="cpu").manual_seed(2026)
+        perm = torch.randperm(len(rows), generator=g_shuf).tolist()
+        if max_rows is not None and max_rows > 0 and len(perm) > max_rows:
+            perm = perm[:max_rows]
+        n_eff = len(perm)
+        val_n = min(16, max(1, n_eff // 10))
+        train_n = max(1, n_eff - val_n)
+        tr_idx = perm[:train_n]
+        va_idx = perm[train_n:]
+        tr_rows = [rows[i] for i in tr_idx]
+        va_rows = [rows[i] for i in va_idx]
+        tr_w = [w_all[i] for i in tr_idx] if w_all is not None else None
+        tr_lbl = [lbl_all[i] for i in tr_idx] if lbl_all is not None else None
+        va_lbl = [lbl_all[i] for i in va_idx] if lbl_all is not None else None
+    else:
+        n_auto = 32 if max_rows is None else min(32, max_rows)
+        if load_auto_fn is None:
+            from .convert_args import _load_auto_cal_rows as load_auto_fn
+        rows = load_auto_fn(
+            cfg.in_dir,
+            None,
+            max_rows=n_auto,
+            max_cols=max_len,
+            exclude_random_tail=True,
+            shuffle_seed=2026,
+        )
+        val_n = min(8, max(1, len(rows) // 4))
+        train_n = max(1, len(rows) - val_n)
+        tr_rows, va_rows = rows[:train_n], rows[train_n:]
+
+    gva_rows: list[torch.Tensor] | None = None
+    if gva_src is not None:
+        loaded_gva, _, _, _ = load_cal_aligned_rows(
+            gva_src, max_len=max_len, max_rows=16, dedup=True
+        )
+        gva_rows = loaded_gva or None
+    elif va_lbl is not None:
+        extracted = [r for r, lbl in zip(va_rows, va_lbl, strict=False) if lbl == "web_prose"][:16]
+        gva_rows = extracted or None
+
+    return tr_rows, va_rows, tr_w, tr_lbl, gva_rows
+
+
 def _build_two_level_from_cached_prep(
     prep_root: Path,
     footprint: dict[str, Any],

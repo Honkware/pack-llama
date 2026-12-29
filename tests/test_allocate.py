@@ -1127,8 +1127,8 @@ def test_measure_shaped_noise_hc_flush_anchor_rfn_and_ctrl_fallback(
         out_path=out_json,
         devices="0",
     )
-    assert payload["rfn_hi"] == 0.15
-    assert payload["results"][0]["anchor_rfn"] == 0.15
+    assert payload["rfn_hi"] == 0.09
+    assert payload["results"][0]["anchor_rfn"] == 0.09
     assert calls["hc_flush"] > 0
     assert calls["quant_preserve_dict"] > 0
 

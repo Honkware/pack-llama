@@ -38,11 +38,15 @@ def install_fast_2sided_hooks(
     lout_cache_min_free_gb: float = 50.0,
     vision_cache_dir: str | Path | None = None,
     refit_chunk: int = 32768,
+    hout_pr_target: float = 0.05,
+    hout_rho_max: float = 0.95,
+    hout_diag_cap: float = 16.0,
 ) -> dict[str, Any]:
     """Install bit-exact 2-sided YAQA acceleration hooks onto EXL3 modules.
 
     Returns a handle dict that can be passed to `remove_fast_2sided_hooks`.
     """
+    del hout_diag_cap
     if env_disabled("PACK_LLAMA_DISABLE_FAST_2SIDED"):
         return {
             "exl3_quant_mod": exl3_quant_mod,
@@ -62,6 +66,8 @@ def install_fast_2sided_hooks(
     if vis_root is not None:
         vis_root.mkdir(parents=True, exist_ok=True)
     min_lout_free_gb = max(0.0, float(lout_cache_min_free_gb))
+    pr_target_val = max(0.0, float(hout_pr_target))
+    rho_max_cfg = max(0.0, min(1.0, float(hout_rho_max)))
 
     # 1. Hook ldlq_2hess -> ribbon_ldlq_2hess
     if hasattr(exl3_quant_mod, "ldlq_2hess"):
@@ -80,11 +86,13 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.ldlq_2hess = _fast_ldlq_2hess
 
-    # 2. Hook prepare_H_out -> GPU unpack + keep_H=False + optional L_out disk cache
+    # 2. Hook prepare_H_out -> GPU unpack + PR-targeted convex shrinkage + keep_H=False + optional L_out disk cache
     if hasattr(exl3_quant_mod, "prepare_H_out"):
         originals["prepare_H_out"] = exl3_quant_mod.prepare_H_out
 
         def _fast_prepare_H_out(H_out, sv, quant_args, verbose, device):
+            from ..ldlq.hessian import pr_targeted_shrink_hout
+
             dev = torch.device(device)
             sigma_reg_out = float(
                 quant_args.get("sigma_reg_out", quant_args.get("sigma_reg", 0.025))
@@ -92,8 +100,14 @@ def install_fast_2sided_hooks(
             had_n = int(getattr(exl3_quant_mod, "had_n", 128))
             key = str(quant_args.get("key") or "")
             k_bits = float(quant_args.get("K", 0.0) or 0.0)
-            if k_bits >= 4.0 and ".experts." not in key and sigma_reg_out > 0.05:
+            if (
+                pr_target_val <= 0.0
+                and k_bits >= 4.0
+                and ".experts." not in key
+                and sigma_reg_out > 0.05
+            ):
                 sigma_reg_out = 0.05
+            eff_rho_max = min(rho_max_cfg, 1.0 / (1.0 + max(sigma_reg_out, 0.0)))
             keep_H = bool(verbose or quant_args.get("no_refit"))
 
             cache_file: Path | None = None
@@ -105,6 +119,8 @@ def install_fast_2sided_hooks(
                     had_n,
                     h_out=H_out,
                     in_dir=quant_args.get("in_dir") or quant_args.get("model_dir"),
+                    pr_target=pr_target_val,
+                    rho_max=eff_rho_max,
                 )
                 cache_file = cache_root / f"{key}.{fp}.safetensors"
                 if cache_file.is_file():
@@ -117,7 +133,7 @@ def install_fast_2sided_hooks(
                         if packed_l.numel() == n_dim * (n_dim + 1) // 2:
                             L_out = unpack_tril_fast(packed_l, n_dim, dev)
                             return L_out, None
-                    except Exception:
+                    except (OSError, RuntimeError, ValueError):
                         cache_file.unlink(missing_ok=True)
 
             s = sv.flatten().to(dev, torch.float32)
@@ -132,8 +148,13 @@ def install_fast_2sided_hooks(
 
             exl3_quant_mod.blockwise_preapply_had_r_(Ho, had_n)
             exl3_quant_mod.blockwise_preapply_had_l_(Ho, had_n)
-            Ho /= Ho.diagonal().mean().clamp_min(1e-30)
-            Ho.diagonal().add_(sigma_reg_out)
+            if pr_target_val > 0.0:
+                Ho, _rho, _pb, _pa = pr_targeted_shrink_hout(
+                    Ho, pr_target=pr_target_val, rho_max=eff_rho_max, in_place=True
+                )
+            else:
+                Ho /= Ho.diagonal().mean().clamp_min(1e-30)
+                Ho.diagonal().add_(sigma_reg_out)
             L_out, Ho_kept = exl3_quant_mod.block_ldl(
                 Ho,
                 16,
@@ -158,13 +179,54 @@ def install_fast_2sided_hooks(
                     packed_l = pack_tril_fast(L_out_dev).cpu()
                     save_file({"lout_tril": packed_l}, str(tmp_path))
                     os.replace(tmp_path, cache_file)
-                except Exception:
+                except (OSError, RuntimeError, ValueError):
                     if tmp_path.exists():
                         tmp_path.unlink(missing_ok=True)
             Ho_ret = Ho_kept.to(dev) if Ho_kept is not None else None
             return L_out_dev, Ho_ret
 
         exl3_quant_mod.prepare_H_out = _fast_prepare_H_out
+
+    if pr_target_val > 0.0 and hasattr(exl3_quant_mod, "prepare_H_out_batch"):
+        orig_prep_batch = exl3_quant_mod.prepare_H_out_batch
+        originals["prepare_H_out_batch"] = orig_prep_batch
+
+        def _fast_prepare_H_out_batch(
+            H_out_list, sv_list, quant_args_list, device, *, shared_H_out: bool = False
+        ):
+            from ..ldlq.hessian import pr_targeted_shrink_hout
+
+            patched_qas: list[dict[str, Any]] = []
+            cached_rho0: float | None = None
+            for idx, (ho, sv_t, qa) in enumerate(
+                zip(H_out_list, sv_list, quant_args_list, strict=True)
+            ):
+                qa_copy = dict(qa)
+                if isinstance(ho, torch.Tensor) and ho.ndim == 2:
+                    sr_out = float(qa.get("sigma_reg_out", qa.get("sigma_reg", 0.025)))
+                    eff_rm = min(rho_max_cfg, 1.0 / (1.0 + max(sr_out, 0.0)))
+                    if shared_H_out and idx > 0 and cached_rho0 is not None:
+                        rho_i = cached_rho0
+                    else:
+                        s_vec = sv_t.flatten().to(device=ho.device, dtype=torch.float32)
+                        ho_s = ho.float() * s_vec.unsqueeze(0) * s_vec.unsqueeze(1)
+                        _unused, rho_val, _pb, _pa = pr_targeted_shrink_hout(
+                            ho_s, pr_target=pr_target_val, rho_max=eff_rm, in_place=True
+                        )
+                        rho_i = (
+                            float(rho_val)
+                            if not isinstance(rho_val, torch.Tensor)
+                            else float(rho_val.item())
+                        )
+                        if idx == 0:
+                            cached_rho0 = rho_i
+                    qa_copy["sigma_reg_out"] = (1.0 - rho_i) / max(rho_i, 1e-12)
+                patched_qas.append(qa_copy)
+            return orig_prep_batch(
+                H_out_list, sv_list, patched_qas, device, shared_H_out=shared_H_out
+            )
+
+        exl3_quant_mod.prepare_H_out_batch = _fast_prepare_H_out_batch
 
     # 3. Hook blockwise_preapply_had_{l,r}_ -> EXL3 ext.had_{l,r}_128, and route
     # dense preapply_had_{l,r}_ loops through blockwise_preapply_had_{l,r}_ where valid.

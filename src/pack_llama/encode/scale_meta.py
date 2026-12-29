@@ -42,6 +42,9 @@ class Exl3HookConfig:
     refit_rounds: int = 2
     overflow_limit: float = FP16_OVERFLOW_LIMIT
     eh14_cond_threshold: float = 1000.0
+    hout_pr_target: float = 0.05
+    hout_rho_max: float = 0.95
+    hout_diag_cap: float = 16.0
 
 
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
@@ -80,20 +83,53 @@ def _enforce_gate_up_lockstep(bpw_map: dict[str, float]) -> dict[str, float]:
     return out
 
 
-def _coerce_hout_tensor(ho: Any) -> torch.Tensor | None:
+def _coerce_hout_tensor(
+    ho: Any,
+    *,
+    pr_target: float = 0.0,
+    rho_max: float = 0.95,
+    diag_cap: float = 0.0,
+) -> torch.Tensor | None:
     """Coerce packed 2-sided Hessian handles or oversized 2D H_out into a torch.Tensor for kron_refit."""
     if ho is None:
         return None
     if not isinstance(ho, torch.Tensor):
-        diag_fn = getattr(ho, "diag", None)
-        if callable(diag_fn):
-            ho = diag_fn()
+        shape = tuple(int(x) for x in getattr(ho, "shape", ()))
+        n_dim = shape[0] if shape else 0
+        if n_dim > 0 and n_dim <= 4096:
+            unpack_fn = getattr(ho, "unpack_scaled", None)
+            to_fn = getattr(ho, "to", None)
+            if callable(unpack_fn):
+                ones = torch.ones((n_dim,), dtype=torch.float32, device="cpu")
+                ho = unpack_fn(torch.device("cpu"), ones)
+            elif callable(to_fn):
+                ho = to_fn(torch.device("cpu"))
+            else:
+                diag_fn = getattr(ho, "diag", None)
+                ho = diag_fn() if callable(diag_fn) else None
         else:
-            return None
+            diag_fn = getattr(ho, "diag", None)
+            ho = diag_fn() if callable(diag_fn) else None
     if not isinstance(ho, torch.Tensor):
         return None
     if ho.ndim == 2 and ho.shape[0] > 4096:
-        return torch.diagonal(ho).detach().to(torch.float32).contiguous()
+        d_vec = torch.diagonal(ho).detach().to(torch.float32).contiguous()
+        if diag_cap > 0.0:
+            from ..ldlq.hessian import cap_hout_diag
+
+            d_vec = cap_hout_diag(d_vec, max_ratio=diag_cap)
+        return d_vec
+    if ho.ndim == 2 and pr_target > 0.0:
+        from ..ldlq.hessian import pr_targeted_shrink_hout
+
+        shrunk, _rho, _pb, _pa = pr_targeted_shrink_hout(
+            ho, pr_target=pr_target, rho_max=rho_max, in_place=False
+        )
+        return shrunk
+    if ho.ndim == 1 and diag_cap > 0.0:
+        from ..ldlq.hessian import cap_hout_diag
+
+        return cap_hout_diag(ho, max_ratio=diag_cap)
     return ho
 
 

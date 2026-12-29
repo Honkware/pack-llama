@@ -564,11 +564,11 @@ def test_a3_unpack_sym_and_sigma_reg_out_floor_alignment() -> None:
         blockwise_preapply_had_l_=lambda x, d: None,
         block_ldl=_mock_block_ldl,
     )
-    handle = install_fast_2sided_hooks(qmod, None)
+    handle = install_fast_2sided_hooks(qmod, None, hout_pr_target=0.0)
     try:
         h_eye = torch.eye(32, dtype=torch.float32)
         sv = torch.ones((32,), dtype=torch.float32)
-        # 0.05 floor must NOT be clamped down to 0.04 for K>=4.0 non-MoE layers.
+        # Fixed-hreg parity when PR shrinkage is disabled.
         qmod.prepare_H_out(
             h_eye,
             sv,
@@ -577,7 +577,6 @@ def test_a3_unpack_sym_and_sigma_reg_out_floor_alignment() -> None:
             "cpu",
         )
         assert seen_sro[-1] == pytest.approx(0.05, abs=1e-6)
-        # Higher values (>0.05) clamp cleanly to 0.05.
         qmod.prepare_H_out(
             h_eye,
             sv,
@@ -588,6 +587,24 @@ def test_a3_unpack_sym_and_sigma_reg_out_floor_alignment() -> None:
         assert seen_sro[-1] == pytest.approx(0.05, abs=1e-6)
     finally:
         remove_fast_2sided_hooks(handle)
+
+    handle_pr = install_fast_2sided_hooks(qmod, None, hout_pr_target=0.05, hout_rho_max=0.95)
+    try:
+        rng = torch.Generator().manual_seed(7)
+        mat = torch.randn((32, 32), generator=rng, dtype=torch.float32)
+        h_spiky = mat @ mat.T + 1e-4 * torch.eye(32)
+        h_spiky[0, 0] += 50.0
+        sv = torch.ones((32,), dtype=torch.float32)
+        qmod.prepare_H_out(
+            h_spiky,
+            sv,
+            {"K": 4.0, "key": "layers.4.self_attn.o_proj", "sigma_reg_out": 0.05},
+            False,
+            "cpu",
+        )
+        assert seen_sro[-1] == pytest.approx(0.0, abs=1e-4)
+    finally:
+        remove_fast_2sided_hooks(handle_pr)
 
 
 def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
