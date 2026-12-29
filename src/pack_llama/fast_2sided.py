@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -509,12 +510,82 @@ def _lout_fingerprint(
     return h.hexdigest()[:16]
 
 
+def _free_disk_gb(path: Path) -> float:
+    """Return available disk space in GB for `path` (walking up to nearest existing parent)."""
+    probe = path if path.exists() else path.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free / 1e9
+
+
+def _classify_reusable_module(key: str) -> str | None:
+    """Return 'head' for lm_head, 'vision' for vision_*/vision_adapter/vision_projection, else None."""
+    low = key.strip().lower()
+    if not low:
+        return None
+    if (
+        low == "lm_head"
+        or low.startswith("lm_head.")
+        or ".lm_head." in low
+        or low.endswith(".lm_head")
+    ):
+        return "head"
+    if (
+        "vision_adapter" in low
+        or "vision_projection" in low
+        or "vision_" in low
+        or "multi_modal_projector" in low
+    ):
+        return "vision"
+    return None
+
+
+def _infer_reusable_mod_key(first_key: str, kind: str) -> str:
+    """Infer EXL3 qtensors module key from a linear key."""
+    if kind == "head":
+        return first_key
+    parts = first_key.split(".")
+    if "layers" in parts:
+        li = parts.index("layers")
+        if li + 1 < len(parts):
+            return ".".join(parts[: li + 2])
+    if (
+        len(parts) <= 1
+        or first_key.endswith("vision_adapter")
+        or first_key.endswith("vision_projection")
+    ):
+        return first_key
+    return ".".join(parts[:-1])
+
+
+def _format_bits_tag(val: float) -> str:
+    return f"{float(val):g}"
+
+
+def _reusable_fingerprint_suffix(args: dict[str, Any]) -> str:
+    fp_raw = args.get("cache_fingerprint")
+    in_dir = args.get("in_dir") or args.get("model_dir")
+    if not fp_raw and not in_dir:
+        return ""
+    h = hashlib.sha256()
+    if fp_raw:
+        h.update(str(fp_raw).encode())
+    h.update(b"|")
+    if in_dir:
+        try:
+            h.update(str(Path(in_dir).resolve()).encode())
+        except OSError:
+            h.update(str(in_dir).encode())
+    return f"_fp{h.hexdigest()[:12]}"
+
+
 def install_fast_2sided_hooks(
     exl3_quant_mod: Any,
     convert_mod: Any | None = None,
     *,
     ribbon_width: int = 16,
     lout_cache_dir: str | Path | None = None,
+    lout_cache_min_free_gb: float = 50.0,
     vision_cache_dir: str | Path | None = None,
     refit_chunk: int = 32768,
 ) -> dict[str, Any]:
@@ -530,6 +601,7 @@ def install_fast_2sided_hooks(
     vis_root = Path(vision_cache_dir) if vision_cache_dir else None
     if vis_root is not None:
         vis_root.mkdir(parents=True, exist_ok=True)
+    min_lout_free_gb = max(0.0, float(lout_cache_min_free_gb))
 
     # 1. Hook ldlq_2hess -> ribbon_ldlq_2hess
     if hasattr(exl3_quant_mod, "ldlq_2hess"):
@@ -571,11 +643,15 @@ def install_fast_2sided_hooks(
                 if cache_file.is_file():
                     from safetensors import safe_open
 
-                    with safe_open(str(cache_file), framework="pt", device="cpu") as f:
-                        packed_l = f.get_tensor("lout_tril")
-                    n_dim = int(H_out.shape[0])
-                    L_out = unpack_tril_fast(packed_l, n_dim, dev)
-                    return L_out, None
+                    try:
+                        with safe_open(str(cache_file), framework="pt", device="cpu") as f:
+                            packed_l = f.get_tensor("lout_tril")
+                        n_dim = int(H_out.shape[0])
+                        if packed_l.numel() == n_dim * (n_dim + 1) // 2:
+                            L_out = unpack_tril_fast(packed_l, n_dim, dev)
+                            return L_out, None
+                    except Exception:
+                        cache_file.unlink(missing_ok=True)
 
             s = sv.flatten().to(dev, torch.float32)
             if isinstance(H_out, _PackedSymHandle):
@@ -601,7 +677,11 @@ def install_fast_2sided_hooks(
             )
             L_out.diagonal().fill_(0.0)
             L_out_dev = L_out.to(dev)
-            if cache_file is not None and not cache_file.is_file():
+            if (
+                cache_file is not None
+                and not cache_file.is_file()
+                and _free_disk_gb(cache_file.parent) >= min_lout_free_gb
+            ):
                 tmp_path = cache_file.with_name(
                     f"{cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
                 )
@@ -750,7 +830,8 @@ def install_fast_2sided_hooks(
 
         convert_mod.get_H_data = _fast_get_H_data
 
-    # 7. Hook convert_mod vision_tower quantization for exact cross-bitrate reuse
+    # 7. Hook convert_mod vision_* (vision_tower, vision_adapter, vision_projection) + lm_head
+    # for exact cross-bitrate reuse across multi-rung ladders.
     if (
         vis_root is not None
         and convert_mod is not None
@@ -758,8 +839,6 @@ def install_fast_2sided_hooks(
         and hasattr(convert_mod, "quantize_linears_single")
         and hasattr(convert_mod, "quantize_linears_parallel")
     ):
-        import shutil
-
         conv_originals["save_tensor"] = convert_mod.save_tensor
         conv_originals["quantize_linears_single"] = convert_mod.quantize_linears_single
         conv_originals["quantize_linears_parallel"] = convert_mod.quantize_linears_parallel
@@ -767,30 +846,89 @@ def install_fast_2sided_hooks(
         orig_ql_single = convert_mod.quantize_linears_single
         orig_ql_parallel = convert_mod.quantize_linears_parallel
         vis_lock = threading.Lock()
-        skipped_vision_files: set[str] = set()
+        skipped_vision_files: dict[str, Path] = {}
+        recorded_mod_bits: dict[str, str] = {}
 
-        def _vision_cache_file(args: dict[str, Any], mod_key: str) -> Path:
-            vb = int(args.get("vision_bits", 0) or 0)
+        def _resolve_target_bits_tag(
+            args: dict[str, Any],
+            kind: str,
+            linears: list[Any] | None = None,
+            strategy: Any = None,
+            mod_key: str | None = None,
+        ) -> str:
+            if linears and isinstance(strategy, dict):
+                vals: list[float] = []
+                for ln in linears:
+                    lk = str(getattr(ln, "key", ""))
+                    if lk in strategy:
+                        vals.append(float(strategy[lk]))
+                if len(vals) == len(linears):
+                    uniq = sorted(set(vals))
+                    if len(uniq) == 1:
+                        return _format_bits_tag(uniq[0])
+                    mix_str = ",".join(f"{k}:{v:g}" for k, v in sorted(
+                        (str(getattr(ln, "key", "")), float(strategy[str(getattr(ln, "key", ""))]))
+                        for ln in linears
+                    ))
+                    return "mix_" + hashlib.sha256(mix_str.encode()).hexdigest()[:10]
+            if mod_key:
+                with vis_lock:
+                    if mod_key in recorded_mod_bits:
+                        return recorded_mod_bits[mod_key]
+                    for rec_k, rec_b in recorded_mod_bits.items():
+                        if rec_k == mod_key or rec_k.startswith(mod_key + "."):
+                            return rec_b
+            if kind == "head":
+                return _format_bits_tag(float(args.get("head_bits", 6) or 6))
+            return _format_bits_tag(float(args.get("vision_bits", 0) or 0))
+
+        def _vision_cache_subdir(
+            args: dict[str, Any], kind: str, target_bits_tag: str
+        ) -> Path:
             cb = str(args.get("codebook", "mul1"))
-            sub = vis_root / f"vb{vb}_{cb}"
+            os_tag = str(args.get("out_scales", "auto"))
+            fp_suf = _reusable_fingerprint_suffix(args)
+            if kind == "head":
+                hb = _format_bits_tag(float(args.get("head_bits", 6) or 6))
+                sub = vis_root / f"head_b{target_bits_tag}_hb{hb}_{cb}_{os_tag}{fp_suf}"
+            else:
+                vb = _format_bits_tag(float(args.get("vision_bits", 0) or 0))
+                sub = vis_root / f"vis_b{target_bits_tag}_vb{vb}_{cb}_{os_tag}{fp_suf}"
             sub.mkdir(parents=True, exist_ok=True)
+            return sub
+
+        def _vision_cache_file(
+            args: dict[str, Any], mod_key: str, *, target_bits_tag: str | None = None
+        ) -> Path:
+            kind = _classify_reusable_module(mod_key) or "vision"
+            btag = (
+                target_bits_tag
+                if target_bits_tag is not None
+                else _resolve_target_bits_tag(args, kind, mod_key=mod_key)
+            )
+            sub = _vision_cache_subdir(args, kind, btag)
             return sub / f"{mod_key}.safetensors"
 
-        def _maybe_skip_vision(args, linears, capture_H, state):
-            if capture_H is not None or state is not None or not linears:
+        def _maybe_skip_vision(args, linears, strategy, capture_H, state):
+            if not linears:
                 return False
             first_key = str(getattr(linears[0], "key", ""))
-            if "vision_" not in first_key:
+            kind = _classify_reusable_module(first_key)
+            if kind is None:
                 return False
-            parts = first_key.split(".")
-            mod_key = (
-                ".".join(parts[:-2])
-                if "layers" in parts and len(parts) >= 4
-                else ".".join(parts[:-1])
-            )
-            vb = int(args.get("vision_bits", 0) or 0)
-            cb = str(args.get("codebook", "mul1"))
-            sub = vis_root / f"vb{vb}_{cb}"
+            if not all(_classify_reusable_module(str(getattr(ln, "key", ""))) == kind for ln in linears):
+                return False
+            if kind == "vision" and (capture_H is not None or state is not None):
+                return False
+            btag = _resolve_target_bits_tag(args, kind, linears=linears, strategy=strategy)
+            mod_key = _infer_reusable_mod_key(first_key, kind)
+            with vis_lock:
+                recorded_mod_bits[mod_key] = btag
+                for ln in linears:
+                    lk = str(getattr(ln, "key", ""))
+                    if lk:
+                        recorded_mod_bits[lk] = btag
+            sub = _vision_cache_subdir(args, kind, btag)
             if sub.is_dir():
                 for candidate in sub.glob("*.safetensors"):
                     stem = candidate.stem
@@ -800,12 +938,12 @@ def install_fast_2sided_hooks(
                         for ln in linears
                     ):
                         with vis_lock:
-                            skipped_vision_files.add(f"qtensors/{stem}.safetensors")
+                            skipped_vision_files[f"qtensors/{stem}.safetensors"] = candidate
                         return True
-            cf = _vision_cache_file(args, mod_key)
+            cf = sub / f"{mod_key}.safetensors"
             if cf.is_file():
                 with vis_lock:
-                    skipped_vision_files.add(f"qtensors/{mod_key}.safetensors")
+                    skipped_vision_files[f"qtensors/{mod_key}.safetensors"] = cf
                 return True
             return False
 
@@ -821,7 +959,7 @@ def install_fast_2sided_hooks(
             state,
             out_sens=None,
         ):
-            if _maybe_skip_vision(args, linears, capture_H, state):
+            if _maybe_skip_vision(args, linears, strategy, capture_H, state):
                 return
             return orig_ql_single(
                 args,
@@ -848,7 +986,7 @@ def install_fast_2sided_hooks(
             state,
             out_sens=None,
         ):
-            if _maybe_skip_vision(args, linears, capture_H, state):
+            if _maybe_skip_vision(args, linears, strategy, capture_H, state):
                 return
             return orig_ql_parallel(
                 args,
@@ -864,36 +1002,41 @@ def install_fast_2sided_hooks(
             )
 
         def _fast_save_tensor(tensor, filename: str, args):
-            if (
-                isinstance(filename, str)
-                and filename.startswith("qtensors/")
-                and "vision_" in filename
-            ):
+            if isinstance(filename, str) and filename.startswith("qtensors/"):
                 mod_key = (
                     filename[len("qtensors/") : -len(".safetensors")]
                     if filename.endswith(".safetensors")
                     else filename[len("qtensors/") :]
                 )
-                cf = _vision_cache_file(args, mod_key)
-                dst = os.path.join(args["work_dir"], filename)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with vis_lock:
-                    was_skipped = filename in skipped_vision_files
-                    if was_skipped:
-                        skipped_vision_files.discard(filename)
-                if was_skipped and cf.is_file():
-                    shutil.copy2(cf, dst)
-                    return
-                res = orig_save_tensor(tensor, filename, args)
-                if not cf.is_file() and os.path.isfile(dst):
-                    tmp_cf = cf.with_name(f"{cf.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-                    try:
-                        shutil.copy2(dst, tmp_cf)
-                        os.replace(tmp_cf, cf)
-                    except Exception:
-                        if tmp_cf.exists():
-                            tmp_cf.unlink(missing_ok=True)
-                return res
+                kind = _classify_reusable_module(mod_key)
+                if kind is not None:
+                    dst = os.path.join(args["work_dir"], filename)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with vis_lock:
+                        cached_hit = skipped_vision_files.pop(filename, None)
+                    cf = cached_hit if cached_hit is not None else _vision_cache_file(args, mod_key)
+                    if cached_hit is not None and cf.is_file():
+                        tmp_dst = f"{dst}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                        try:
+                            shutil.copy2(cf, tmp_dst)
+                            os.replace(tmp_dst, dst)
+                        except Exception:
+                            if os.path.exists(tmp_dst):
+                                os.unlink(tmp_dst)
+                            raise
+                        return
+                    res = orig_save_tensor(tensor, filename, args)
+                    if not cf.is_file() and os.path.isfile(dst):
+                        tmp_cf = cf.with_name(
+                            f"{cf.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                        )
+                        try:
+                            shutil.copy2(dst, tmp_cf)
+                            os.replace(tmp_cf, cf)
+                        except Exception:
+                            if tmp_cf.exists():
+                                tmp_cf.unlink(missing_ok=True)
+                    return res
             return orig_save_tensor(tensor, filename, args)
 
         convert_mod.quantize_linears_single = _fast_ql_single

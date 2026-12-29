@@ -1332,6 +1332,25 @@ def _is_valid_tensor(
     return bool((t >= 0).all().item()) if nonneg else bool(torch.isfinite(t).all().item())
 
 
+def _should_save_partial_ckpt(
+    rows_done: int,
+    total_rows: int,
+    last_ckpt_rows: int,
+    elapsed_since_ckpt_s: float,
+    *,
+    ckpt_every_rows: int = 32,
+    ckpt_min_interval_s: float = 300.0,
+) -> bool:
+    """Decide whether to write `_yaqa_partial_pass{N}.pt` after a flush."""
+    if rows_done >= total_rows:
+        return False
+    if total_rows <= 16:
+        return True
+    if rows_done - last_ckpt_rows >= max(1, int(ckpt_every_rows)):
+        return True
+    return elapsed_since_ckpt_s >= max(0.0, float(ckpt_min_interval_s))
+
+
 def _save_partial_ckpt(ckpt_path: Path, payload: dict[str, Any]) -> bool:
     """Atomically write a per-flush partial checkpoint via temp file, fsync, and os.replace."""
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1748,6 +1767,8 @@ def collect_yaqa_1pass(
     rows: int | None = None,
     cols: int | None = None,
     flush_rows: int = 16,
+    ckpt_every_rows: int = 32,
+    ckpt_min_interval_s: float = 300.0,
     samples: int = 1,
     temperature: float = 1.0,
     seed: int = 0,
@@ -2118,6 +2139,10 @@ def collect_yaqa_1pass(
                         file=sys.stderr,
                         flush=True,
                     )
+            last_ckpt_rows = start_row
+            last_ckpt_t = time.monotonic()
+            eff_ckpt_every_rows = max(1, int(ckpt_every_rows))
+            eff_ckpt_min_interval_s = max(0.0, float(ckpt_min_interval_s))
 
             # Belt-and-suspenders dedup guard so gradient checkpointing recomputation never double-counts.
             cur_step = [0, 0]
@@ -2449,9 +2474,19 @@ def collect_yaqa_1pass(
                             flush=True,
                         )
                         _flush_all()
-                        if (r + 1) < len(cal_rows):
+                        rows_done = r + 1
+                        total_rows = len(cal_rows)
+                        now_mono = time.monotonic()
+                        if rows_done < total_rows and _should_save_partial_ckpt(
+                            rows_done,
+                            total_rows,
+                            last_ckpt_rows,
+                            now_mono - last_ckpt_t,
+                            ckpt_every_rows=eff_ckpt_every_rows,
+                            ckpt_min_interval_s=eff_ckpt_min_interval_s,
+                        ):
                             ckpt_payload: dict[str, Any] = {
-                                "meta": {**ckpt_meta, "completed_rows": int(r + 1)},
+                                "meta": {**ckpt_meta, "completed_rows": int(rows_done)},
                                 "hout_packed": hout_packed,
                                 "hout_diag": hout_diag,
                                 "tok_counts": tok_counts,
@@ -2459,9 +2494,11 @@ def collect_yaqa_1pass(
                             if active_moe_blocks:
                                 ckpt_payload["moe_accum"] = moe_accum
                             if _save_partial_ckpt(ckpt_path, ckpt_payload):
+                                last_ckpt_rows = rows_done
+                                last_ckpt_t = now_mono
                                 print(
                                     f" -- [yaqa_fast] Saved partial checkpoint "
-                                    f"{ckpt_path.name} at row {r + 1}/{len(cal_rows)}",
+                                    f"{ckpt_path.name} at row {rows_done}/{total_rows}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
@@ -2569,6 +2606,8 @@ def run_fast_yaqa_hessians(
     rows: int | None = None,
     cols: int | None = None,
     flush_rows: int = 16,
+    ckpt_every_rows: int = 32,
+    ckpt_min_interval_s: float = 300.0,
     samples: int = 1,
     temperature: float = 1.0,
     seed: int = 0,
@@ -2601,6 +2640,8 @@ def run_fast_yaqa_hessians(
         rows=rows,
         cols=cols,
         flush_rows=flush_rows,
+        ckpt_every_rows=ckpt_every_rows,
+        ckpt_min_interval_s=ckpt_min_interval_s,
         samples=samples,
         temperature=temperature,
         seed=seed,
@@ -2638,6 +2679,8 @@ def _cli() -> None:
     p_col.add_argument("-r", "--rows", type=int, default=128)
     p_col.add_argument("-cc", "--cols", type=int, default=2048)
     p_col.add_argument("--flush-rows", type=int, default=16)
+    p_col.add_argument("--ckpt-every-rows", type=int, default=32)
+    p_col.add_argument("--ckpt-min-interval-s", type=float, default=300.0)
     p_col.add_argument("--max-ram-gb", type=float, default=None)
     p_col.add_argument("--no-resume", action="store_true", default=False)
     p_col.add_argument("-n", "--samples", type=int, default=1)
@@ -2675,6 +2718,8 @@ def _cli() -> None:
             rows=args.rows,
             cols=args.cols,
             flush_rows=args.flush_rows,
+            ckpt_every_rows=int(args.ckpt_every_rows),
+            ckpt_min_interval_s=float(args.ckpt_min_interval_s),
             samples=args.samples,
             temperature=args.temperature,
             seed=args.seed,

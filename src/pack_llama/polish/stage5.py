@@ -149,6 +149,8 @@ def _load_teacher_cache(
     n_val: int,
     *,
     expected_fingerprint: str | None = None,
+    allow_prefix: bool = False,
+    prefix_fingerprint_fn: Any | None = None,
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]] | None:
     """Load cached `(lm_head_w, teacher_train, teacher_val)` from a safetensors file if valid."""
     if not cache_file.is_file():
@@ -158,19 +160,37 @@ def _load_teacher_cache(
     try:
         with safe_open(str(cache_file), framework="pt", device="cpu") as sf:
             meta = sf.metadata() or {}
-            if expected_fingerprint is not None:
-                saved_fp = meta.get("fingerprint")
-                if saved_fp and saved_fp != expected_fingerprint:
-                    return None
             keys = set(sf.keys())
             if "lm_head" not in keys:
                 return None
-            if not all(f"tr_{i}" in keys for i in range(n_train)):
-                return None
             if not all(f"va_{i}" in keys for i in range(n_val)):
                 return None
+            k_tr = 0
+            while k_tr < n_train and f"tr_{k_tr}" in keys:
+                k_tr += 1
+            tr_ok = (0 < k_tr <= n_train) if allow_prefix else (k_tr == n_train)
+            if not tr_ok:
+                return None
+            if expected_fingerprint is not None:
+                saved_fp = meta.get("fingerprint")
+                if saved_fp and saved_fp != expected_fingerprint:
+                    fp_ok = False
+                    if allow_prefix and callable(prefix_fingerprint_fn):
+                        saved_n_raw = meta.get("n_train")
+                        if saved_n_raw is not None:
+                            try:
+                                saved_n_tr = int(saved_n_raw)
+                            except ValueError:
+                                saved_n_tr = k_tr
+                        else:
+                            saved_n_tr = sum(1 for k in keys if k.startswith("tr_"))
+                        if saved_n_tr > 0:
+                            alt_fp = prefix_fingerprint_fn(saved_n_tr)
+                            fp_ok = alt_fp is not None and saved_fp == alt_fp
+                    if not fp_ok:
+                        return None
             lm_head = sf.get_tensor("lm_head")
-            tr = [sf.get_tensor(f"tr_{i}") for i in range(n_train)]
+            tr = [sf.get_tensor(f"tr_{i}") for i in range(k_tr)]
             va = [sf.get_tensor(f"va_{i}") for i in range(n_val)]
     except (OSError, RuntimeError, ValueError, SafetensorError):
         return None
@@ -198,7 +218,15 @@ def _save_teacher_cache(
         tensors[f"tr_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
     for i, h in enumerate(teacher_val):
         tensors[f"va_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
-    metadata: dict[str, str] | None = {"fingerprint": str(fingerprint)} if fingerprint else None
+    metadata: dict[str, str] | None = (
+        {
+            "fingerprint": str(fingerprint),
+            "n_train": str(len(teacher_train)),
+            "n_val": str(len(teacher_val)),
+        }
+        if fingerprint
+        else None
+    )
     tmp = cache_file.with_name(f"{cache_file.name}.tmp.{os.getpid()}")
     try:
         if metadata is not None:
@@ -1014,6 +1042,20 @@ def run_exl3_torch_polish(
         return out.hidden_states[-1]
 
     # Pass 1: Collect teacher pre-lm_head hidden states and lm_head weight.
+    # Budget Pass-1 teacher collection to the rows actually needed by `steps` so 64-128 step runs
+    # do not compute BF16 hidden states for unused tail rows, while allowing prefix reuse across rungs.
+    orig_train_batches = list(train_batches)
+    n_needed = min(len(orig_train_batches), max(64, int(steps)))
+    if len(orig_train_batches) > 128 and int(steps) <= 128:
+        n_needed = min(n_needed, 128)
+    train_batches = list(orig_train_batches[:n_needed])
+    eff_token_weights_in: list[torch.Tensor] | None = (
+        list(token_weights[:n_needed]) if token_weights is not None else None
+    )
+    eff_row_pool_labels: list[str] | None = (
+        [str(lbl) for lbl in row_pool_labels[:n_needed]] if row_pool_labels is not None else None
+    )
+
     teacher_train: list[torch.Tensor] | None = None
     teacher_val: list[torch.Tensor] | None = None
     lm_head_w: torch.Tensor | None = None
@@ -1033,6 +1075,11 @@ def run_exl3_torch_polish(
         if resolved_cache_path is not None
         else None
     )
+
+    def _prefix_fp(n_cached_tr: int) -> str | None:
+        if n_cached_tr <= 0 or n_cached_tr > len(orig_train_batches):
+            return None
+        return _teacher_cache_fingerprint(ref_path, orig_train_batches[:n_cached_tr], val_batches)
 
     def _try_save_cache(
         lm_head_t: torch.Tensor,
@@ -1068,9 +1115,18 @@ def run_exl3_torch_polish(
             len(train_batches),
             len(val_batches),
             expected_fingerprint=cache_fp,
+            allow_prefix=True,
+            prefix_fingerprint_fn=_prefix_fp,
         )
         if cached is not None:
             lm_head_cpu, teacher_train, teacher_val = cached
+            if len(teacher_train) < len(train_batches):
+                n_used = len(teacher_train)
+                train_batches = train_batches[:n_used]
+                if eff_token_weights_in is not None:
+                    eff_token_weights_in = eff_token_weights_in[:n_used]
+                if eff_row_pool_labels is not None:
+                    eff_row_pool_labels = eff_row_pool_labels[:n_used]
             lm_head_w = lm_head_cpu.to(dtype=load_dt).cpu()
             c_mult, c_cap = _read_logit_scaling_from_dir(ref_path)
             if output_multiplier is None:
@@ -1536,7 +1592,7 @@ def run_exl3_torch_polish(
         return _get_pre_head(teacher, batch)
 
     onq_frac = resolve_onq_fraction(bits, polish_onpolicy_frac, disable_onq=disable_onq)
-    eff_token_weights = token_weights
+    eff_token_weights = eff_token_weights_in
     if eff_token_weights is None and cal_data_path is not None:
         eff_token_weights = load_cal_token_weights(cal_data_path, len(train_batches))
 
@@ -1556,8 +1612,8 @@ def run_exl3_torch_polish(
     # Optional automatic pool KL scan & Group-DRO row weighting via solve_polish_cal_mix.
     auto_polish_mix_weights: dict[str, float] | None = None
     row_weights: torch.Tensor | None = None
-    if auto_polish_mix and row_pool_labels is not None and len(row_pool_labels) > 0:
-        eff_labels = [str(lbl) for lbl in row_pool_labels[: len(train_batches)]]
+    if auto_polish_mix and eff_row_pool_labels is not None and len(eff_row_pool_labels) > 0:
+        eff_labels = [str(lbl) for lbl in eff_row_pool_labels[: len(train_batches)]]
         if len(eff_labels) == len(train_batches):
             scan_limit = min(len(train_batches), 64)
             scan_step = max(1, len(train_batches) // scan_limit)

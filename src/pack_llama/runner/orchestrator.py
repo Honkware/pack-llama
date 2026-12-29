@@ -715,11 +715,11 @@ def run_quant_job(
 
         if fast_2sided_mod is not None and resolved_quant_mod is not None:
             lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or None
-            if lout_cache_env is None and cfg.prep_dir is not None:
-                lout_cache_env = str(Path(cfg.prep_dir) / "lout_cache")
+            if lout_cache_env is None and prep_root is not None:
+                lout_cache_env = str(Path(prep_root) / "lout_cache")
             vision_cache_env = os.environ.get("PACK_LLAMA_VISION_CACHE") or None
-            if vision_cache_env is None and cfg.prep_dir is not None:
-                vision_cache_env = str(Path(cfg.prep_dir) / "vision_cache")
+            if vision_cache_env is None and prep_root is not None:
+                vision_cache_env = str(Path(prep_root) / "vision_head_cache")
             hook_stack.install(
                 "fast_2sided",
                 lambda: fast_2sided_mod.install_fast_2sided_hooks(
