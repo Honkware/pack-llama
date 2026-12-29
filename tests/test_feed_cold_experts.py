@@ -55,7 +55,9 @@ def test_generate_feed_boundary_vectors_router_verified_topk() -> None:
     with pytest.raises(ValueError):
         generate_feed_boundary_vectors(router_w, rms_gamma, 99, top_k=top_k, n_needed=8)
     with pytest.raises(ValueError):
-        generate_feed_boundary_vectors(router_w, torch.ones(d_model + 1), 0, top_k=top_k, n_needed=8)
+        generate_feed_boundary_vectors(
+            router_w, torch.ones(d_model + 1), 0, top_k=top_k, n_needed=8
+        )
 
 
 def test_accumulate_moe_hessians_feed_restores_cold_expert_rank() -> None:
@@ -203,7 +205,9 @@ def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
         def get_input_embeddings(self) -> torch.nn.Module:
             return self.emb
 
-        def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> types.SimpleNamespace:
+        def forward(
+            self, input_ids: torch.Tensor, use_cache: bool = False
+        ) -> types.SimpleNamespace:
             _ = use_cache
             seqlen = int(input_ids.shape[-1])
             self.seen_lens.append(seqlen)
@@ -222,7 +226,12 @@ def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
         load_rows=lambda _ns: list(cal_rows),
         load_model=lambda _ns, _devs: model,
         find_targets=lambda _ns, m: (
-            {"model.layers.0.mlp.down_proj": ("model.layers.0.mlp.down_proj", m.layer0.mlp.down_proj)},
+            {
+                "model.layers.0.mlp.down_proj": (
+                    "model.layers.0.mlp.down_proj",
+                    m.layer0.mlp.down_proj,
+                )
+            },
             m.layer0,
             m.layer0,
             m.lm_head,
@@ -274,5 +283,7 @@ def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
     assert res["feed_counts"][2] == 256
     assert res["feed_counts"][3] == 256
     assert res["expert_counts"] == [300, 256, 256, 256]
-    g2_data = load_file(str(moe_dir / "model.layers.0.mlp.experts.2.gate_proj.safetensors"), device="cpu")
+    g2_data = load_file(
+        str(moe_dir / "model.layers.0.mlp.experts.2.gate_proj.safetensors"), device="cpu"
+    )
     assert (g2_data["hout_diag"] > 0).all()

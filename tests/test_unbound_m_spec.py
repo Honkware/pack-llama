@@ -90,10 +90,14 @@ def test_evaluate_unbound_ship_gates_thresholds_and_fail_closed() -> None:
     assert evaluate_unbound_ship_gates(good_40, target_bpw=4.0)["passed"] is True
 
     bad_b = dict(good_40, b=-0.55)
-    assert evaluate_unbound_ship_gates(bad_b, target_bpw=4.0)["gates"]["margin_intercept_b"] is False
+    assert (
+        evaluate_unbound_ship_gates(bad_b, target_bpw=4.0)["gates"]["margin_intercept_b"] is False
+    )
 
     bad_frr = dict(good_40, delta_frr_ci_upper=0.04)
-    assert evaluate_unbound_ship_gates(bad_frr, target_bpw=4.0)["gates"]["delta_frr_ci_upper"] is False
+    assert (
+        evaluate_unbound_ship_gates(bad_frr, target_bpw=4.0)["gates"]["delta_frr_ci_upper"] is False
+    )
 
     bad_rp = dict(good_40, kld_turn_ratio=1.30)
     assert evaluate_unbound_ship_gates(bad_rp, target_bpw=4.0)["gates"]["kld_turn_ratio"] is False
@@ -114,7 +118,8 @@ def test_run_standard_bench_unbound_end_to_end_cpu(tmp_path: Path) -> None:
 
     cal_path = tmp_path / "cal.jsonl"
     cal_path.write_text(
-        json.dumps({"text": "calibration example row with unique alpha beta gamma delta tokens"}) + "\n",
+        json.dumps({"text": "calibration example row with unique alpha beta gamma delta tokens"})
+        + "\n",
         encoding="utf-8",
     )
 
@@ -130,7 +135,9 @@ def test_run_standard_bench_unbound_end_to_end_cpu(tmp_path: Path) -> None:
             "logits_q": z_q,
             "target_ids": z_fp.argmax(dim=-1),
             "baseline_logits": z_base,
-            "eval_items": ["disjoint eval sentence with orbital starlight telescope calibration notes"],
+            "eval_items": [
+                "disjoint eval sentence with orbital starlight telescope calibration notes"
+            ],
             "kv_logits_by_mode": {"fp16": z_q, "q6": z_q6},
             "logits_fp_qkv_by_mode": {"q6": z_fp_q6},
         }

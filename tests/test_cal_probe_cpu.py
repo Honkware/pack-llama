@@ -63,7 +63,9 @@ class _TinyHybridMoELM(nn.Module):
         num_experts: int = 4,
     ) -> None:
         super().__init__()
-        layer_types = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(num_layers)]
+        layer_types = [
+            "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(num_layers)
+        ]
         self.config = types.SimpleNamespace(
             num_hidden_layers=num_layers,
             layer_types=layer_types,
@@ -103,8 +105,12 @@ class _InputIdsOnlyTinyLM(nn.Module):
             [
                 nn.ModuleDict(
                     {
-                        "self_attn": nn.ModuleDict({"o_proj": nn.Linear(d_model, d_model, bias=False)}),
-                        "mlp": nn.ModuleDict({"down_proj": nn.Linear(d_model, d_model, bias=False)}),
+                        "self_attn": nn.ModuleDict(
+                            {"o_proj": nn.Linear(d_model, d_model, bias=False)}
+                        ),
+                        "mlp": nn.ModuleDict(
+                            {"down_proj": nn.Linear(d_model, d_model, bias=False)}
+                        ),
                     }
                 )
                 for _ in range(2)
@@ -238,8 +244,12 @@ def test_run_activation_vjp_probe_freeze_hooks_alpha_vis_and_solve() -> None:
     first_key = hooked[0]
     assert diag["h_in_counts"]["pool:prose"][first_key] == 38
     assert diag["h_out_counts"]["pool:prose"][first_key] == 38
-    assert diag["h_in_weight_sums"]["pool:prose"][first_key] == pytest.approx(expected_prose_w, abs=1e-5)
-    assert diag["h_out_weight_sums"]["pool:prose"][first_key] == pytest.approx(expected_prose_w, abs=1e-5)
+    assert diag["h_in_weight_sums"]["pool:prose"][first_key] == pytest.approx(
+        expected_prose_w, abs=1e-5
+    )
+    assert diag["h_out_weight_sums"]["pool:prose"][first_key] == pytest.approx(
+        expected_prose_w, abs=1e-5
+    )
     # Router counts also reflect alpha_vis=0.10 weighting across top_k=2 slots.
     for arr in diag["router_counts"]["pool:prose"].values():
         assert float(arr.sum()) == pytest.approx(2.0 * expected_prose_w, abs=1e-5)
@@ -308,14 +318,16 @@ class _TinyCompositeVLM(nn.Module):
                 for _ in range(2)
             ]
         )
-        self.multi_modal_projector = nn.ModuleDict(
-            {"fc1": nn.Linear(d_model, d_model, bias=False)}
-        )
+        self.multi_modal_projector = nn.ModuleDict({"fc1": nn.Linear(d_model, d_model, bias=False)})
         self.mtp = nn.Module()
         self.mtp.layers = nn.ModuleList(
             [
                 nn.ModuleDict(
-                    {"self_attn": nn.ModuleDict({"o_proj": nn.Linear(d_model, d_model, bias=False)})}
+                    {
+                        "self_attn": nn.ModuleDict(
+                            {"o_proj": nn.Linear(d_model, d_model, bias=False)}
+                        )
+                    }
                 )
             ]
         )
@@ -766,4 +778,3 @@ def test_fc1_fc2_fallback_and_owns_model_gc_release(
     # Confirm owns_model=True broke all local closure/parameter cycles and ran gc.collect().
     assert len(model_ref_holder) == 1
     assert model_ref_holder[0]() is None
-

@@ -86,6 +86,7 @@ def _single_thread_blas_for_small_rank(rank: int) -> Iterator[None]:
         for s_fn, prev in saved:
             s_fn(prev)
 
+
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h)\.(\d+)(?:\.|$)")
 _GDN_LAYER_TOKENS = ("linear", "gdn", "recurrent", "deltanet", "ssm", "mamba")
 _QSA_LAYER_TOKENS = ("full", "qsa", "softmax", "global", "attention", "attn")
@@ -234,7 +235,9 @@ def project_to_common_subspace(
     """
     if not mats:
         raise ValueError("mats must be non-empty")
-    sym = [0.5 * (np.asarray(m, dtype=np.float64) + np.asarray(m, dtype=np.float64).T) for m in mats]
+    sym = [
+        0.5 * (np.asarray(m, dtype=np.float64) + np.asarray(m, dtype=np.float64).T) for m in mats
+    ]
     d = int(sym[0].shape[0])
     r = int(rank)
     if r <= 0 or d <= r:
@@ -300,12 +303,7 @@ def _is_target_probe_linear(name: str, mod: torch.nn.Module) -> str | None:
         return "attn_o"
     if leaf in ("mlp", "ffn", "feed_forward"):
         return "mlp_down"
-    if (
-        "mlp" in low
-        or "ffn" in low
-        or "feed_forward" in low
-        or "shared_expert" in low
-    ):
+    if "mlp" in low or "ffn" in low or "feed_forward" in low or "shared_expert" in low:
         if leaf in ("down_proj", "fc2", "w2"):
             return "mlp_down"
         if leaf in ("gate_proj", "fc1", "w1", "gate_up_proj"):
@@ -447,7 +445,9 @@ def _normalize_batch_item(
 
     if max_seq_len > 0 and ids.shape[1] > max_seq_len:
         ids = ids[:, :max_seq_len]
-        if "attention_mask" in extra_kwargs and isinstance(extra_kwargs["attention_mask"], torch.Tensor):
+        if "attention_mask" in extra_kwargs and isinstance(
+            extra_kwargs["attention_mask"], torch.Tensor
+        ):
             am = extra_kwargs["attention_mask"]
             if am.ndim == 1:
                 am = am.unsqueeze(0)
@@ -473,7 +473,9 @@ def _normalize_batch_item(
         w = torch.where(vis, w * float(alpha_vis), w)
 
     # Zero out masked padding tokens if attention_mask is present.
-    if "attention_mask" in extra_kwargs and isinstance(extra_kwargs["attention_mask"], torch.Tensor):
+    if "attention_mask" in extra_kwargs and isinstance(
+        extra_kwargs["attention_mask"], torch.Tensor
+    ):
         am = extra_kwargs["attention_mask"]
         if am.ndim == 1:
             am = am.unsqueeze(0)
@@ -509,7 +511,9 @@ def _extract_logits(out: Any) -> torch.Tensor:
         return logits
     if isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
         return out[0]
-    raise TypeError(f"Unable to extract logits tensor from model output of type {type(out).__name__}")
+    raise TypeError(
+        f"Unable to extract logits tensor from model output of type {type(out).__name__}"
+    )
 
 
 def _extract_router_topk(
@@ -712,8 +716,10 @@ def run_activation_vjp_probe(
 
     owns_model = isinstance(model_or_dir, (str, Path))
     if owns_model:
-        eff_device = torch.device(device) if device is not None else torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
+        eff_device = (
+            torch.device(device)
+            if device is not None
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
         model = _load_model_from_dir(model_or_dir, eff_device)
     else:
@@ -769,7 +775,9 @@ def run_activation_vjp_probe(
 
     try:
         num_layers = _infer_num_layers(model)
-        eff_layer_types = layer_types if layer_types is not None else _infer_layer_types(model, num_layers)
+        eff_layer_types = (
+            layer_types if layer_types is not None else _infer_layer_types(model, num_layers)
+        )
         eff_image_token_id = _resolve_image_token_id(model, image_token_id)
         probe_layers = select_probe_layers(arch, num_layers, layer_types=eff_layer_types)
         probe_layer_set = set(probe_layers)
@@ -805,12 +813,18 @@ def run_activation_vjp_probe(
             else None
         )
         if not isinstance(embed_mod, torch.nn.Module):
-            embed_mod = next((m for m in model.modules() if isinstance(m, torch.nn.Embedding)), None)
-        accepts_inputs_embeds = embed_mod is not None and _forward_accepts_kwarg(model, "inputs_embeds")
+            embed_mod = next(
+                (m for m in model.modules() if isinstance(m, torch.nn.Embedding)), None
+            )
+        accepts_inputs_embeds = embed_mod is not None and _forward_accepts_kwarg(
+            model, "inputs_embeds"
+        )
         accepts_input_ids = _forward_accepts_kwarg(model, "input_ids")
         accepts_use_cache = _forward_accepts_kwarg(model, "use_cache")
 
-        def _run_bucket(bucket_name: str, items: Sequence[Any], mm_items: Sequence[Any] | None, seed_base: int) -> dict[str, Any]:
+        def _run_bucket(
+            bucket_name: str, items: Sequence[Any], mm_items: Sequence[Any] | None, seed_base: int
+        ) -> dict[str, Any]:
             rows: list[dict[str, Any]] = []
             max_rows = max(1, int(max_rows_per_bucket))
             for item in list(items)[:max_rows]:
@@ -868,9 +882,7 @@ def run_activation_vjp_probe(
                 n_t = int(x2d.shape[0])
                 use_sketch = eff_max_dim is not None and d_orig > eff_max_dim
                 acc_dtype = (
-                    torch.float32
-                    if (use_sketch or x2d.device.type != "cpu")
-                    else torch.float64
+                    torch.float32 if (use_sketch or x2d.device.type != "cpu") else torch.float64
                 )
                 x = x2d.to(dtype=acc_dtype)
                 if tw_flat is not None and tw_flat.numel() == n_t:
@@ -922,6 +934,7 @@ def run_activation_vjp_probe(
                         return
                     y = out[0] if isinstance(out, tuple) else out
                     if isinstance(y, torch.Tensor) and y.requires_grad:
+
                         def _bwd(grad: torch.Tensor) -> None:
                             _accum_gram(
                                 grad,
@@ -946,7 +959,11 @@ def run_activation_vjp_probe(
                     n_t = int(tk.shape[0])
                     tw_flat = cur_tok_w[0]
                     if tw_flat is not None and tw_flat.numel() == n_t:
-                        w_tok = tw_flat.detach().to(device=tk.device, dtype=torch.float64).clamp(min=0.0)
+                        w_tok = (
+                            tw_flat.detach()
+                            .to(device=tk.device, dtype=torch.float64)
+                            .clamp(min=0.0)
+                        )
                     else:
                         w_tok = torch.ones((n_t,), device=tk.device, dtype=torch.float64)
                     counts = router_counts_t.get(router_name)
@@ -958,9 +975,7 @@ def run_activation_vjp_probe(
 
                 return _rhook
 
-            def _force_embed_grad(
-                _m: torch.nn.Module, _inp: tuple[Any, ...], out: Any
-            ) -> Any:
+            def _force_embed_grad(_m: torch.nn.Module, _inp: tuple[Any, ...], out: Any) -> Any:
                 if isinstance(out, torch.Tensor) and out.is_floating_point():
                     # Clone after requires_grad_(True) so in-place VLM visual scatter
                     # (inputs_embeds[mask] = image_embeds) operates on a non-leaf tensor.
@@ -997,7 +1012,9 @@ def run_activation_vjp_probe(
                     if accepts_use_cache:
                         call_kw["use_cache"] = False
 
-                    def _call_with_input_ids(kw_map: dict[str, Any] = call_kw, tok_ids: torch.Tensor = ids) -> Any:
+                    def _call_with_input_ids(
+                        kw_map: dict[str, Any] = call_kw, tok_ids: torch.Tensor = ids
+                    ) -> Any:
                         tmp_handle = None
                         if embed_hook_handle is None and embed_mod is not None:
                             tmp_handle = embed_mod.register_forward_hook(_force_embed_grad)
@@ -1048,9 +1065,7 @@ def run_activation_vjp_probe(
             mod_names = [nm for _li, _rl, nm, _m in hooked_specs]
             h_in_w = {nm: float(t.detach().cpu().item()) for nm, t in h_in_w_t.items()}
             h_out_w = {nm: float(t.detach().cpu().item()) for nm, t in h_out_w_t.items()}
-            router_counts = {
-                rn: t.detach().cpu().numpy() for rn, t in router_counts_t.items()
-            }
+            router_counts = {rn: t.detach().cpu().numpy() for rn, t in router_counts_t.items()}
             h_in_keys = [nm for nm in mod_names if nm in h_in_sum]
             h_in_covs = [
                 _finalize_cov(h_in_sum.get(nm), h_in_w.get(nm, 0.0), h_in_dim.get(nm, 1))

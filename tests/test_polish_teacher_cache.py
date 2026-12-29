@@ -119,7 +119,10 @@ def test_stage5_env_teacher_cache_autosave_reuse_and_invalidation(
     }
     (ref_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
     (out_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
-    save_file({"dummy.weight": torch.zeros((4, 4), dtype=torch.float16)}, str(out_dir / "model.safetensors"))
+    save_file(
+        {"dummy.weight": torch.zeros((4, 4), dtype=torch.float16)},
+        str(out_dir / "model.safetensors"),
+    )
 
     cache_path = tmp_path / "shared" / "family_teacher_pre_head.safetensors"
     monkeypatch.setenv("PACK_LLAMA_TEACHER_CACHE", str(cache_path))
@@ -545,5 +548,3 @@ def test_stage5_non_streamed_teacher_cache_miss_frees_teacher_and_hit_skips_hf_l
     assert len(hf_load_calls) == 1
     assert len(skeleton_calls) == 2
     assert replaced_linear_weakrefs[1]() is None
-
-

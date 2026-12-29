@@ -97,7 +97,10 @@ def _exact_binomial_two_sided_p(k: int, n: int) -> float:
         return 1.0
     m = min(k, n - k)
     log_half_n = -n * math.log(2.0)
-    log_probs = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n for i in range(m + 1)]
+    log_probs = [
+        math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n
+        for i in range(m + 1)
+    ]
     max_lp = max(log_probs)
     tail = math.exp(max_lp) * sum(math.exp(lp - max_lp) for lp in log_probs)
     return float(min(1.0, 2.0 * tail))
@@ -238,7 +241,9 @@ def summarize_logit_metrics(
         if isinstance(target_ids, torch.Tensor):
             t_ids = target_ids.detach().to(device=z_p.device, dtype=torch.long).reshape(-1)
         else:
-            t_ids = torch.as_tensor(list(target_ids), device=z_p.device, dtype=torch.long).reshape(-1)
+            t_ids = torch.as_tensor(list(target_ids), device=z_p.device, dtype=torch.long).reshape(
+                -1
+            )
         if t_ids.numel() != n:
             raise ValueError(f"target_ids length {t_ids.numel()} != token count {n}")
         nll_fp = float(-lp_p.gather(-1, t_ids.unsqueeze(-1)).mean().item())

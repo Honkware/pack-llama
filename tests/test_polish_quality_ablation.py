@@ -220,8 +220,12 @@ def _run_kl_weighting(
     g = torch.Generator().manual_seed(seed)
     x_tr = torch.randn(n_train, d, generator=g)
     x_va = torch.randn(n_val, d, generator=g)
-    t_tr = torch.where(torch.rand(n_train, 1, generator=g) < 0.5, torch.tensor(0.35), torch.tensor(2.0))
-    t_va = torch.where(torch.rand(n_val, 1, generator=g) < 0.5, torch.tensor(0.35), torch.tensor(2.0))
+    t_tr = torch.where(
+        torch.rand(n_train, 1, generator=g) < 0.5, torch.tensor(0.35), torch.tensor(2.0)
+    )
+    t_va = torch.where(
+        torch.rand(n_val, 1, generator=g) < 0.5, torch.tensor(0.35), torch.tensor(2.0)
+    )
     w_t = torch.randn(vocab, d, generator=g) / math.sqrt(d)
     ch_att = torch.linspace(0.70, 1.30, vocab)
     # Regime-dependent shrinkage creates real capacity tension on shared svh scales.
@@ -433,7 +437,9 @@ def test_exllamav3_readonly_loader_contracts() -> None:
     assert 't[f"{key}.weight"] = self.weight.T.contiguous()' in fp16_src
 
     engines_src = (EXL3_ROOT / "eval" / "qbench" / "engines.py").read_text(encoding="utf-8")
-    exl3_cls = engines_src.split("class Exl3Backend:", 1)[1].split("class TransformersBackend:", 1)[0]
+    exl3_cls = engines_src.split("class Exl3Backend:", 1)[1].split("class TransformersBackend:", 1)[
+        0
+    ]
     assert "Cache(" not in exl3_cls
     assert "q6" not in exl3_cls.lower()
     assert "q4" not in exl3_cls.lower()

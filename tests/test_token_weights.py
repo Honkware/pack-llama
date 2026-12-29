@@ -50,7 +50,9 @@ def test_write_multiscale_cal_token_weights_and_backward_compat(tmp_path: Path) 
 
     # Length mismatch fails loudly.
     with pytest.raises(ValueError, match="token_weights length"):
-        write_multiscale_cal(tmp_path / "bad1.safetensors", rows, token_weights=[[1.0, 1.0, 1.0, 1.0]])
+        write_multiscale_cal(
+            tmp_path / "bad1.safetensors", rows, token_weights=[[1.0, 1.0, 1.0, 1.0]]
+        )
     with pytest.raises(ValueError, match="trimmed row length"):
         write_multiscale_cal(tmp_path / "bad2.safetensors", rows, token_weights=[[1.0], [1.0, 1.0]])
 
@@ -77,7 +79,9 @@ def test_build_boundary_token_weights_response_and_post_think() -> None:
     assert all(x == 4.0 for x in w[1][5:50])
 
     # Supports 3x-5x values and None starts.
-    w3 = build_boundary_token_weights([list(range(40))], response_starts=[None], post_think_starts=[4], weight=3.0, window=8)
+    w3 = build_boundary_token_weights(
+        [list(range(40))], response_starts=[None], post_think_starts=[4], weight=3.0, window=8
+    )
     assert sum(1 for x in w3[0] if x == 3.0) == 8
     w5 = build_boundary_token_weights([list(range(40))], response_starts=[2], weight=5.0, window=10)
     assert sum(1 for x in w5[0] if x == 5.0) == 10
@@ -100,7 +104,9 @@ def test_build_vlm_token_weights_alpha_vis() -> None:
         [False, False, False, True, False],
         [True, True, False, False],
     ]
-    w_both = build_vlm_token_weights(rows, image_token_id=img_id, visual_masks=masks, alpha_vis=0.10)
+    w_both = build_vlm_token_weights(
+        rows, image_token_id=img_id, visual_masks=masks, alpha_vis=0.10
+    )
     assert w_both[0] == pytest.approx([1.0, 0.10, 0.10, 0.10, 1.0])
     assert w_both[1] == pytest.approx([0.10, 0.10, 1.0, 1.0])
 

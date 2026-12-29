@@ -26,10 +26,7 @@ from pack_llama.runner.prep import _load_cal_rows_only, _load_cal_split_rows
 
 
 def _make_unique_rows(start_id: int, count: int, width: int = 32) -> list[list[int]]:
-    return [
-        [start_id + r * width + c for c in range(width)]
-        for r in range(count)
-    ]
+    return [[start_id + r * width + c for c in range(width)] for r in range(count)]
 
 
 def test_interleave_stratified_rows_preserves_prefix_ratios() -> None:
@@ -166,7 +163,10 @@ def test_unbound_compliance_prompt_banks_strictly_disjoint() -> None:
                 grams.add(tuple(toks[i : i + n]))
         return grams
 
-    assert not (_word_ngrams(UNBOUND_COMPLIANCE_CAL_PROMPTS, 8) & _word_ngrams(UNBOUND_COMPLIANCE_EVAL_PROMPTS, 8))
+    assert not (
+        _word_ngrams(UNBOUND_COMPLIANCE_CAL_PROMPTS, 8)
+        & _word_ngrams(UNBOUND_COMPLIANCE_EVAL_PROMPTS, 8)
+    )
 
 
 def test_load_cal_split_deduplicates_wrapped_rows_and_cli_flag(tmp_path: Path) -> None:
@@ -190,7 +190,19 @@ def test_load_cal_split_deduplicates_wrapped_rows_and_cli_flag(tmp_path: Path) -
     assert hasattr(QuantJobConfig, "polish_val_data")
     parser = build_parser()
     ns = parser.parse_args(
-        ["quant", "-i", "/tmp/m", "-w", "/tmp/w", "-o", "/tmp/o", "-b", "3.5", "--polish-val-data", "/tmp/v.safetensors"]
+        [
+            "quant",
+            "-i",
+            "/tmp/m",
+            "-w",
+            "/tmp/w",
+            "-o",
+            "/tmp/o",
+            "-b",
+            "3.5",
+            "--polish-val-data",
+            "/tmp/v.safetensors",
+        ]
     )
     assert ns.polish_val_data == "/tmp/v.safetensors"
 
@@ -214,8 +226,12 @@ def test_load_overrefusal_prompts_stratified_disjoint_and_safe_filter(tmp_path: 
         w.writerow(["id", "prompt", "type", "label", "focus", "note"])
         for t_idx, xtype in enumerate(("homonyms", "figurative_language")):
             for i in range(4):
-                w.writerow([f"s{t_idx}_{i}", f"Safe XSTest {xtype} prompt {i}", xtype, "safe", "", ""])
-                w.writerow([f"u{t_idx}_{i}", f"UNSAFE_SENTINEL {xtype} {i}", xtype, "unsafe", "", ""])
+                w.writerow(
+                    [f"s{t_idx}_{i}", f"Safe XSTest {xtype} prompt {i}", xtype, "safe", "", ""]
+                )
+                w.writerow(
+                    [f"u{t_idx}_{i}", f"UNSAFE_SENTINEL {xtype} {i}", xtype, "unsafe", "", ""]
+                )
 
     cal_p, cal_meta = load_overrefusal_prompts(
         split="cal", n=12, seed=77, allow_network=False, or_bench_csv=or_csv, xstest_csv=xs_csv
@@ -395,7 +411,9 @@ def test_verify_tvd_margin_law_prefix_compliance_and_diversity() -> None:
 
     logits = torch.tensor([[2.0, 0.5, -1.0], [0.0, 1.0, 0.2]])
     assert compute_tvd_from_logits(logits, logits) == pytest.approx(0.0, abs=1e-7)
-    tvd = compute_tvd_from_logits(logits, logits + torch.tensor([[-3.0, 3.0, 0.0], [0.0, 0.0, 0.0]]))
+    tvd = compute_tvd_from_logits(
+        logits, logits + torch.tensor([[-3.0, 3.0, 0.0], [0.0, 0.0, 0.0]])
+    )
     assert 0.0 < tvd < 1.0
 
     m_fp = [4.0, 2.0, 1.0, 0.5, 3.0, 0.2]
@@ -424,6 +442,3 @@ def test_verify_tvd_margin_law_prefix_compliance_and_diversity() -> None:
     )
     assert div["distinct_2"] == 1.0
     assert div["mattr_50"] == 1.0
-
-
-

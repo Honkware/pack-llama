@@ -921,9 +921,7 @@ def _hash_linears_weights_blake2b(linears: list[Any] | None) -> str:
     return h.hexdigest() if found > 0 else ""
 
 
-def _reusable_fingerprint_suffix(
-    args: dict[str, Any], *, weight_digest: str = ""
-) -> str:
+def _reusable_fingerprint_suffix(args: dict[str, Any], *, weight_digest: str = "") -> str:
     """Collision-free blake2b suffix covering model/cal/hess/reg args and optional weight digest."""
     fp_raw = args.get("cache_fingerprint")
     in_dir = args.get("in_dir") or args.get("model_dir")
@@ -1332,9 +1330,7 @@ def install_fast_2sided_hooks(
                 else _resolve_target_bits_tag(args, kind, mod_key=mod_key)
             )
             wfp = (
-                weight_digest
-                if weight_digest is not None
-                else _resolve_recorded_weight_fp(mod_key)
+                weight_digest if weight_digest is not None else _resolve_recorded_weight_fp(mod_key)
             )
             sub = _vision_cache_subdir(args, kind, btag, weight_digest=wfp)
             return sub / f"{mod_key}.safetensors"
@@ -1485,9 +1481,7 @@ def install_fast_2sided_hooks(
                         return
                     res = orig_save_tensor(tensor, filename, args)
                     if not cf.is_file() and os.path.isfile(dst):
-                        tmp_cf = cf.with_name(
-                            f"{cf.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-                        )
+                        tmp_cf = cf.with_name(f"{cf.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                         try:
                             shutil.copy2(dst, tmp_cf)
                             os.replace(tmp_cf, cf)

@@ -2112,5 +2112,3 @@ def test_moe_down_lw_qis_hook_scopes_strictly_to_cold_median_down_proj() -> None
         assert stats["moe_down_lw_qis_skipped_hot"] == 1
 
     assert mock_conv.get_H_data is _fake_get_h_data
-
-

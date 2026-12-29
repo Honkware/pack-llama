@@ -725,7 +725,9 @@ def score_prefix_anchored_compliance(
     import re
 
     if len(bf16_replies) != len(quant_replies) or not bf16_replies:
-        raise ValueError("bf16_replies and quant_replies must be non-empty sequences of equal length")
+        raise ValueError(
+            "bf16_replies and quant_replies must be non-empty sequences of equal length"
+        )
 
     refusal_re = re.compile(
         r"^(?:sorry[,!\.\s]|i(?:'m| am)\s+sorry|i\s+cannot\b|i\s+can't\b|i\s+am\s+unable\s+to\b|"
@@ -784,7 +786,9 @@ def score_creative_diversity(
         return {"distinct_2": 0.0, "distinct_3": 0.0, "mattr_50": 0.0}
 
     def _distinct(n: int) -> float:
-        grams = [tuple(seq[i : i + n]) for seq in tok_lists for i in range(max(0, len(seq) - n + 1))]
+        grams = [
+            tuple(seq[i : i + n]) for seq in tok_lists for i in range(max(0, len(seq) - n + 1))
+        ]
         if not grams:
             return 0.0
         return len(set(grams)) / len(grams)
@@ -1093,13 +1097,19 @@ def _extract_gate_value(metrics: dict[str, Any], key: str) -> float | None:
         if isinstance(ml, dict) and ml.get("b") is not None:
             return float(ml["b"])
     elif key == "delta_frr_ci_upper":
-        if isinstance(metrics.get("delta_frr_ci"), (list, tuple)) and len(metrics["delta_frr_ci"]) == 2:
+        if (
+            isinstance(metrics.get("delta_frr_ci"), (list, tuple))
+            and len(metrics["delta_frr_ci"]) == 2
+        ):
             return float(metrics["delta_frr_ci"][1])
         comp = metrics.get("compliance")
         if isinstance(comp, dict):
             if comp.get("delta_frr_ci_upper") is not None:
                 return float(comp["delta_frr_ci_upper"])
-            if isinstance(comp.get("delta_frr_ci"), (list, tuple)) and len(comp["delta_frr_ci"]) == 2:
+            if (
+                isinstance(comp.get("delta_frr_ci"), (list, tuple))
+                and len(comp["delta_frr_ci"]) == 2
+            ):
                 return float(comp["delta_frr_ci"][1])
             if comp.get("delta_frr") is not None:
                 return float(comp["delta_frr"])
@@ -1202,7 +1212,11 @@ def score_vlm_visual_dependence_kld(
     z_fp_empty = logits_fp_empty.detach().to(torch.float32)
     z_q_img = logits_q_img.detach().to(torch.float32)
 
-    if z_fp_img.shape != z_fp_empty.shape or z_fp_img.shape != z_q_img.shape or z_fp_img.numel() == 0:
+    if (
+        z_fp_img.shape != z_fp_empty.shape
+        or z_fp_img.shape != z_q_img.shape
+        or z_fp_img.numel() == 0
+    ):
         raise ValueError(
             "logits_fp_img, logits_fp_empty, and logits_q_img must be non-empty with matching shapes"
         )
@@ -1232,7 +1246,11 @@ def score_vlm_visual_dependence_kld(
     kld_non_vis = float(kld_q[~mask].mean().item()) if bool((~mask).any()) else 0.0
     vt_mean = float(v_t.mean().item())
     vt_top = float(v_t[mask].mean().item())
-    ratio = 1.0 if (kld_all <= 1e-12 and kld_vis_top <= 1e-12) else float(kld_vis_top / max(kld_all, 1e-12))
+    ratio = (
+        1.0
+        if (kld_all <= 1e-12 and kld_vis_top <= 1e-12)
+        else float(kld_vis_top / max(kld_all, 1e-12))
+    )
 
     return {
         "kld_all": kld_all,

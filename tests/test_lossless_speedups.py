@@ -49,11 +49,21 @@ def test_yaqa_fast_checkpoint_throttling_and_small_row_compat(
 ) -> None:
     # Unit cadence rules: small total_rows <= 16 saves on every flush; large runs throttle by rows or time.
     assert yf._should_save_partial_ckpt(2, 6, 0, 0.1, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert not yf._should_save_partial_ckpt(6, 6, 4, 999.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert not yf._should_save_partial_ckpt(16, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert yf._should_save_partial_ckpt(32, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert not yf._should_save_partial_ckpt(48, 128, 32, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
-    assert yf._should_save_partial_ckpt(48, 128, 32, 305.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0)
+    assert not yf._should_save_partial_ckpt(
+        6, 6, 4, 999.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
+    assert not yf._should_save_partial_ckpt(
+        16, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
+    assert yf._should_save_partial_ckpt(
+        32, 128, 0, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
+    assert not yf._should_save_partial_ckpt(
+        48, 128, 32, 10.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
+    assert yf._should_save_partial_ckpt(
+        48, 128, 32, 305.0, ckpt_every_rows=32, ckpt_min_interval_s=300.0
+    )
 
     # End-to-end 24-row collection with flush_rows=4, ckpt_every_rows=12 -> only 1 partial ckpt (at row 12)
     # instead of 5 (rows 4, 8, 12, 16, 20), and output matches unthrottled run bit-for-bit.
@@ -72,7 +82,12 @@ def test_yaqa_fast_checkpoint_throttling_and_small_row_compat(
             return m
 
         def _find_targets(_ns: Any, model: _DummySmallLM):
-            return {"proj": ("model.layers.0.proj", model.proj)}, model.proj, model.proj, model.lm_head
+            return (
+                {"proj": ("model.layers.0.proj", model.proj)},
+                model.proj,
+                model.proj,
+                model.lm_head,
+            )
 
         return SimpleNamespace(
             load_rows=lambda _ns: [r.clone() for r in cal_rows],
@@ -154,15 +169,55 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
     }
 
     def orig_ql_single(
-        args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None
+        args,
+        linears,
+        config,
+        strategy,
+        idx,
+        devices,
+        device_ratios,
+        capture_H,
+        state,
+        out_sens=None,
     ):
-        _ = (args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens)
+        _ = (
+            args,
+            linears,
+            config,
+            strategy,
+            idx,
+            devices,
+            device_ratios,
+            capture_H,
+            state,
+            out_sens,
+        )
         calls["ql"] += 1
 
     def orig_ql_parallel(
-        args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None
+        args,
+        linears,
+        config,
+        strategy,
+        idx,
+        devices,
+        device_ratios,
+        capture_H,
+        state,
+        out_sens=None,
     ):
-        _ = (args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens)
+        _ = (
+            args,
+            linears,
+            config,
+            strategy,
+            idx,
+            devices,
+            device_ratios,
+            capture_H,
+            state,
+            out_sens,
+        )
         calls["ql"] += 1
 
     def orig_save(tensor, filename, args):
@@ -171,7 +226,8 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
         out_p = Path(args["work_dir"]) / filename
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(
-            payload_by_key.get(filename, b"FALLBACK") + f"_b{args.get('bits')}_hb{args.get('head_bits')}".encode()
+            payload_by_key.get(filename, b"FALLBACK")
+            + f"_b{args.get('bits')}_hb{args.get('head_bits')}".encode()
         )
 
     qmod = SimpleNamespace()
@@ -327,19 +383,49 @@ def test_fast_2sided_vision_adapter_projection_and_lm_head_cache_bit_exact(
 
         # 4. Changing cal_data / hess_dir / sigma_reg / hreg invalidates _reusable_fingerprint_suffix.
         fp_base = f2s._reusable_fingerprint_suffix(
-            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.1}
+            {
+                "in_dir": str(in_a),
+                "cal_data": "c1.st",
+                "hess_dir": "h1",
+                "sigma_reg": 0.025,
+                "hreg": 0.1,
+            }
         )
         assert fp_base != f2s._reusable_fingerprint_suffix(
-            {"in_dir": str(in_a), "cal_data": "c2.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.1}
+            {
+                "in_dir": str(in_a),
+                "cal_data": "c2.st",
+                "hess_dir": "h1",
+                "sigma_reg": 0.025,
+                "hreg": 0.1,
+            }
         )
         assert fp_base != f2s._reusable_fingerprint_suffix(
-            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h2", "sigma_reg": 0.025, "hreg": 0.1}
+            {
+                "in_dir": str(in_a),
+                "cal_data": "c1.st",
+                "hess_dir": "h2",
+                "sigma_reg": 0.025,
+                "hreg": 0.1,
+            }
         )
         assert fp_base != f2s._reusable_fingerprint_suffix(
-            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.05, "hreg": 0.1}
+            {
+                "in_dir": str(in_a),
+                "cal_data": "c1.st",
+                "hess_dir": "h1",
+                "sigma_reg": 0.05,
+                "hreg": 0.1,
+            }
         )
         assert fp_base != f2s._reusable_fingerprint_suffix(
-            {"in_dir": str(in_a), "cal_data": "c1.st", "hess_dir": "h1", "sigma_reg": 0.025, "hreg": 0.2}
+            {
+                "in_dir": str(in_a),
+                "cal_data": "c1.st",
+                "hess_dir": "h1",
+                "sigma_reg": 0.025,
+                "hreg": 0.2,
+            }
         )
 
         # 5. Decoder layer is NEVER cached across rungs.
@@ -401,7 +487,9 @@ def test_fast_2sided_lout_cache_hit_miss_and_disk_guard(
     )
     lout_dir = tmp_path / "lout_cache"
     monkeypatch.setattr(f2s, "_free_disk_gb", lambda _p: 120.0)
-    handle = f2s.install_fast_2sided_hooks(qmod, lout_cache_dir=lout_dir, lout_cache_min_free_gb=50.0)
+    handle = f2s.install_fast_2sided_hooks(
+        qmod, lout_cache_dir=lout_dir, lout_cache_min_free_gb=50.0
+    )
     try:
         qa_a = {"key": "model.layers.0.mlp.down_proj", "sigma_reg_out": 0.10, "K": 3.5}
         L1, H1 = qmod.prepare_H_out(h_out, sv, qa_a, False, torch.device("cpu"))
@@ -454,7 +542,10 @@ def test_stage5_budgeted_prefix_teacher_cache_hit_and_invalidation(
     }
     (ref_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
     (out_dir / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
-    save_file({"dummy.weight": torch.zeros((4, 4), dtype=torch.float16)}, str(out_dir / "model.safetensors"))
+    save_file(
+        {"dummy.weight": torch.zeros((4, 4), dtype=torch.float16)},
+        str(out_dir / "model.safetensors"),
+    )
 
     # Direct _load_teacher_cache allow_prefix unit test.
     direct_cache = tmp_path / "direct_prefix.safetensors"

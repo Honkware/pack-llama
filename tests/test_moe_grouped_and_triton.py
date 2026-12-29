@@ -221,9 +221,7 @@ def test_reconstruct_grouped_weights_single_and_multi_bitrate_mock() -> None:
         ones_n_buf=ones_n,
         w_unit_3d=None,
     )
-    w_multi = _reconstruct_grouped_weights(
-        meta_multi, svh_f16, use_unit_svh=True, ext_mod=_MockExt
-    )
+    w_multi = _reconstruct_grouped_weights(meta_multi, svh_f16, use_unit_svh=True, ext_mod=_MockExt)
     assert len(calls) == 2
     assert calls[0]["svh_ptrs"] == [ones_ptr, ones_ptr]
     assert calls[1]["svh_ptrs"] == [ones_ptr, ones_ptr]
@@ -341,10 +339,14 @@ def test_qwen4_grouped_row_keys_export_unpack(tmp_path: Path) -> None:
         (f"{p}.hyper_connection_mixer", False),
     ):
         sd[f"{site}.hc_norm.weight"] = torch.zeros((2, k_dim), dtype=torch.bfloat16)
-        sd[f"{site}.input_mix_weight_down.weight"] = torch.randn((8, 2 * k_dim), dtype=torch.float16)
+        sd[f"{site}.input_mix_weight_down.weight"] = torch.randn(
+            (8, 2 * k_dim), dtype=torch.float16
+        )
         sd[f"{site}.input_mix_weight_up.weight"] = torch.randn((2 * k_dim, 8), dtype=torch.float16)
         if comb:
-            sd[f"{site}.block_inject_weight.weight"] = torch.randn((2, 2 * k_dim), dtype=torch.float16)
+            sd[f"{site}.block_inject_weight.weight"] = torch.randn(
+                (2, 2 * k_dim), dtype=torch.float16
+            )
     ak = f"{p}.layers.0.linear_attn"
     sd[f"{ak}.in_proj_qkv.weight"] = torch.randn((384, k_dim), dtype=torch.float16) * 0.05
     sd[f"{ak}.in_proj_z.weight"] = torch.randn((128, k_dim), dtype=torch.float16) * 0.05

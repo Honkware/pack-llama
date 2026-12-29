@@ -41,7 +41,10 @@ def _probe_torch_grouped_mm(device: torch.device, dtype: torch.dtype) -> bool:
         offs = torch.tensor([2, 4], device=device, dtype=torch.int32)
         got = torch._grouped_mm(a, b, offs=offs)
         ref = torch.cat((a[:2] @ b[0], a[2:4] @ b[1]), dim=0)
-        ok = bool(got.shape == ref.shape and torch.allclose(got.float(), ref.float(), atol=5e-2, rtol=5e-2))
+        ok = bool(
+            got.shape == ref.shape
+            and torch.allclose(got.float(), ref.float(), atol=5e-2, rtol=5e-2)
+        )
     except Exception:
         ok = False
     _GROUPED_MM_PROBE_CACHE[key] = ok
@@ -61,7 +64,11 @@ def grouped_mm_dispatch(
     if m_dim == 0 or e_dim == 0:
         return a_2d.new_zeros((m_dim, n_dim))
 
-    if a_2d.is_cuda and a_2d.dtype == b_3d.dtype and _probe_torch_grouped_mm(a_2d.device, a_2d.dtype):
+    if (
+        a_2d.is_cuda
+        and a_2d.dtype == b_3d.dtype
+        and _probe_torch_grouped_mm(a_2d.device, a_2d.dtype)
+    ):
         offs_i32 = offs.to(device=a_2d.device, dtype=torch.int32).contiguous()
         return torch._grouped_mm(a_2d, b_3d, offs=offs_i32)
 
@@ -125,7 +132,9 @@ class _GroupedProjectionMeta:
     w_unit_3d: torch.Tensor | None
 
 
-def _build_svh_row_ptrs(svh_f16: torch.Tensor, expert_ids: torch.Tensor, n_dim: int) -> torch.Tensor:
+def _build_svh_row_ptrs(
+    svh_f16: torch.Tensor, expert_ids: torch.Tensor, n_dim: int
+) -> torch.Tensor:
     base_ptr = int(svh_f16.data_ptr())
     row_bytes = int(n_dim) * 2
     if expert_ids.device.type == "cpu":
@@ -168,7 +177,9 @@ def _reconstruct_grouped_weights(
         b_g = int(grp.expert_ids.numel())
         if b_g == 0:
             continue
-        w_sub = torch.empty((b_g, meta.k_dim, meta.n_dim), dtype=torch.float16, device=svh_f16.device)
+        w_sub = torch.empty(
+            (b_g, meta.k_dim, meta.n_dim), dtype=torch.float16, device=svh_f16.device
+        )
         svh_ptrs = (
             grp.ones_n_ptrs
             if use_unit_svh
@@ -267,7 +278,9 @@ class EXL3GroupedLinearAutograd(torch.autograd.Function):
                 else:
                     svh_row = svh_f16.float().index_select(0, idx_e)
                     dy_s = (dy_sorted.detach().float() * svh_row).to(work_dt)
-                    dx_out = grouped_mm_dispatch(dy_s, w_work.transpose(1, 2), offs).to(x_sorted.dtype)
+                    dx_out = grouped_mm_dispatch(dy_s, w_work.transpose(1, 2), offs).to(
+                        x_sorted.dtype
+                    )
             return (dx_out, None, None, None, dsvh_out, None)
 
         w_had_t = ctx.w_had_saved
@@ -287,7 +300,9 @@ class EXL3GroupedLinearAutograd(torch.autograd.Function):
             else:
                 svh_row = svh_f16.to(torch.float32).index_select(0, idx_e)
                 dy_s = dy_sorted.detach().float() * svh_row
-                dx_out = grouped_mm_dispatch(dy_s, w_suh_32.transpose(1, 2), offs).to(x_sorted.dtype)
+                dx_out = grouped_mm_dispatch(dy_s, w_suh_32.transpose(1, 2), offs).to(
+                    x_sorted.dtype
+                )
         return (dx_out, None, None, None, dsvh_out, None)
 
 
@@ -318,8 +333,12 @@ class EXL3GroupedProjection(nn.Module):
         n_dim = int(trellis_list[0].shape[1]) * 16 if is_packed else int(trellis_list[0].shape[1])
         use_ext = bool(is_packed and _HAS_RECONSTRUCT_HAD_BATCH and target_dev.type == "cuda")
 
-        svh_stack = torch.stack([s.detach().to(device=target_dev, dtype=torch.float32) for s in svh_list], dim=0)
-        suh_stack = torch.stack([s.detach().to(device=target_dev, dtype=torch.float16) for s in suh_list], dim=0)
+        svh_stack = torch.stack(
+            [s.detach().to(device=target_dev, dtype=torch.float32) for s in svh_list], dim=0
+        )
+        suh_stack = torch.stack(
+            [s.detach().to(device=target_dev, dtype=torch.float16) for s in suh_list], dim=0
+        )
         self.register_buffer("svh_base", svh_stack.clone(), persistent=False)
         self.svh_delta = nn.Parameter(torch.zeros_like(self.svh_base))
         self.register_buffer("suh_f16", suh_stack.contiguous(), persistent=False)
@@ -360,7 +379,9 @@ class EXL3GroupedProjection(nn.Module):
                     dtype=torch.int64,
                     device=target_dev,
                 )
-                ones_ptrs = torch.full((len(e_ids),), ones_ptr, dtype=torch.int64, device=target_dev)
+                ones_ptrs = torch.full(
+                    (len(e_ids),), ones_ptr, dtype=torch.int64, device=target_dev
+                )
                 is_id = len(buckets) == 1 and e_ids == list(range(num_experts))
                 groups.append(
                     _BitrateGroup(

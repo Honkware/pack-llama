@@ -135,11 +135,10 @@ def _read_logit_scaling_from_dir(ref_dir: Path) -> tuple[float, float]:
         return 1.0, 0.0
     if not isinstance(cfg_raw, dict):
         return 1.0, 0.0
-    sub = cfg_raw.get("text_config") if isinstance(cfg_raw.get("text_config"), dict) else {}
+    raw_sub = cfg_raw.get("text_config")
+    sub: dict[str, Any] = raw_sub if isinstance(raw_sub, dict) else {}
     out_mult = float(cfg_raw.get("output_multiplier", sub.get("output_multiplier", 1.0)))
-    softcap = float(
-        cfg_raw.get("final_logit_softcapping", sub.get("final_logit_softcapping", 0.0))
-    )
+    softcap = float(cfg_raw.get("final_logit_softcapping", sub.get("final_logit_softcapping", 0.0)))
     return out_mult, softcap
 
 
@@ -476,9 +475,7 @@ def _collect_streamed_teacher_pre_head(
     states = [ref_model.prepare_inputs(r, p) for r, p in zip(all_seqs, params_rows, strict=True)]
     lm_head_w: torch.Tensor | None = None
 
-    _emit = (
-        log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
-    )
+    _emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
     t0 = time.monotonic()
     total_layers = len(ref_steps)
     total_rows = len(all_seqs)
@@ -793,7 +790,9 @@ def _build_skeleton_from_quant_dir(
                     "AutoModel",
                 ):
                     cls_obj = getattr(_tf, cls_name, None)
-                    from_cfg = getattr(cls_obj, "from_config", None) if cls_obj is not None else None
+                    from_cfg = (
+                        getattr(cls_obj, "from_config", None) if cls_obj is not None else None
+                    )
                     if not callable(from_cfg):
                         continue
                     try:
@@ -1246,8 +1245,7 @@ def run_exl3_torch_polish(
             lm_head_w = t_ref.get_output_embeddings().weight.detach().to(dtype=load_dt).cpu()
             with torch.no_grad():
                 teacher_train = [
-                    _get_pre_head(t_ref, b).detach().to(torch.float16).cpu()
-                    for b in train_batches
+                    _get_pre_head(t_ref, b).detach().to(torch.float16).cpu() for b in train_batches
                 ]
                 teacher_val = [
                     _get_pre_head(t_ref, b).detach().to(torch.float16).cpu() for b in val_batches
@@ -1292,7 +1290,12 @@ def run_exl3_torch_polish(
     # Store only module name strings so replaced nn.Linear weights are freed immediately.
     mod_names = [n for n, _ in teacher.named_modules()]
     for name in mod_names:
-        if not name or "lm_head" in name or "embed_tokens" in name or _is_non_text_module_name(name):
+        if (
+            not name
+            or "lm_head" in name
+            or "embed_tokens" in name
+            or _is_non_text_module_name(name)
+        ):
             continue
         try:
             mod = teacher.get_submodule(name)
@@ -1525,7 +1528,9 @@ def run_exl3_torch_polish(
 
     originals = {k: p.detach().clone() for k, p, *_ in trainable}
 
-    def _eval_val_kld(*, return_loop_rate: bool = False) -> tuple[dict[str, float], float] | dict[str, float]:
+    def _eval_val_kld(
+        *, return_loop_rate: bool = False
+    ) -> tuple[dict[str, float], float] | dict[str, float]:
         kls: list[torch.Tensor] = []
         val_hiddens: list[torch.Tensor] = []
         with torch.no_grad(), TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
@@ -1694,6 +1699,7 @@ def run_exl3_torch_polish(
 
     def _next_micro_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float]:
         nonlocal batch_cursor
+        assert teacher_train is not None
         if mbs == 1:
             idx = train_order[batch_cursor % n_train]
             batch_cursor += 1
@@ -2032,6 +2038,7 @@ def run_exl3_torch_polish(
                     safe_base = torch.where(base_t.abs() > 1e-12, base_t, torch.ones_like(base_t))
                     p.copy_(torch.where(base_t.abs() > 1e-12, cand16.float() / safe_base - 1.0, p))
             snap_kld = _eval_val_kld()
+            assert isinstance(snap_kld, dict)
             ok_snap, _ = evaluate_polish_rollback(
                 after_kld, snap_kld, max_p99_regress=max_p99_regress
             )

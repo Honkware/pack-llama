@@ -161,11 +161,11 @@ def test_moe_meta_tensor_resolution_modulelist_and_3d() -> None:
     got_n, got_m, got_lay, got_dw, got_gw, got_uw = _extract_hf_moe_expert_tensors(off_ml)
     got_tk, got_tw = _compute_moe_routing(off_ml, x, got_n)  # type: ignore[misc]
     assert (got_n, got_m, got_lay) == (ref_n, ref_m, ref_lay)
-    for a, b in zip(got_dw, ref_dw):  # type: ignore[arg-type]
+    for a, b in zip(got_dw, ref_dw, strict=True):  # type: ignore[arg-type]
         assert not a.is_meta and torch.equal(a, b)
-    for a, b in zip(got_gw, ref_gw):  # type: ignore[arg-type]
+    for a, b in zip(got_gw, ref_gw, strict=True):  # type: ignore[arg-type]
         assert not a.is_meta and torch.equal(a, b)
-    for a, b in zip(got_uw, ref_uw):  # type: ignore[arg-type]
+    for a, b in zip(got_uw, ref_uw, strict=True):  # type: ignore[arg-type]
         assert not a.is_meta and torch.equal(a, b)
     assert torch.equal(got_tk, ref_tk)
     assert torch.allclose(got_tw, ref_tw, atol=1e-6)
@@ -333,7 +333,10 @@ def test_moe_meta_tensor_resolution_parent_layer_hook() -> None:
         off_model.layers[0].mlp, root_mod=off_model
     )
     got_tk, got_tw = _compute_moe_routing(
-        off_model.layers[0].mlp, x, got_n, root_mod=off_model  # type: ignore[misc]
+        off_model.layers[0].mlp,
+        x,
+        got_n,
+        root_mod=off_model,  # type: ignore[misc]
     )
     assert (got_n, got_m, got_lay) == (ref_n, ref_m, ref_lay)
     assert not got_dw.is_meta and torch.equal(got_dw, ref_dw)  # type: ignore[union-attr,arg-type]
@@ -396,10 +399,7 @@ class _DummyLayer(torch.nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         y = hidden_states + torch.tanh(self.proj(hidden_states))
-        if self.with_moe:
-            y = y + self.mlp(y)
-        else:
-            y = y + self.down_proj(torch.relu(y))
+        y = y + self.mlp(y) if self.with_moe else y + self.down_proj(torch.relu(y))
         return y
 
 
@@ -415,9 +415,7 @@ class _DummyLM(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.emb = torch.nn.Embedding(vocab, d_model)
-        self.layers = torch.nn.ModuleList(
-            [_DummyLayer(d_model, inter, n_exp, with_moe=with_moe)]
-        )
+        self.layers = torch.nn.ModuleList([_DummyLayer(d_model, inter, n_exp, with_moe=with_moe)])
         self.lm_head = torch.nn.Linear(d_model, vocab, bias=False)
         self.forward_calls = 0
 
@@ -457,9 +455,7 @@ def _make_fake_yh(model_factory, cal_rows: list[torch.Tensor]):
     )
 
 
-def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monkeypatch) -> None:
     import pack_llama.yaqa_fast as yf
 
     torch.manual_seed(101)
@@ -733,7 +729,9 @@ def test_collect_yaqa_partial_ckpt_mismatch_corrupt_and_no_resume(
     def _write_ckpt(path: Path, meta_overrides: dict, *, drop_moe: bool = False) -> None:
         payload = {
             "meta": {**base_meta, "completed_rows": 2, **meta_overrides},
-            "hout_packed": {k: torch.zeros((n * (n + 1) // 2,), dtype=torch.float32) for k, n in dims.items()},
+            "hout_packed": {
+                k: torch.zeros((n * (n + 1) // 2,), dtype=torch.float32) for k, n in dims.items()
+            },
             "hout_diag": {k: torch.zeros((n,), dtype=torch.float32) for k, n in dims.items()},
             "tok_counts": {k: 12 for k in dims},
         }

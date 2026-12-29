@@ -204,12 +204,8 @@ def test_quantized_target_dir_enforcement_and_bf16_dry_run_compat(tmp_path: Path
     assert require_quantized_target_dir(exl3_dir) == exl3_dir
 
     # BF16-only dry-run stays backward-compatible.
-    assert (
-        require_quantized_target_dir(None, allow_bf16_dry_run=True, dry_run=True) is None
-    )
-    assert (
-        require_quantized_target_dir(bf16_dir, allow_bf16_dry_run=True, dry_run=True) == bf16_dir
-    )
+    assert require_quantized_target_dir(None, allow_bf16_dry_run=True, dry_run=True) is None
+    assert require_quantized_target_dir(bf16_dir, allow_bf16_dry_run=True, dry_run=True) == bf16_dir
 
     with pytest.raises(ValueError, match="requires quantized target_quant_dir"):
         require_quantized_target_dir(None, context="unit_test")

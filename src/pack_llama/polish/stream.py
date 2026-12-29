@@ -517,18 +517,14 @@ def load_cal_token_weights(
             for i in range(n_take):
                 r_cap = col_cap
                 if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
-                    r_cap = (
-                        min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
-                    )
+                    r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
                 rows.append(_sanitize_weight_row(raw_w, r_cap))
         elif raw_w.ndim >= 2:
             n_take = min(limit_rows, int(raw_w.shape[0]))
             for i in range(n_take):
                 r_cap = col_cap
                 if lengths_list is not None and i < len(lengths_list) and lengths_list[i] >= 0:
-                    r_cap = (
-                        min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
-                    )
+                    r_cap = min(r_cap, lengths_list[i]) if r_cap is not None else lengths_list[i]
                 rows.append(_sanitize_weight_row(raw_w[i], r_cap))
         else:
             return None
@@ -905,7 +901,9 @@ class _WeightedChunkedSkewedFKLFn(torch.autograd.Function):
         if wt is None:
             wt = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
 
-        def _chunk_logits(h_mat: torch.Tensor, wc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        def _chunk_logits(
+            h_mat: torch.Tensor, wc: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
             z_raw = (h_mat @ wc.T) * out_mult
             if softcap > 0.0:
                 th = torch.tanh(z_raw / softcap)
@@ -1023,4 +1021,3 @@ def weighted_chunked_skewed_fkl(
         huber_delta,
         conf_gamma,
     )
-

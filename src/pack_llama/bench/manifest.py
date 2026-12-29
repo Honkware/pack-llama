@@ -129,7 +129,11 @@ def load_m_final_manifest(
 
         files_map = payload.get("files")
         if isinstance(files_map, dict) and files_map:
-            root = Path(base_dir).expanduser().resolve() if base_dir is not None else resolved_path.parent
+            root = (
+                Path(base_dir).expanduser().resolve()
+                if base_dir is not None
+                else resolved_path.parent
+            )
             for rel_name, expected_hex in files_map.items():
                 if not isinstance(expected_hex, str):
                     raise ValueError(f"Invalid SHA-256 entry for {rel_name!r} in {source_label}")

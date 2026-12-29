@@ -13,8 +13,8 @@ try:
 
     _HAS_TRITON = True
 except ImportError:
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
+    triton = None
+    tl = None
     _HAS_TRITON = False
 
 
@@ -120,7 +120,9 @@ if _HAS_TRITON:
     ) -> torch.Tensor:
         """Zero-sync grouped GEMM: a_2d [M, K] x b_3d [E, K, N] with cumulative int32 offs [E]."""
         if a_2d.ndim != 2 or b_3d.ndim != 3:
-            raise ValueError(f"Expected a_2d [M, K] and b_3d [E, K, N], got {a_2d.shape}, {b_3d.shape}")
+            raise ValueError(
+                f"Expected a_2d [M, K] and b_3d [E, K, N], got {a_2d.shape}, {b_3d.shape}"
+            )
         m_dim, k_dim = int(a_2d.shape[0]), int(a_2d.shape[1])
         e_dim, bk_dim, n_dim = int(b_3d.shape[0]), int(b_3d.shape[1]), int(b_3d.shape[2])
         if bk_dim != k_dim:
@@ -205,12 +207,12 @@ if _HAS_TRITON:
         while c0 < c_dim:
             offs_c = c0 + tl.arange(0, BLOCK_C)
             mask = offs_c < c_dim
-            ls = tl.load(ls_ptr + row * stride_ls_t + offs_c * stride_ls_c, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            lt = tl.load(lt_ptr + row * stride_lt_t + offs_c * stride_lt_c, mask=mask, other=0.0).to(
-                tl.float32
-            )
+            ls = tl.load(
+                ls_ptr + row * stride_ls_t + offs_c * stride_ls_c, mask=mask, other=0.0
+            ).to(tl.float32)
+            lt = tl.load(
+                lt_ptr + row * stride_lt_t + offs_c * stride_lt_c, mask=mask, other=0.0
+            ).to(tl.float32)
             log_q = ls - lse_s
             log_p = lt - lse_t
             q = tl.exp(log_q)

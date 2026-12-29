@@ -221,12 +221,7 @@ def _extract_record_text(row: dict[str, Any], text_field: str) -> str:
                 parts.append(item)
             elif isinstance(item, dict):
                 role = item.get("role") or item.get("from") or ""
-                content = (
-                    item.get("content")
-                    or item.get("value")
-                    or item.get("user")
-                    or ""
-                )
+                content = item.get("content") or item.get("value") or item.get("user") or ""
                 assistant = item.get("assistant") or ""
                 if role and content:
                     parts.append(f"{role}: {content}")
@@ -518,7 +513,9 @@ def _vlm_cache_dir_for_pool(cache_dir: Path, pool_name: str, max_samples: int) -
     return cache_dir / f"vlm_{pool_name}_n{int(max_samples)}"
 
 
-def _serialize_vlm_image_item(item: Any, pool_dir: Path, row_idx: int, img_idx: int) -> dict[str, Any]:
+def _serialize_vlm_image_item(
+    item: Any, pool_dir: Path, row_idx: int, img_idx: int
+) -> dict[str, Any]:
     if hasattr(item, "save") and hasattr(item, "size"):
         rel = f"img_{row_idx}_{img_idx}.png"
         item.save(pool_dir / rel, format="PNG")
@@ -557,8 +554,10 @@ def _read_cached_vlm_pool(pool_dir: Path) -> list[dict[str, Any]] | None:
         rec = json.loads(line)
         encoded_imgs = rec.get("images", [])
         decoded_imgs = [_deserialize_vlm_image_item(e, pool_dir) for e in encoded_imgs]
-        images_val: Any = decoded_imgs if rec.get("images_is_list", True) else (
-            decoded_imgs[0] if decoded_imgs else None
+        images_val: Any = (
+            decoded_imgs
+            if rec.get("images_is_list", True)
+            else (decoded_imgs[0] if decoded_imgs else None)
         )
         rows.append({"pool": rec["pool"], "images": images_val, "text": rec["text"]})
     return rows if rows else None
@@ -571,7 +570,11 @@ def _write_cached_vlm_pool(pool_dir: Path, rows: Sequence[dict[str, Any]]) -> No
         for row_idx, row in enumerate(rows):
             raw_imgs = row.get("images")
             is_list = isinstance(raw_imgs, list)
-            img_list = raw_imgs if is_list else ([raw_imgs] if raw_imgs is not None else [])
+            img_list: list[Any] = (
+                raw_imgs
+                if isinstance(raw_imgs, list)
+                else ([raw_imgs] if raw_imgs is not None else [])
+            )
             encoded = [
                 _serialize_vlm_image_item(img, pool_dir, row_idx, img_idx)
                 for img_idx, img in enumerate(img_list)

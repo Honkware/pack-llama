@@ -92,7 +92,9 @@ def test_summarize_logit_metrics_zero_and_stratified_diagnostics() -> None:
     z_fp[20:, 2] = 10.0
     z_q[20:, 2] = 10.0
 
-    diag = summarize_logit_metrics(z_fp, z_q, target_ids=torch.zeros(30, dtype=torch.long), n_boot=100)
+    diag = summarize_logit_metrics(
+        z_fp, z_q, target_ids=torch.zeros(30, dtype=torch.long), n_boot=100
+    )
     assert diag["low_entropy_frac"] == pytest.approx(20.0 / 30.0)
     assert diag["high_entropy_frac"] == pytest.approx(10.0 / 30.0)
     assert diag["high_margin_flip_rate"] == pytest.approx(0.5)
@@ -215,7 +217,9 @@ def test_verify_never_imports_bench_and_bench_internal_dag_is_acyclic() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
                 target = node.module.split(".")[0]
-                assert target in max_deps, f"bench/{name}.py forbidden intra-package import: {target}"
+                assert target in max_deps, (
+                    f"bench/{name}.py forbidden intra-package import: {target}"
+                )
 
 
 def test_zero_em_or_en_dashes_in_owned_files() -> None:

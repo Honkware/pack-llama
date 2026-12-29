@@ -652,12 +652,15 @@ def _cmd_cal_build(args: argparse.Namespace) -> int:
     if decontam_path is not None and decontam_path.is_file():
         decontam_ok, decontam_meta = verify_decontam_manifest(decontam_path)
         if not decontam_ok:
-            print(f"FAIL: invalid decontam manifest {decontam_path}: {decontam_meta}", file=sys.stderr)
+            print(
+                f"FAIL: invalid decontam manifest {decontam_path}: {decontam_meta}", file=sys.stderr
+            )
             return 2
     else:
-        _idx, decontam_meta = build_standard_decontam_index()
+        idx = build_standard_decontam_index()
+        decontam_meta = idx.summary()
         if decontam_path is not None:
-            write_decontam_manifest(decontam_path, decontam_meta)
+            write_decontam_manifest(decontam_path, idx)
 
     core_pools = load_core_cal_pools(
         pool_names=CORE_POOL_NAMES,
@@ -697,12 +700,12 @@ def _cmd_cal_build(args: argparse.Namespace) -> int:
         boundary_prompts, _ = load_overrefusal_prompts(split="cal", n=64, seed=2027)
         creative_prompts, _ = load_creative_prose_prompts(split="cal", n=24, seed=2027)
         rp_dialogues, _ = load_multiturn_rp_dialogues(split="cal", n=8, seed=2027)
-        spec_texts = list(boundary_prompts) + list(creative_prompts) + [
-            "\n".join(f"{m['role']}: {m['content']}" for m in conv) for conv in rp_dialogues
-        ]
-        spec_rows = [
-            tok.encode(t, add_special_tokens=False)[:max_seq] for t in spec_texts
-        ]
+        spec_texts = (
+            list(boundary_prompts)
+            + list(creative_prompts)
+            + ["\n".join(f"{m['role']}: {m['content']}" for m in conv) for conv in rp_dialogues]
+        )
+        spec_rows = [tok.encode(t, add_special_tokens=False)[:max_seq] for t in spec_texts]
         spec_rows = [r for r in spec_rows if len(r) >= 16]
         pool_rows["unbound_boundary"] = spec_rows
         token_weights_by_pool["unbound_boundary"] = build_boundary_token_weights(

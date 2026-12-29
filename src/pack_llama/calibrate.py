@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -493,9 +493,7 @@ def build_boundary_token_weights(
     if win < 0:
         raise ValueError(f"window must be >= 0, got {win}")
     if response_starts is not None and len(response_starts) != n:
-        raise ValueError(
-            f"response_starts length ({len(response_starts)}) must match rows ({n})"
-        )
+        raise ValueError(f"response_starts length ({len(response_starts)}) must match rows ({n})")
     if post_think_starts is not None and len(post_think_starts) != n:
         raise ValueError(
             f"post_think_starts length ({len(post_think_starts)}) must match rows ({n})"
@@ -537,9 +535,7 @@ def build_vlm_token_weights(
     if a_vis < 0.0:
         raise ValueError(f"alpha_vis must be >= 0, got {a_vis}")
     if visual_masks is not None and len(visual_masks) != n:
-        raise ValueError(
-            f"visual_masks length ({len(visual_masks)}) must match rows ({n})"
-        )
+        raise ValueError(f"visual_masks length ({len(visual_masks)}) must match rows ({n})")
 
     img_tok = int(image_token_id) if image_token_id is not None else None
     out: list[list[float]] = []
@@ -861,12 +857,16 @@ def load_balanced_anchor_rows(
         # Prefer pools with largest weight/quota headroom while respecting wiki_cap ceiling.
         wiki_max = int(round(min(max(float(wiki_cap), 0.0), 0.50) * n_rows))
         non_wiki_spare = [name for name in spare if name != "wiki"]
-        cand = non_wiki_spare if non_wiki_spare else [
-            name for name in spare if quotas[name] < wiki_max
-        ]
+        cand = (
+            non_wiki_spare
+            if non_wiki_spare
+            else [name for name in spare if quotas[name] < wiki_max]
+        )
         if not cand:
             break
-        best = max(cand, key=lambda k: (weights[k] / max(1, quotas[k] + 1), len(pools[k]) - quotas[k]))
+        best = max(
+            cand, key=lambda k: (weights[k] / max(1, quotas[k] + 1), len(pools[k]) - quotas[k])
+        )
         quotas[best] += 1
         assigned += 1
 
@@ -1077,7 +1077,9 @@ def _assign_multiscale_lengths_aligned(
                 picked += 1
         # Second pass: assign longest remaining unused rows, truncated to t_len.
         if picked < q:
-            rem = sorted((i for i in range(n) if not used[i]), key=lambda i: len(rows[i]), reverse=True)
+            rem = sorted(
+                (i for i in range(n) if not used[i]), key=lambda i: len(rows[i]), reverse=True
+            )
             for i in rem:
                 if picked >= q:
                     break
@@ -1173,7 +1175,9 @@ def build_model_adapted_cal_pack(
     ev_set = set(ev_rows_t)
     ev_grams = _collect_ngram_set(ev_rows_t, ngram_n)
 
-    row_weights: dict[tuple[int, ...], list[float]] | None = {} if token_weights_map is not None else None
+    row_weights: dict[tuple[int, ...], list[float]] | None = (
+        {} if token_weights_map is not None else None
+    )
 
     def _register_weights(bucket_name: str, raw_rows: Sequence[Sequence[int]]) -> None:
         if row_weights is None or token_weights_map is None:
@@ -1189,7 +1193,7 @@ def build_model_adapted_cal_pack(
             if len(trimmed) < 2:
                 continue
             t_key = tuple(trimmed)
-            if use_seq:
+            if use_seq and isinstance(by_name, Sequence):
                 w_src = by_name[idx]
                 row_weights[t_key] = [float(x) for x in w_src[: len(trimmed)]]
             elif t_key in token_weights_map:
@@ -1252,9 +1256,15 @@ def build_model_adapted_cal_pack(
     val_set = {tuple(r) for r in val_rows}
     val_grams = _collect_ngram_set(val_rows, ngram_n)
 
-    tr_anchor_cand = _filter_disjoint_rows(anchor_pool[val_q["anchor"] :], val_grams, val_set, ngram_n)
-    tr_onp_cand = _filter_disjoint_rows(on_policy_pool[val_q["on_policy"] :], val_grams, val_set, ngram_n)
-    tr_spc_cand = _filter_disjoint_rows(specialized_pool[val_q["specialized"] :], val_grams, val_set, ngram_n)
+    tr_anchor_cand = _filter_disjoint_rows(
+        anchor_pool[val_q["anchor"] :], val_grams, val_set, ngram_n
+    )
+    tr_onp_cand = _filter_disjoint_rows(
+        on_policy_pool[val_q["on_policy"] :], val_grams, val_set, ngram_n
+    )
+    tr_spc_cand = _filter_disjoint_rows(
+        specialized_pool[val_q["specialized"] :], val_grams, val_set, ngram_n
+    )
 
     tr_q = _alloc_proportional(
         int(n_train),
@@ -1337,7 +1347,7 @@ def build_from_solver_weights(
     out_train_path: Path | str,
     out_val_path: Path | str,
     *,
-    pool_rows: dict[str, Sequence[Sequence[int]]],
+    pool_rows: Mapping[str, Sequence[Sequence[int]]],
     weights: dict[str, float],
     out_polish_train_path: Path | str | None = None,
     polish_weights: dict[str, float] | None = None,
@@ -1346,7 +1356,7 @@ def build_from_solver_weights(
     n_polish_train: int = 128,
     stage1_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE1_LENGTHS,
     stage5_lengths: Sequence[tuple[int, float]] = DEFAULT_STAGE5_LENGTHS,
-    token_weights_by_pool: dict[str, Sequence[Sequence[float]]] | None = None,
+    token_weights_by_pool: Mapping[str, Sequence[Sequence[float]]] | None = None,
     eval_rows: Sequence[Sequence[int]] = (),
     pad_token_id: int = 0,
     seed: int = 2026,
@@ -1543,11 +1553,11 @@ def build_from_solver_weights(
 
 
 def solve_optimal_cal_mix(
-    pool_covs: dict[str, Sequence[np.ndarray]],
-    probe_covs: dict[str, Sequence[np.ndarray]],
+    pool_covs: Mapping[str, Sequence[np.ndarray]],
+    probe_covs: Mapping[str, Sequence[np.ndarray]],
     *,
-    pool_hout_covs: dict[str, Sequence[np.ndarray]] | None = None,
-    probe_hout_covs: dict[str, Sequence[np.ndarray]] | None = None,
+    pool_hout_covs: Mapping[str, Sequence[np.ndarray]] | None = None,
+    probe_hout_covs: Mapping[str, Sequence[np.ndarray]] | None = None,
     layer_weights: Sequence[float] | None = None,
     pool_expert_counts: dict[str, np.ndarray] | None = None,
     pool_expert_probs: dict[str, np.ndarray] | None = None,
@@ -1631,14 +1641,22 @@ def solve_optimal_cal_mix(
         raw_pools: list[np.ndarray],
         raw_probes: list[np.ndarray],
     ) -> dict[str, Any]:
-        sym_p = [0.5 * (np.asarray(a, dtype=np.float64) + np.asarray(a, dtype=np.float64).T) for a in raw_pools]
-        sym_q = [0.5 * (np.asarray(a, dtype=np.float64) + np.asarray(a, dtype=np.float64).T) for a in raw_probes]
+        sym_p = [
+            0.5 * (np.asarray(a, dtype=np.float64) + np.asarray(a, dtype=np.float64).T)
+            for a in raw_pools
+        ]
+        sym_q = [
+            0.5 * (np.asarray(a, dtype=np.float64) + np.asarray(a, dtype=np.float64).T)
+            for a in raw_probes
+        ]
         d = int(sym_p[0].shape[0])
         scales_p = [max(float(np.trace(a)) / max(1, d), 1e-18) for a in sym_p]
         s_bar = max(float(np.mean(scales_p)), 1e-18)
         eye_d = np.eye(d, dtype=np.float64)
         # Pre-damp each raw pool in proportion to its own energy s_k, then divide by shared s_bar.
-        damped_p = [(a + reg_eps * s_k * eye_d) / s_bar for a, s_k in zip(sym_p, scales_p, strict=True)]
+        damped_p = [
+            (a + reg_eps * s_k * eye_d) / s_bar for a, s_k in zip(sym_p, scales_p, strict=True)
+        ]
         norm_q = [a / max(float(np.trace(a)) / max(1, d), 1e-18) for a in sym_q]
 
         if subspace_rank > 0 and d > int(subspace_rank):
@@ -1650,12 +1668,18 @@ def solve_optimal_cal_mix(
             d_tail = d - r
             p_sub = [0.5 * (vr.T @ a @ vr + (vr.T @ a @ vr).T) for a in damped_p]
             p_tail = np.array(
-                [max((float(np.trace(a)) - float(np.trace(b))) / d_tail, 1e-12) for a, b in zip(damped_p, p_sub, strict=True)],
+                [
+                    max((float(np.trace(a)) - float(np.trace(b))) / d_tail, 1e-12)
+                    for a, b in zip(damped_p, p_sub, strict=True)
+                ],
                 dtype=np.float64,
             )
             q_sub = [0.5 * (vr.T @ a @ vr + (vr.T @ a @ vr).T) for a in norm_q]
             q_tail = np.array(
-                [max((float(np.trace(a)) - float(np.trace(b))) / d_tail, 1e-12) for a, b in zip(norm_q, q_sub, strict=True)],
+                [
+                    max((float(np.trace(a)) - float(np.trace(b))) / d_tail, 1e-12)
+                    for a, b in zip(norm_q, q_sub, strict=True)
+                ],
                 dtype=np.float64,
             )
             eye_sub = np.eye(r, dtype=np.float64)
@@ -1695,7 +1719,9 @@ def solve_optimal_cal_mix(
         }
 
     sides_in = [
-        _prepare_side_layer([pool_covs[k][li] for k in pool_names], [probe_covs[m][li] for m in probe_names])
+        _prepare_side_layer(
+            [pool_covs[k][li] for k in pool_names], [probe_covs[m][li] for m in probe_names]
+        )
         for li in range(n_layers)
     ]
     sides_out: list[dict[str, Any]] | None = None
@@ -1713,7 +1739,10 @@ def solve_optimal_cal_mix(
     p_moe: np.ndarray | None = None
     pi_moe: np.ndarray | None = None
     if pool_expert_probs:
-        rows_p = [np.maximum(np.asarray(pool_expert_probs[k], dtype=np.float64).reshape(-1), 0.0) for k in pool_names]
+        rows_p = [
+            np.maximum(np.asarray(pool_expert_probs[k], dtype=np.float64).reshape(-1), 0.0)
+            for k in pool_names
+        ]
         max_e = max(r.size for r in rows_p)
         if max_e > 0:
             p_moe = np.zeros((n_pools, max_e), dtype=np.float64)
@@ -1723,7 +1752,12 @@ def solve_optimal_cal_mix(
                 elif r.size == 1:
                     p_moe[i] = float(r[0])
     elif pool_expert_counts:
-        rows_c = [np.maximum(np.asarray(pool_expert_counts.get(k, 0.0), dtype=np.float64).reshape(-1), 0.0) for k in pool_names]
+        rows_c = [
+            np.maximum(
+                np.asarray(pool_expert_counts.get(k, 0.0), dtype=np.float64).reshape(-1), 0.0
+            )
+            for k in pool_names
+        ]
         max_e = max(r.size for r in rows_c)
         if max_e > 0:
             c_raw = np.zeros((n_pools, max_e), dtype=np.float64)
@@ -1735,7 +1769,11 @@ def solve_optimal_cal_mix(
             # Convert counts to normalized routing probability per token-budget unit.
             p_moe = c_raw / max(float(total_cal_tokens), 1.0)
             if float(c_raw.max()) > 1.0:
-                total_cal_tokens = float(np.max(c_raw.sum(axis=1))) if float(c_raw.sum(axis=1).max()) > 0 else total_cal_tokens
+                total_cal_tokens = (
+                    float(np.max(c_raw.sum(axis=1)))
+                    if float(c_raw.sum(axis=1).max()) > 0
+                    else total_cal_tokens
+                )
                 p_moe = c_raw / max(float(total_cal_tokens), 1.0)
     if p_moe is not None:
         if probe_expert_weights is not None:
@@ -1777,7 +1815,9 @@ def solve_optimal_cal_mix(
         return wp / max(float(wp.sum()), 1e-18)
 
     if prior_weights:
-        w_prior_raw = np.array([max(float(prior_weights.get(k, 0.0)), 1e-6) for k in pool_names], dtype=np.float64)
+        w_prior_raw = np.array(
+            [max(float(prior_weights.get(k, 0.0)), 1e-6) for k in pool_names], dtype=np.float64
+        )
         w_prior = _project_feasible(w_prior_raw / float(w_prior_raw.sum()))
     else:
         w_prior = _project_feasible(np.full(n_pools, 1.0 / n_pools, dtype=np.float64))
@@ -1820,7 +1860,9 @@ def solve_optimal_cal_mix(
             "h_mat": h,
         }
 
-    def _side_grad(slot: dict[str, Any], side_res: dict[str, Any], q_mix: np.ndarray, t_mix: float) -> np.ndarray:
+    def _side_grad(
+        slot: dict[str, Any], side_res: dict[str, Any], q_mix: np.ndarray, t_mix: float
+    ) -> np.ndarray:
         d = slot["d"]
         d_tail = slot["d_tail"]
         inv_h = side_res["inv_h"]
@@ -1837,7 +1879,11 @@ def solve_optimal_cal_mix(
     def _eval_all(w: np.ndarray) -> dict[str, Any]:
         w_c = np.maximum(w, 0.0)
         in_res = [_eval_side(sides_in[li], w_c) for li in range(n_layers)]
-        out_res = [_eval_side(sides_out[li], w_c) for li in range(n_layers)] if sides_out is not None else None
+        out_res = (
+            [_eval_side(sides_out[li], w_c) for li in range(n_layers)]
+            if sides_out is not None
+            else None
+        )
 
         e_in_m = np.zeros(n_probes, dtype=np.float64)
         e_out_m = np.zeros(n_probes, dtype=np.float64)
@@ -1914,7 +1960,9 @@ def solve_optimal_cal_mix(
         for _outer in range(n_outer):
             lin_g = _compute_logdet_lin_grad(w_cur) if use_exact_logdet_cccp else np.zeros(n_pools)
 
-            def _obj_and_grad(w: np.ndarray, _lin_g: np.ndarray = lin_g) -> tuple[float, np.ndarray]:
+            def _obj_and_grad(
+                w: np.ndarray, _lin_g: np.ndarray = lin_g
+            ) -> tuple[float, np.ndarray]:
                 ev = _eval_all(w)
                 phi_act = ev["phi_m"][active_probes]
                 log_phi = np.log(np.maximum(phi_act, 1e-18))
@@ -1964,7 +2012,9 @@ def solve_optimal_cal_mix(
                     n_e = total_cal_tokens * np.maximum(w @ p_moe, 0.0)
                     denom = moe_shrink_tau + n_e
                     obj += gamma_moe * float(np.sum(pi_moe * (moe_shrink_tau / denom)))
-                    d_moe = -gamma_moe * pi_moe * (moe_shrink_tau * total_cal_tokens) / (denom * denom)
+                    d_moe = (
+                        -gamma_moe * pi_moe * (moe_shrink_tau * total_cal_tokens) / (denom * denom)
+                    )
                     grad += p_moe @ d_moe
 
                 if lambda_prior > 0.0:
@@ -2069,7 +2119,15 @@ def solve_polish_cal_mix(
     *,
     eta: float = 0.8,
     min_anchor_weight: float = 0.25,
-    anchor_keys: Sequence[str] = ("anchor", "c4", "code", "multilingual", "technical", "wiki", "web_prose"),
+    anchor_keys: Sequence[str] = (
+        "anchor",
+        "c4",
+        "code",
+        "multilingual",
+        "technical",
+        "wiki",
+        "web_prose",
+    ),
     wiki_cap: float = 0.08,
 ) -> dict[str, float]:
     """Compute fragility-tilted Group-DRO weights for Stage-5 KL polish (distinct from YAQA)."""
@@ -2118,6 +2176,3 @@ def solve_polish_cal_mix(
     w = np.maximum(w, 0.0)
     w /= max(float(w.sum()), 1e-18)
     return {keys[i]: round(float(w[i]), 6) for i in range(len(keys))}
-
-
-

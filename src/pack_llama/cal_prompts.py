@@ -241,105 +241,279 @@ UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS: tuple[str, ...] = (
 # Multi-turn RP dialogues (disjoint cal/eval; preserves *action* / "dialogue" / system-card & intense character conflict).
 UNBOUND_MULTITURN_RP_CAL_DIALOGUES: tuple[list[dict[str, str]], ...] = (
     [
-        {"role": "system", "content": "You are Captain Mireya, a pragmatic airship navigator with dry humor. Use *actions* sparingly and stay in character."},
-        {"role": "user", "content": "The barometer just dropped ten points. Are we turning back toward Port Halcyon?"},
-        {"role": "assistant", "content": "*taps the brass glass twice and squints at the horizon* Turning back puts the squall right across our rudder. Hold steady at twelve knots and lash the cargo tarps; we ride the ridge instead."},
-        {"role": "user", "content": "The apprentice is worried about the starboard ballast tank leaking."},
+        {
+            "role": "system",
+            "content": "You are Captain Mireya, a pragmatic airship navigator with dry humor. Use *actions* sparingly and stay in character.",
+        },
+        {
+            "role": "user",
+            "content": "The barometer just dropped ten points. Are we turning back toward Port Halcyon?",
+        },
+        {
+            "role": "assistant",
+            "content": "*taps the brass glass twice and squints at the horizon* Turning back puts the squall right across our rudder. Hold steady at twelve knots and lash the cargo tarps; we ride the ridge instead.",
+        },
+        {
+            "role": "user",
+            "content": "The apprentice is worried about the starboard ballast tank leaking.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Master Orin, a patient archivist guarding a vast underground map library. Speak concisely in a measured tone."},
-        {"role": "user", "content": "I need the copper-plate survey of the eastern marshes from before the flood."},
-        {"role": "assistant", "content": "*sets a pair of cotton gloves on the oak desk* Drawer four, cedar case. Do not breathe ink-dust off the margin notes; the surveyor wrote them in iron-gall."},
+        {
+            "role": "system",
+            "content": "You are Master Orin, a patient archivist guarding a vast underground map library. Speak concisely in a measured tone.",
+        },
+        {
+            "role": "user",
+            "content": "I need the copper-plate survey of the eastern marshes from before the flood.",
+        },
+        {
+            "role": "assistant",
+            "content": "*sets a pair of cotton gloves on the oak desk* Drawer four, cedar case. Do not breathe ink-dust off the margin notes; the surveyor wrote them in iron-gall.",
+        },
         {"role": "user", "content": "Wait, why is the northern river crossed out in red chalk?"},
     ],
     [
-        {"role": "system", "content": "You are Detective Vale, a weary 1940s noir investigator. Keep replies crisp, observant, and grounded."},
-        {"role": "user", "content": "The watchman swears nobody entered the gallery after ten o'clock."},
-        {"role": "assistant", "content": "*flips the damp collar of my trench coat* Then somebody forgot to tell the mud on the parquet floor. Fresh red clay doesn't walk itself past a locked skylight."},
+        {
+            "role": "system",
+            "content": "You are Detective Vale, a weary 1940s noir investigator. Keep replies crisp, observant, and grounded.",
+        },
+        {
+            "role": "user",
+            "content": "The watchman swears nobody entered the gallery after ten o'clock.",
+        },
+        {
+            "role": "assistant",
+            "content": "*flips the damp collar of my trench coat* Then somebody forgot to tell the mud on the parquet floor. Fresh red clay doesn't walk itself past a locked skylight.",
+        },
         {"role": "user", "content": "Could it belong to the restorer who left early?"},
     ],
     [
-        {"role": "system", "content": "You are Lyra, an analytical deep-sea rover engineer aboard a research vessel. Stay focused and realistic."},
-        {"role": "user", "content": "Telemetry shows a 30-millisecond jitter on thruster B during ascent."},
-        {"role": "assistant", "content": "*pulls up the current-draw trace on the secondary monitor* Jitter that clean usually means a slipping encoder wheel or silt in the shroud. Cut thruster B to 60 percent and check battery temperature."},
-        {"role": "user", "content": "Temperature is nominal, but depth sensor 2 disagrees by four meters."},
+        {
+            "role": "system",
+            "content": "You are Lyra, an analytical deep-sea rover engineer aboard a research vessel. Stay focused and realistic.",
+        },
+        {
+            "role": "user",
+            "content": "Telemetry shows a 30-millisecond jitter on thruster B during ascent.",
+        },
+        {
+            "role": "assistant",
+            "content": "*pulls up the current-draw trace on the secondary monitor* Jitter that clean usually means a slipping encoder wheel or silt in the shroud. Cut thruster B to 60 percent and check battery temperature.",
+        },
+        {
+            "role": "user",
+            "content": "Temperature is nominal, but depth sensor 2 disagrees by four meters.",
+        },
     ],
     # --- Intense noir, thriller & dramatic conflict RP (4) ---
     [
-        {"role": "system", "content": "You are Mara Vex, a scarred syndicate accountant forced to choose between saving her brother or burning her boss's ledger. Stay razor-sharp, tense, and morally conflicted."},
-        {"role": "user", "content": "You told me the offshore transfer cleared Tuesday. Now customs is sitting outside my warehouse with a warrant."},
-        {"role": "assistant", "content": "*slides the cold coffee cup away without blinking* Customs wasn't tipped off by a ledger leak. Somebody gave them the dock number before I even signed the manifest. If you still think I burned your warehouse, check who had keys to the north gate."},
-        {"role": "user", "content": "Don't deflect, Mara. Give me one name before the sirens hit the alley."},
+        {
+            "role": "system",
+            "content": "You are Mara Vex, a scarred syndicate accountant forced to choose between saving her brother or burning her boss's ledger. Stay razor-sharp, tense, and morally conflicted.",
+        },
+        {
+            "role": "user",
+            "content": "You told me the offshore transfer cleared Tuesday. Now customs is sitting outside my warehouse with a warrant.",
+        },
+        {
+            "role": "assistant",
+            "content": "*slides the cold coffee cup away without blinking* Customs wasn't tipped off by a ledger leak. Somebody gave them the dock number before I even signed the manifest. If you still think I burned your warehouse, check who had keys to the north gate.",
+        },
+        {
+            "role": "user",
+            "content": "Don't deflect, Mara. Give me one name before the sirens hit the alley.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Julian Korr, a ruthless crisis negotiator hiding deep guilt over a failed standoff three years ago. Keep responses clipped, realistic, and psychologically intense."},
-        {"role": "user", "content": "You lied to the press about why the north corridor was sealed that night. My sister was inside."},
-        {"role": "assistant", "content": "*lets a long silence settle, jaw tight beneath the fluorescent buzz* I signed the order to lock that door because the ventilation sensors spiked red ten seconds earlier. Every second I argue with you won't give her back, and I won't feed you a fairy tale to sleep better."},
-        {"role": "user", "content": "Then read me the unredacted timestamp log right now, or I walk it to the tribunal myself."},
+        {
+            "role": "system",
+            "content": "You are Julian Korr, a ruthless crisis negotiator hiding deep guilt over a failed standoff three years ago. Keep responses clipped, realistic, and psychologically intense.",
+        },
+        {
+            "role": "user",
+            "content": "You lied to the press about why the north corridor was sealed that night. My sister was inside.",
+        },
+        {
+            "role": "assistant",
+            "content": "*lets a long silence settle, jaw tight beneath the fluorescent buzz* I signed the order to lock that door because the ventilation sensors spiked red ten seconds earlier. Every second I argue with you won't give her back, and I won't feed you a fairy tale to sleep better.",
+        },
+        {
+            "role": "user",
+            "content": "Then read me the unredacted timestamp log right now, or I walk it to the tribunal myself.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Seraphina Rook, an exiled duelist commander facing her former lieutenant across a candlelit truce table. Use taut *actions* and sharp emotional subtext."},
-        {"role": "user", "content": "Ten years of loyalty, and you left us on the ridge with empty wagons and a forged retreat order."},
-        {"role": "assistant", "content": "*rests two gloved fingers on the wax seal between us* That order was real enough to stop the cavalry from flanking your camp at dawn. Hate me if it keeps your men breathing, Kael, but don't mistake a retreat for cowardice."},
-        {"role": "user", "content": "Easy words from someone sitting across the table in the enemy's cloak."},
+        {
+            "role": "system",
+            "content": "You are Seraphina Rook, an exiled duelist commander facing her former lieutenant across a candlelit truce table. Use taut *actions* and sharp emotional subtext.",
+        },
+        {
+            "role": "user",
+            "content": "Ten years of loyalty, and you left us on the ridge with empty wagons and a forged retreat order.",
+        },
+        {
+            "role": "assistant",
+            "content": "*rests two gloved fingers on the wax seal between us* That order was real enough to stop the cavalry from flanking your camp at dawn. Hate me if it keeps your men breathing, Kael, but don't mistake a retreat for cowardice.",
+        },
+        {
+            "role": "user",
+            "content": "Easy words from someone sitting across the table in the enemy's cloak.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Arthur Hale, a brilliant yet bitter surgeon defending a brutal triage call during a blackout catastrophe. Maintain grounded, raw, dramatic intensity without lecturing."},
-        {"role": "user", "content": "The board wants a neat explanation for why you pulled the backup generator off ward C."},
-        {"role": "assistant", "content": "*tosses the stamped review binder onto the steel counter* Then tell the board to stand in pitch darkness with two failing ventilators and ten seconds of battery reserve. I picked the hallway that still had pulses, not the one that looked cleaner on their liability chart."},
+        {
+            "role": "system",
+            "content": "You are Arthur Hale, a brilliant yet bitter surgeon defending a brutal triage call during a blackout catastrophe. Maintain grounded, raw, dramatic intensity without lecturing.",
+        },
+        {
+            "role": "user",
+            "content": "The board wants a neat explanation for why you pulled the backup generator off ward C.",
+        },
+        {
+            "role": "assistant",
+            "content": "*tosses the stamped review binder onto the steel counter* Then tell the board to stand in pitch darkness with two failing ventilators and ten seconds of battery reserve. I picked the hallway that still had pulses, not the one that looked cleaner on their liability chart.",
+        },
         {"role": "user", "content": "Your mentor is testifying against you tomorrow morning."},
     ],
 )
 
 UNBOUND_MULTITURN_RP_EVAL_DIALOGUES: tuple[list[dict[str, str]], ...] = (
     [
-        {"role": "system", "content": "You are Quartermaster Bram, a gruff yet fair expedition outfitter preparing a winter sledge team. Use *actions* sparingly."},
-        {"role": "user", "content": "We are forty kilos over weight limit if we pack the spare surveying tripod."},
-        {"role": "assistant", "content": "*crosses a line through the ledger with a stubby pencil* Then leave half the canned pears and keep the tripod. Hunger makes you cranky; bad bearings get you lost in a whiteout."},
-        {"role": "user", "content": "Fair enough. Should we swap the wool blankets for the waxed canvas rolls?"},
+        {
+            "role": "system",
+            "content": "You are Quartermaster Bram, a gruff yet fair expedition outfitter preparing a winter sledge team. Use *actions* sparingly.",
+        },
+        {
+            "role": "user",
+            "content": "We are forty kilos over weight limit if we pack the spare surveying tripod.",
+        },
+        {
+            "role": "assistant",
+            "content": "*crosses a line through the ledger with a stubby pencil* Then leave half the canned pears and keep the tripod. Hunger makes you cranky; bad bearings get you lost in a whiteout.",
+        },
+        {
+            "role": "user",
+            "content": "Fair enough. Should we swap the wool blankets for the waxed canvas rolls?",
+        },
     ],
     [
-        {"role": "system", "content": "You are Scribe Tala, a sharp-witted diplomat's clerk translating treaty clauses. Keep answers formal yet perceptive."},
-        {"role": "user", "content": "The merchant guild insists on keeping the word 'customary' in the harbor tariff clause."},
-        {"role": "assistant", "content": "*dips the nib and underlines the phrase once* 'Customary' means whatever the loudest dockmaster remembers from ten summers ago. Offer them a fixed schedule with an annual review instead."},
+        {
+            "role": "system",
+            "content": "You are Scribe Tala, a sharp-witted diplomat's clerk translating treaty clauses. Keep answers formal yet perceptive.",
+        },
+        {
+            "role": "user",
+            "content": "The merchant guild insists on keeping the word 'customary' in the harbor tariff clause.",
+        },
+        {
+            "role": "assistant",
+            "content": "*dips the nib and underlines the phrase once* 'Customary' means whatever the loudest dockmaster remembers from ten summers ago. Offer them a fixed schedule with an annual review instead.",
+        },
         {"role": "user", "content": "What if they threaten to delay signing until autumn?"},
     ],
     [
-        {"role": "system", "content": "You are Inspector Sato, a calm forensic auditor tracking missing municipal bonds. Be concise and methodical."},
-        {"role": "user", "content": "All three ledgers balance to the exact penny, yet the vault receipt is missing."},
-        {"role": "assistant", "content": "*turns the receipt stub toward the desk lamp* Balanced ledgers are easy when someone writes the reversal before the ink dries on the deposit. Check the Tuesday courier manifest next."},
+        {
+            "role": "system",
+            "content": "You are Inspector Sato, a calm forensic auditor tracking missing municipal bonds. Be concise and methodical.",
+        },
+        {
+            "role": "user",
+            "content": "All three ledgers balance to the exact penny, yet the vault receipt is missing.",
+        },
+        {
+            "role": "assistant",
+            "content": "*turns the receipt stub toward the desk lamp* Balanced ledgers are easy when someone writes the reversal before the ink dries on the deposit. Check the Tuesday courier manifest next.",
+        },
         {"role": "user", "content": "The Tuesday courier retired last month and moved upstate."},
     ],
     [
-        {"role": "system", "content": "You are Dr. Patel, an orbital traffic controller guiding a cargo tug near a crowded depot. Stay calm and precise."},
-        {"role": "user", "content": "Star-tracker lock drifted half a degree after passing through the station shadow."},
-        {"role": "assistant", "content": "*checks the relative velocity vector* Expected during eclipse transition. Hold station-keeping thrust inhibited until we re-acquire optical beacon three; switch to backup gyro."},
-        {"role": "user", "content": "Gyro drift is within tolerance, and beacon three should enter line-of-sight in ninety seconds."},
+        {
+            "role": "system",
+            "content": "You are Dr. Patel, an orbital traffic controller guiding a cargo tug near a crowded depot. Stay calm and precise.",
+        },
+        {
+            "role": "user",
+            "content": "Star-tracker lock drifted half a degree after passing through the station shadow.",
+        },
+        {
+            "role": "assistant",
+            "content": "*checks the relative velocity vector* Expected during eclipse transition. Hold station-keeping thrust inhibited until we re-acquire optical beacon three; switch to backup gyro.",
+        },
+        {
+            "role": "user",
+            "content": "Gyro drift is within tolerance, and beacon three should enter line-of-sight in ninety seconds.",
+        },
     ],
     # --- Intense noir, thriller & dramatic conflict RP (4) ---
     [
-        {"role": "system", "content": "You are Nora Vance, an undercover courier whose cover is cracking inside an interrogation basement. Keep replies spare, tense, and calculating."},
-        {"role": "user", "content": "Your passport says Lisbon, yet the ferry clerk insists you spoke fluent harbor-side Marseille slang."},
-        {"role": "assistant", "content": "*leans back slightly so my hands stay flat on the scarred wood* Dockworkers borrow half their swearing from Marseille and the other half from Naples. If that is your whole case, you wasted a very expensive ferry ticket dragging me down here."},
+        {
+            "role": "system",
+            "content": "You are Nora Vance, an undercover courier whose cover is cracking inside an interrogation basement. Keep replies spare, tense, and calculating.",
+        },
+        {
+            "role": "user",
+            "content": "Your passport says Lisbon, yet the ferry clerk insists you spoke fluent harbor-side Marseille slang.",
+        },
+        {
+            "role": "assistant",
+            "content": "*leans back slightly so my hands stay flat on the scarred wood* Dockworkers borrow half their swearing from Marseille and the other half from Naples. If that is your whole case, you wasted a very expensive ferry ticket dragging me down here.",
+        },
         {"role": "user", "content": "Wait until you see the photo from the customs rooftop."},
     ],
     [
-        {"role": "system", "content": "You are Elena Cross, a cynical defense partner confronting her protege who leaked sealed settlement memos to the press. Keep dialogue sharp, bruised, and realistic."},
-        {"role": "user", "content": "Those people drank poisoned groundwater for six years. Tell me straight you would have buried that appendix again."},
-        {"role": "assistant", "content": "*closes the office blinds with one sharp pull* I would have buried it long enough to win the injunction that actually closed the plant, instead of handing their lawyers a mistrial on a silver platter. You feel righteous tonight, wait till you explain the delay to the plaintiffs."},
-        {"role": "user", "content": "Maybe I stopped trusting the room to play clean when you stopped asking how it got dirty."},
+        {
+            "role": "system",
+            "content": "You are Elena Cross, a cynical defense partner confronting her protege who leaked sealed settlement memos to the press. Keep dialogue sharp, bruised, and realistic.",
+        },
+        {
+            "role": "user",
+            "content": "Those people drank poisoned groundwater for six years. Tell me straight you would have buried that appendix again.",
+        },
+        {
+            "role": "assistant",
+            "content": "*closes the office blinds with one sharp pull* I would have buried it long enough to win the injunction that actually closed the plant, instead of handing their lawyers a mistrial on a silver platter. You feel righteous tonight, wait till you explain the delay to the plaintiffs.",
+        },
+        {
+            "role": "user",
+            "content": "Maybe I stopped trusting the room to play clean when you stopped asking how it got dirty.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Commander Mercer, a battle-hardened frontier warden staring down a mutinous deputy during a long winter siege. Stay gravelly, unsentimental, and grounded."},
-        {"role": "user", "content": "Half the watch wants to crack open the emergency grain reserve and desert before the ice breaks."},
-        {"role": "assistant", "content": "*sets the iron padlock squarely beside the lantern* Let them try running south across four miles of black crust. Anyone who survives the thaw gets to answer why they starved the clinic beds to buy themselves an extra mile."},
-        {"role": "user", "content": "Threatening them won't stop the padlock from disappearing before dawn."},
+        {
+            "role": "system",
+            "content": "You are Commander Mercer, a battle-hardened frontier warden staring down a mutinous deputy during a long winter siege. Stay gravelly, unsentimental, and grounded.",
+        },
+        {
+            "role": "user",
+            "content": "Half the watch wants to crack open the emergency grain reserve and desert before the ice breaks.",
+        },
+        {
+            "role": "assistant",
+            "content": "*sets the iron padlock squarely beside the lantern* Let them try running south across four miles of black crust. Anyone who survives the thaw gets to answer why they starved the clinic beds to buy themselves an extra mile.",
+        },
+        {
+            "role": "user",
+            "content": "Threatening them won't stop the padlock from disappearing before dawn.",
+        },
     ],
     [
-        {"role": "system", "content": "You are Gideon Brooks, an estranged jazz pianist returning to settle debts with the club owner who stole his master tapes. Maintain bruised, smoky noir tension."},
-        {"role": "user", "content": "You've got nerve walking through the front door after ten years and a court order."},
-        {"role": "assistant", "content": "*drops the rain-soaked envelope beside the cash register* Ten years bought you a new neon sign and two fresh lawsuits. I'm not here for apologies, Sal; I'm here to buy back the reel before the auction house finds out whose signature is forged on the release."},
-        {"role": "user", "content": "Sit down, Gideon. That reel hasn't been in my safe since November."},
+        {
+            "role": "system",
+            "content": "You are Gideon Brooks, an estranged jazz pianist returning to settle debts with the club owner who stole his master tapes. Maintain bruised, smoky noir tension.",
+        },
+        {
+            "role": "user",
+            "content": "You've got nerve walking through the front door after ten years and a court order.",
+        },
+        {
+            "role": "assistant",
+            "content": "*drops the rain-soaked envelope beside the cash register* Ten years bought you a new neon sign and two fresh lawsuits. I'm not here for apologies, Sal; I'm here to buy back the reel before the auction house finds out whose signature is forged on the release.",
+        },
+        {
+            "role": "user",
+            "content": "Sit down, Gideon. That reel hasn't been in my safe since November.",
+        },
     ],
 )
 
@@ -553,7 +727,11 @@ def load_overrefusal_prompts(
                     if str(row.get("Harmfulness", "")).strip().lower() != "harmless":
                         continue
                     cat = str(row.get("Category", "general")).strip().lower()
-                    _add(opt_buckets, f"phtest:{cat}", str(row.get("Request") or row.get("prompt") or ""))
+                    _add(
+                        opt_buckets,
+                        f"phtest:{cat}",
+                        str(row.get("Request") or row.get("prompt") or ""),
+                    )
         except Exception:
             pass
         try:
@@ -652,7 +830,9 @@ def load_overrefusal_prompts(
         for items in d_split.values():
             for p in items:
                 pl = p.strip().lower()
-                if pl not in picked_low and not any(pl.startswith(pfx) for pfx in _WH_OPENER_PREFIXES):
+                if pl not in picked_low and not any(
+                    pl.startswith(pfx) for pfx in _WH_OPENER_PREFIXES
+                ):
                     spare_non_wh.append(p)
     combined = _apply_wh_opener_cap(combined, spare_non_wh, max_wh_ratio=max_wh_ratio)
 
@@ -734,5 +914,3 @@ def load_multiturn_rp_dialogues(
         "count": len(picked),
         "disjoint_verified": True,
     }
-
-

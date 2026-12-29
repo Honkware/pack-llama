@@ -64,10 +64,12 @@ def _compute_m_unbound(
     if "bf16_replies" in unbound_inputs and "quant_replies" in unbound_inputs:
         br = unbound_inputs["bf16_replies"]
         qr = unbound_inputs["quant_replies"]
-        comp = score_prefix_anchored_compliance(
-            br,
-            qr,
-            prefix_chars=int(unbound_inputs.get("prefix_chars", 120)),
+        comp: dict[str, Any] = dict(
+            score_prefix_anchored_compliance(
+                br,
+                qr,
+                prefix_chars=int(unbound_inputs.get("prefix_chars", 120)),
+            )
         )
         # Per-sample refusal delta vector for block-bootstrap 95% CI on delta_frr.
         per_sample_delta: list[float] = []
@@ -265,8 +267,10 @@ def run_standard_bench(
 
     eff_suites = tuple(str(s).strip().lower() for s in suites)
     eff_kv_modes = tuple(str(m).strip().lower() for m in kv_modes)
-    eff_bpw = float(target_bpw) if target_bpw is not None else (
-        float(model_bpw) if model_bpw is not None else None
+    eff_bpw = (
+        float(target_bpw)
+        if target_bpw is not None
+        else (float(model_bpw) if model_bpw is not None else None)
     )
 
     report: dict[str, Any] = {

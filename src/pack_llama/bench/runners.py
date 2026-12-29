@@ -79,7 +79,9 @@ def load_cal_rows(cal_path: Path | str) -> list[Any]:
                 rows.append([int(x) for x in ids[i].tolist()])
         return rows
     if suf == ".jsonl":
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [
+            json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
     if suf == ".json":
         obj = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(obj, list):
@@ -93,7 +95,7 @@ def load_cal_rows(cal_path: Path | str) -> list[Any]:
 def lazy_load_exl3_backend() -> Any | None:
     """Lazily import ExLlamaV3 only when live GPU evaluation is requested."""
     try:
-        import exllamav3  # type: ignore[import-not-found]
+        import exllamav3
     except Exception:
         return None
     return exllamav3
@@ -149,7 +151,9 @@ def evaluate_suite_from_logits(
             ref_tok = (
                 target_ids.detach().to(device=zp.device, dtype=torch.long).reshape(-1)
                 if isinstance(target_ids, torch.Tensor)
-                else torch.as_tensor(list(target_ids), device=zp.device, dtype=torch.long).reshape(-1)
+                else torch.as_tensor(list(target_ids), device=zp.device, dtype=torch.long).reshape(
+                    -1
+                )
             )
         else:
             ref_tok = zp.argmax(dim=-1)
@@ -185,11 +189,7 @@ def evaluate_kv_modes_from_logits(
             "kld_mean": kld_q_kv,
             "delta_vs_fp16_kv": float(kld_q_kv - kld_q_fp16),
         }
-        if (
-            mode != "fp16"
-            and logits_fp_qkv_by_mode is not None
-            and mode in logits_fp_qkv_by_mode
-        ):
+        if mode != "fp16" and logits_fp_qkv_by_mode is not None and mode in logits_fp_qkv_by_mode:
             kld_fp16_kv = _mean_fkl_from_logits(logits_fp_fp16kv, logits_fp_qkv_by_mode[mode])
             entry["kld_fp16_qkv"] = kld_fp16_kv
             entry["rho_kv"] = kv_amplification_ratio(kld_q_kv, kld_q_fp16, kld_fp16_kv)
@@ -209,7 +209,11 @@ def evaluate_vlm_batches(
 
     per_batch: list[dict[str, float]] = []
     for batch in batches:
-        if "logits_fp_img" not in batch or "logits_fp_empty" not in batch or "logits_q_img" not in batch:
+        if (
+            "logits_fp_img" not in batch
+            or "logits_fp_empty" not in batch
+            or "logits_q_img" not in batch
+        ):
             raise ValueError(
                 "Each VLM eval batch must contain 'logits_fp_img', 'logits_fp_empty', and 'logits_q_img'"
             )
@@ -232,9 +236,7 @@ def evaluate_vlm_batches(
         "vis_dep_ratio",
         "top1_agree_vis_dep",
     )
-    summary: dict[str, Any] = {
-        k: float(np.mean([b[k] for b in per_batch])) for k in agg_keys
-    }
+    summary: dict[str, Any] = {k: float(np.mean([b[k] for b in per_batch])) for k in agg_keys}
     summary["top_frac"] = float(top_frac)
     summary["n_batches"] = len(per_batch)
     summary["n_tokens"] = float(sum(b["n_tokens"] for b in per_batch))

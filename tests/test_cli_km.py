@@ -76,9 +76,7 @@ def test_cal_build_cli_parsing_and_no_custom_jsonl_hook() -> None:
     assert ns.alpha_vis == pytest.approx(0.10)
 
     # Defaults check
-    ns_def = parser.parse_args(
-        ["cal-build", "--out-train", "/tmp/t.st", "--out-val", "/tmp/v.st"]
-    )
+    ns_def = parser.parse_args(["cal-build", "--out-train", "/tmp/t.st", "--out-val", "/tmp/v.st"])
     assert ns_def.arch == "dense"
     assert ns_def.profile == "main"
     assert ns_def.lengths == "2048:0.4,4096:0.4,8192:0.2"
@@ -158,9 +156,7 @@ def test_phase4_default_on_flags_and_no_overrides() -> None:
     parser = build_parser()
 
     # Quant defaults
-    ns_q = parser.parse_args(
-        ["quant", "-i", "/tmp/m", "-w", "/tmp/w", "-o", "/tmp/o", "-b", "3.0"]
-    )
+    ns_q = parser.parse_args(["quant", "-i", "/tmp/m", "-w", "/tmp/w", "-o", "/tmp/o", "-b", "3.0"])
     cfg_q = _build_quant_config_from_args(ns_q, require_bits_or_recipe=True)
     assert isinstance(cfg_q, QuantJobConfig)
     assert cfg_q.auto_polish_mix is True
@@ -365,10 +361,21 @@ def test_cmd_polish_and_yaqa_forward_phase4_kwargs_with_guard(
     assert captured_yaqa["feed_cold_experts"] is False
 
     # Verify fallback guard skips unknown kwargs on legacy signature
-    def _fake_yaqa_legacy(*args: Any, devices: Any, reserve_vram: Any, rows: int, cols: int,
-                          flush_rows: int, samples: int, temperature: float, seed: int,
-                          grad_ckpt: bool, logit_chunk_tokens: int, max_ram_gb: Any,
-                          resume: bool) -> int:
+    def _fake_yaqa_legacy(
+        *args: Any,
+        devices: Any,
+        reserve_vram: Any,
+        rows: int,
+        cols: int,
+        flush_rows: int,
+        samples: int,
+        temperature: float,
+        seed: int,
+        grad_ckpt: bool,
+        logit_chunk_tokens: int,
+        max_ram_gb: Any,
+        resume: bool,
+    ) -> int:
         captured_yaqa["legacy_called"] = True
         return 2
 
@@ -422,7 +429,12 @@ def test_cmd_polish_and_yaqa_forward_phase4_kwargs_with_guard(
         cli_mod,
         "_runner_attr",
         lambda name: (
-            (lambda p: ([torch.zeros(1, 8, dtype=torch.long)], [torch.zeros(1, 8, dtype=torch.long)]))
+            (
+                lambda p: (
+                    [torch.zeros(1, 8, dtype=torch.long)],
+                    [torch.zeros(1, 8, dtype=torch.long)],
+                )
+            )
             if name == "_load_cal_split_rows"
             else (lambda d: "cpu")
         ),
@@ -456,7 +468,9 @@ def test_cmd_polish_and_yaqa_forward_phase4_kwargs_with_guard(
     _ = capsys.readouterr()
 
 
-def test_orchestrator_records_phase4_and_forwards_to_stage5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_orchestrator_records_phase4_and_forwards_to_stage5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from safetensors.torch import save_file
 
     in_dir = tmp_path / "in"
@@ -521,13 +535,21 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(tmp_path: Path, monk
     monkeypatch.setattr(
         orch_mod,
         "_load_cal_split_rows",
-        lambda *a, **kw: ([torch.zeros(1, 8, dtype=torch.long)], [torch.zeros(1, 8, dtype=torch.long)]),
+        lambda *a, **kw: (
+            [torch.zeros(1, 8, dtype=torch.long)],
+            [torch.zeros(1, 8, dtype=torch.long)],
+        ),
     )
     monkeypatch.setattr(orch_mod, "assert_export_contract", lambda *a, **kw: None)
     monkeypatch.setattr(
         orch_mod,
         "estimate_model_footprint",
-        lambda *a, **kw: {"has_weights": True, "bf16_gb": 0.1, "quant_gb": 0.05, "tensor_numels": {}},
+        lambda *a, **kw: {
+            "has_weights": True,
+            "bf16_gb": 0.1,
+            "quant_gb": 0.05,
+            "tensor_numels": {},
+        },
     )
     monkeypatch.setattr(
         orch_mod,

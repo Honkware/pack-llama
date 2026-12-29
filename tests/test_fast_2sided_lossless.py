@@ -58,7 +58,9 @@ def _reference_stock_ldlq_2hess(
     return weight_q, encoded
 
 
-def _make_mock_quant_mod(call_log: list[int] | None = None, *, discrete: bool = True) -> SimpleNamespace:
+def _make_mock_quant_mod(
+    call_log: list[int] | None = None, *, discrete: bool = True
+) -> SimpleNamespace:
     g = torch.Generator().manual_seed(42)
     perm_cpu = torch.randperm(256, generator=g)
     perm_i_cpu = torch.argsort(perm_cpu)
@@ -146,7 +148,9 @@ def test_opt_a_diagonal_lout_fastpath_bit_exact(k: int, n: int, diag_mode: str) 
         ribbon_width=8,
         use_diag_fastpath=False,
     )
-    wq_stock, enc_stock = _reference_stock_ldlq_2hess(W, L_in, L_out, _make_mock_quant_mod(discrete=True))
+    wq_stock, enc_stock = _reference_stock_ldlq_2hess(
+        W, L_in, L_out, _make_mock_quant_mod(discrete=True)
+    )
 
     # Row-by-row fast-path calls quantize_tiles_multigpu exactly tiles_k times with tiles_n tiles each.
     assert fast_calls == [n // 16] * (k // 16)
@@ -181,7 +185,9 @@ def test_opt_a_diagonal_lout_fastpath_bit_exact(k: int, n: int, diag_mode: str) 
         use_diag_fastpath=False,
     )
     c_diff = (wq_c_fast - wq_c_ref).abs().max().item()
-    assert torch.allclose(wq_c_fast, wq_c_ref, atol=1e-6, rtol=0.0), f"continuous max_abs_diff={c_diff}"
+    assert torch.allclose(wq_c_fast, wq_c_ref, atol=1e-6, rtol=0.0), (
+        f"continuous max_abs_diff={c_diff}"
+    )
 
 
 def test_opt_b_antidiag_gather_perm_and_scatter_de_bit_exact() -> None:
@@ -223,12 +229,18 @@ def test_opt_b_antidiag_gather_perm_and_scatter_de_bit_exact() -> None:
             a = ar_tk[a_min : a_max + 1]
             c = s - a
             T = a_max - a_min + 1
-            fb = torch.randn((T, 16, 16), dtype=torch.float32, device=device) * 0.1 if (s % 2 == 0) else None
+            fb = (
+                torch.randn((T, 16, 16), dtype=torch.float32, device=device) * 0.1
+                if (s % 2 == 0)
+                else None
+            )
 
             tiles_perm_opt = _antidiag_gather_perm(
                 W, F_ext, fb, perm, a, c, a_min, s, T, out_buf, tmp_buf, use_triton=use_triton
             )
-            tiles_ref = (W4[a, :, c, :] + F4[a, :, c, :] + (fb if fb is not None else 0.0)).reshape(-1, 256)
+            tiles_ref = (W4[a, :, c, :] + F4[a, :, c, :] + (fb if fb is not None else 0.0)).reshape(
+                -1, 256
+            )
             tiles_perm_ref = tiles_ref[:, perm].contiguous()
             assert torch.equal(tiles_perm_opt, tiles_perm_ref)
 

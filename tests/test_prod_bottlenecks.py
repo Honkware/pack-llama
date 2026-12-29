@@ -163,7 +163,18 @@ def test_checkpoint_interval_passthrough(tmp_path: Path) -> None:
 
     parser = build_parser()
     ns = parser.parse_args(
-        ["quant", "-i", str(tmp_path / "in"), "-w", str(work), "-o", str(tmp_path / "out"), "-b", "3.5", "-cpi", "1800"]
+        [
+            "quant",
+            "-i",
+            str(tmp_path / "in"),
+            "-w",
+            str(work),
+            "-o",
+            str(tmp_path / "out"),
+            "-b",
+            "3.5",
+            "-cpi",
+            "1800",
+        ]
     )
     assert ns.checkpoint_interval == 1800
-

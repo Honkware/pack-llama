@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -399,16 +400,20 @@ def _finalize_moe_accum_state(
             feed_counts[e] = n_add
             ve32 = v_e.detach().to(device="cpu", dtype=torch.float32)
             if gate_weights is not None:
-                wg = _get_expert_matrix(gate_weights, e, layout=weight_layout).detach().to(
-                    device="cpu", dtype=torch.float32
+                wg = (
+                    _get_expert_matrix(gate_weights, e, layout=weight_layout)
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
                 )
                 pg = ve32 @ wg.T
                 state["gate_diag"][e].add_(pg.square().sum(dim=0))
                 if full_gu and state["gate_hout"] is not None:
                     state["gate_hout"][e].add_(pg.T @ pg)
             if up_weights is not None:
-                wu = _get_expert_matrix(up_weights, e, layout=weight_layout).detach().to(
-                    device="cpu", dtype=torch.float32
+                wu = (
+                    _get_expert_matrix(up_weights, e, layout=weight_layout)
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
                 )
                 pu = ve32 @ wu.T
                 state["up_diag"][e].add_(pu.square().sum(dim=0))
@@ -724,10 +729,8 @@ def _get_mod_index(root_mod: Any) -> tuple[dict[int, str], dict[str, Any]]:
         id_to_name[id(sub)] = name
         name_to_mod[name] = sub
     cached = (id_to_name, name_to_mod)
-    try:
+    with suppress(AttributeError, TypeError):
         root_mod._yaqa_mod_index = cached
-    except (AttributeError, TypeError):
-        pass
     return cached
 
 
@@ -1250,7 +1253,7 @@ def _hash_targets(target_dims: dict[str, int]) -> str:
     """Compute a deterministic SHA-256 digest of sorted `(key, out_features)` targets."""
     h = hashlib.sha256()
     for key in sorted(target_dims.keys()):
-        h.update(f"{key}:{int(target_dims[key])}\n".encode("utf-8"))
+        h.update(f"{key}:{int(target_dims[key])}\n".encode())
     return h.hexdigest()
 
 
@@ -1260,7 +1263,7 @@ def _hash_moe_blocks(moe_blocks: list[tuple[str, int, Any]]) -> str:
         return ""
     h = hashlib.sha256()
     for pref, l_idx, _mod in sorted(moe_blocks, key=lambda item: (int(item[1]), str(item[0]))):
-        h.update(f"{pref}:{int(l_idx)}\n".encode("utf-8"))
+        h.update(f"{pref}:{int(l_idx)}\n".encode())
     return h.hexdigest()
 
 
@@ -1363,10 +1366,8 @@ def _save_partial_ckpt(ckpt_path: Path, payload: dict[str, Any]) -> bool:
         os.replace(tmp, ckpt_path)
         return True
     except BaseException as exc:
-        try:
+        with suppress(OSError):
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         if isinstance(exc, OSError):
             print(
                 f" -- [yaqa_fast] Warning: failed to save partial checkpoint {ckpt_path}: {exc}",
@@ -1470,12 +1471,11 @@ def _load_partial_ckpt(
     completed_rows = meta.get("completed_rows")
     if (
         not _is_strict_int(completed_rows)
+        or not isinstance(completed_rows, int)
         or completed_rows <= 0
         or completed_rows >= int(expected_meta["rows"])
     ):
-        _discard(
-            f"invalid completed_rows={completed_rows!r} for rows={expected_meta['rows']!r}"
-        )
+        _discard(f"invalid completed_rows={completed_rows!r} for rows={expected_meta['rows']!r}")
         return None
 
     hp, hd, tc = payload.get("hout_packed"), payload.get("hout_diag"), payload.get("tok_counts")
@@ -1632,15 +1632,21 @@ def _load_cal_token_weights_and_multimodal(
                             continue
                         ln = row_lens[i]
                         if ri.get("token_weights") is not None:
-                            rw = torch.as_tensor(ri["token_weights"], dtype=torch.float32).reshape(-1)[:ln]
+                            rw = torch.as_tensor(ri["token_weights"], dtype=torch.float32).reshape(
+                                -1
+                            )[:ln]
                             weights[i][: rw.numel()].copy_(rw.clamp(min=0.0))
                             any_modified = True
                             meta["has_token_weights"] = True
                         if ri.get("visual_mask") is not None:
-                            mv = torch.as_tensor(ri["visual_mask"], dtype=torch.bool).reshape(-1)[:ln]
+                            mv = torch.as_tensor(ri["visual_mask"], dtype=torch.bool).reshape(-1)[
+                                :ln
+                            ]
                             if bool(mv.any()):
                                 weights[i][: mv.numel()] = torch.where(
-                                    mv, weights[i][: mv.numel()] * eff_alpha, weights[i][: mv.numel()]
+                                    mv,
+                                    weights[i][: mv.numel()] * eff_alpha,
+                                    weights[i][: mv.numel()],
                                 )
                                 meta["visual_tokens"] += int(mv.sum().item())
                                 any_modified = True
@@ -2221,6 +2227,7 @@ def collect_yaqa_1pass(
                     _seen_lock=seen_lock,
                     _moe_accum=moe_accum,
                     _moe_x=moe_x_cache,
+                    _root_mod=model,
                 ):
                     def _fwd(_mod, _inp, mod_out):
                         y = mod_out[0] if isinstance(mod_out, tuple) else mod_out
@@ -2235,7 +2242,7 @@ def collect_yaqa_1pass(
                                     return
                                 _seen_bwd.add(tag)
                             n_exp, inter_m, layout, dw, gw, uw = _extract_hf_moe_expert_tensors(
-                                mlp_mod, root_mod=model
+                                mlp_mod, root_mod=_root_mod
                             )
                             if n_exp <= 0 or dw is None:
                                 return
@@ -2254,7 +2261,7 @@ def collect_yaqa_1pass(
                                 )
                             x_l = _moe_x.pop(layer_idx, None)
                             routing = (
-                                _compute_moe_routing(mlp_mod, x_l, n_exp, root_mod=model)
+                                _compute_moe_routing(mlp_mod, x_l, n_exp, root_mod=_root_mod)
                                 if x_l is not None
                                 else None
                             )
@@ -2413,8 +2420,12 @@ def collect_yaqa_1pass(
                                 logits_flat = logits.detach().reshape(-1, vocab)
                                 n_toks = int(logits_flat.shape[0])
                                 if gen is None:
-                                    gen = torch.Generator(device=logits.device).manual_seed(seed + r)
-                            assert logits is not None and logits_flat is not None and gen is not None
+                                    gen = torch.Generator(device=logits.device).manual_seed(
+                                        seed + r
+                                    )
+                            assert (
+                                logits is not None and logits_flat is not None and gen is not None
+                            )
                             grad_flat = torch.empty_like(logits_flat)
                             for t0_idx in range(0, n_toks, chunk_t):
                                 t1_idx = min(n_toks, t0_idx + chunk_t)

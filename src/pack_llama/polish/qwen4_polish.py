@@ -14,7 +14,6 @@ from __future__ import annotations
 import gc
 import json
 import math
-import os
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -1670,7 +1669,16 @@ def _build_qwen4_runner_from_shards(
                     t_orig = _get_tensor(nk_key)
                     orig_dt = t_orig.dtype if t_orig is not None else torch.bfloat16
                     trainable.append(
-                        (nk_key, p_norm, _param_export(p_norm, tuple(t_orig.shape) if t_orig is not None else None), orig_dt, False, "norm")
+                        (
+                            nk_key,
+                            p_norm,
+                            _param_export(
+                                p_norm, tuple(t_orig.shape) if t_orig is not None else None
+                            ),
+                            orig_dt,
+                            False,
+                            "norm",
+                        )
                     )
 
         def _make_hc(
@@ -2367,8 +2375,10 @@ def run_qwen4_exl3_polish(
     if cfg.ple_layer_ids:
         with torch.no_grad():
             for batch in eval_val_batches:
-                ids_cpu = (batch if batch.ndim == 2 else batch.unsqueeze(0)).detach().to(
-                    device="cpu", dtype=torch.long
+                ids_cpu = (
+                    (batch if batch.ndim == 2 else batch.unsqueeze(0))
+                    .detach()
+                    .to(device="cpu", dtype=torch.long)
                 )
                 ple_hist = _build_ple_hist(ids_cpu)
                 entry: dict[int, torch.Tensor] = {}
@@ -2536,8 +2546,7 @@ def run_qwen4_exl3_polish(
                         tw_mb = (
                             eff_token_weights[mb_ids[0]]
                             if (
-                                eff_token_weights is not None
-                                and mb_ids[0] < len(eff_token_weights)
+                                eff_token_weights is not None and mb_ids[0] < len(eff_token_weights)
                             )
                             else None
                         )
@@ -2729,9 +2738,7 @@ def run_qwen4_exl3_polish(
                     ema_grads.get(key) if (ulp_snap and is_rel and dt == torch.float16) else None
                 )
                 snapped = (
-                    _snap_fp16_local(eff_t, g_snap.to(eff_t.device), midpoint_band=0.5)
-                    .to(dt)
-                    .cpu()
+                    _snap_fp16_local(eff_t, g_snap.to(eff_t.device), midpoint_band=0.5).to(dt).cpu()
                     if g_snap is not None
                     else eff_t.to(dt).cpu()
                 )

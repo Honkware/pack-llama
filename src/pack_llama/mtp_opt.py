@@ -227,7 +227,9 @@ def _check_wiki_c4_value(val: Any, *, is_label: bool, path: str) -> None:
         if not stripped:
             return
         if _WIKI_C4_TEXT_MARKER_RE.search(stripped):
-            raise ValueError(f"Wiki/C4 marker rejected in drafter rows at {path}: {stripped[:120]!r}")
+            raise ValueError(
+                f"Wiki/C4 marker rejected in drafter rows at {path}: {stripped[:120]!r}"
+            )
         if is_label and _WIKI_C4_LABEL_RE.search(stripped):
             raise ValueError(
                 f"Wiki/C4 source label rejected in drafter rows at {path}: {stripped[:120]!r}"
@@ -478,9 +480,7 @@ def _build_main_drafter_pool() -> list[str]:
             pool.append(f"Translate this engineering note into natural {lang}: '{snippet}'")
     for setting in _ONPOLICY_CREATIVE_SETTINGS:
         for event in _ONPOLICY_CREATIVE_EVENTS:
-            pool.append(
-                f"Write a grounded two-paragraph scene set in {setting} where {event}."
-            )
+            pool.append(f"Write a grounded two-paragraph scene set in {setting} where {event}.")
     return pool
 
 
@@ -555,7 +555,9 @@ def build_onpolicy_drafter_prompts(
     """
     prof = str(profile).strip().lower()
     if prof not in ("main", "unbound", "vlm"):
-        raise ValueError(f"unsupported profile {profile!r}; expected one of 'main', 'unbound', 'vlm'")
+        raise ValueError(
+            f"unsupported profile {profile!r}; expected one of 'main', 'unbound', 'vlm'"
+        )
     n = int(total_prompts)
     if not (256 <= n <= 512):
         raise ValueError(f"total_prompts must be in [256, 512], got {n}")

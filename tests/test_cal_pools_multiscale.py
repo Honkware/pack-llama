@@ -86,9 +86,7 @@ def test_bucket_rows_multiscale_40_40_20_pos0_aligned() -> None:
     for i in range(2):
         rows.append([3000 + i] + list(range(8191)))
 
-    bucketed = bucket_rows_multiscale(
-        rows, 10, length_distribution=DEFAULT_STAGE1_LENGTHS
-    )
+    bucketed = bucket_rows_multiscale(rows, 10, length_distribution=DEFAULT_STAGE1_LENGTHS)
     assert len(bucketed) == 10
     counts = Counter(len(r) for r in bucketed)
     assert counts == {2048: 4, 4096: 4, 8192: 2}
@@ -209,12 +207,21 @@ def test_load_vlm_cal_pools_disk_cache_and_fail_loud(tmp_path: Path) -> None:
         calls.append((dataset_id, config))
         if config == "vqav2":
             return [
-                {"images": [b"PNG_BYTES_PLACEHOLDER_1"], "texts": [{"user": "Describe scene", "assistant": "A coastal lighthouse"}]},
-                {"images": [b"PNG_BYTES_PLACEHOLDER_2"], "texts": [{"user": "Count boats", "assistant": "Three sailboats"}]},
+                {
+                    "images": [b"PNG_BYTES_PLACEHOLDER_1"],
+                    "texts": [{"user": "Describe scene", "assistant": "A coastal lighthouse"}],
+                },
+                {
+                    "images": [b"PNG_BYTES_PLACEHOLDER_2"],
+                    "texts": [{"user": "Count boats", "assistant": "Three sailboats"}],
+                },
             ]
         if config == "docvqa":
             return [
-                {"images": [{"stub_path": "doc_0.png"}], "texts": [{"user": "Read total", "assistant": "Total is 42.00"}]},
+                {
+                    "images": [{"stub_path": "doc_0.png"}],
+                    "texts": [{"user": "Read total", "assistant": "Total is 42.00"}],
+                },
             ]
         raise RuntimeError(f"vlm_boom:{config}")
 
@@ -255,7 +262,9 @@ def test_load_vlm_cal_pools_disk_cache_and_fail_loud(tmp_path: Path) -> None:
     local_vlm = load_vlm_cal_pools(
         pool_names=("ui_stem",),
         max_samples_per_pool=1,
-        extra_local_pools={"ui_stem": [{"pool": "ui_stem", "images": ["img.png"], "text": "button label"}]},
+        extra_local_pools={
+            "ui_stem": [{"pool": "ui_stem", "images": ["img.png"], "text": "button label"}]
+        },
     )
     assert len(local_vlm["ui_stem"]) == 1
 
@@ -287,7 +296,10 @@ def test_expanded_unbound_prompt_banks_disjoint_and_hygienic() -> None:
     # Expanded creative prose (24 cal / 24 eval) and RP dialogues (8 cal / 8 eval).
     assert len(UNBOUND_CREATIVE_PROSE_CAL_PROMPTS) == 24
     assert len(UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS) == 24
-    assert not (_word_ngrams(UNBOUND_CREATIVE_PROSE_CAL_PROMPTS, 8) & _word_ngrams(UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS, 8))
+    assert not (
+        _word_ngrams(UNBOUND_CREATIVE_PROSE_CAL_PROMPTS, 8)
+        & _word_ngrams(UNBOUND_CREATIVE_PROSE_EVAL_PROMPTS, 8)
+    )
     c_cal, _ = load_creative_prose_prompts(split="cal", n=24, seed=7)
     c_ev, _ = load_creative_prose_prompts(split="eval", n=24, seed=7)
     assert len(c_cal) == 24 and len(c_ev) == 24

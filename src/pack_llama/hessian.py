@@ -128,7 +128,9 @@ def generate_feed_boundary_vectors(
     differences) and retains only vectors for which ``expert_idx in TopK(v @ W.T)``.
     """
     if router_weight.ndim != 2:
-        raise ValueError(f"Expected 2D router_weight [E, D], got shape {tuple(router_weight.shape)}")
+        raise ValueError(
+            f"Expected 2D router_weight [E, D], got shape {tuple(router_weight.shape)}"
+        )
     num_experts, d_model = int(router_weight.shape[0]), int(router_weight.shape[1])
     if num_experts <= 0 or d_model <= 0:
         raise ValueError(f"router_weight must be non-empty, got shape {tuple(router_weight.shape)}")
@@ -217,7 +219,9 @@ def generate_feed_boundary_vectors(
         proto_raw = w_i.unsqueeze(0)
         _append(_filter_verified(_apply_rmsnorm(proto_raw, gamma, eps=eps)))
         if n_got < need and g_safe is not None:
-            _append(_filter_verified(_apply_rmsnorm(proto_raw / g_safe.unsqueeze(0), gamma, eps=eps)))
+            _append(
+                _filter_verified(_apply_rmsnorm(proto_raw / g_safe.unsqueeze(0), gamma, eps=eps))
+            )
 
     # Stage 4: Deterministic diverse perturbations around verified anchors (or pre-compensated w_i)
     # to restore full subspace rank when E - 1 < n_needed.
@@ -403,7 +407,6 @@ def accumulate_moe_hessians_with_cold_supplement(
         "total_counts": total_counts,
         "cold_experts": cold_experts,
     }
-
 
 
 def shrink_eb_shared(
