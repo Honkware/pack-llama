@@ -283,22 +283,25 @@ def test_a1_orchestrator_disable_guard_and_warning(
         )
         assert "fast_2sided" in installed
 
-    # Warning emitted when resolved_quant_mod is None for real exllamav3 convert_mod.
+    # Fail loudly with Exl3AdapterDriftError when quantize module cannot be resolved.
+    from pack_llama.exl3_adapter import Exl3AdapterDriftError
+
     with (
-        patch.object(orchestrator, "resolve_exl3_convert_module", return_value=None),
+        patch.object(
+            orchestrator,
+            "resolve_exl3_convert_module",
+            side_effect=Exl3AdapterDriftError("exllamav3 conversion module not found"),
+        ),
         patch("pack_llama.exl3_adapter.install_ptq_hooks", return_value=nullcontext({})),
         patch.object(orchestrator, "build_convert_argv", return_value=[]),
         patch.object(orchestrator, "assert_export_contract"),
+        pytest.raises(Exl3AdapterDriftError, match="not found"),
     ):
-        capsys.readouterr()
         orchestrator.run_quant_job(
             cfg,
             convert_mod=fake_convert,
             exl3_quant_mod=None,
         )
-        err = capsys.readouterr().err
-        assert "WARNING" in err
-        assert "fast_2sided" in err
 
 
 @pytest.mark.parametrize("hout_mode", ["none", "diag", "full"])

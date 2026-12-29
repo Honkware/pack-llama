@@ -78,12 +78,14 @@ def require_symbols(
                 continue
             params = sig.parameters
             has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values())
-            if has_var_pos:
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_pos or has_var_kw:
                 continue
             param_names = list(params.keys())
-            if len(param_names) < len(expected_params):
+            missing_params = [p for p in expected_params if p not in params]
+            if missing_params:
                 bad_sigs.append(
-                    f"{sym} accepts {param_names}, expected at least {list(expected_params)}"
+                    f"{sym} accepts {param_names}, missing expected parameter(s) {missing_params}"
                 )
         if bad_sigs:
             hint = f"; set {disable_env}=1 to opt out explicitly" if disable_env else ""

@@ -692,11 +692,6 @@ def run_quant_job(
         "exllamav3"
     ):
         resolved_quant_mod = resolve_exl3_convert_module(None)
-        if resolved_quant_mod is None:
-            _warn(
-                "WARNING: exllamav3 quantize module could not be resolved; "
-                "fast_2sided, encode, and block_vo hooks are disabled"
-            )
 
     with Exl3HookStack() as hook_stack:
         if prev_side_cache_env is None and cfg.prep_dir is not None:

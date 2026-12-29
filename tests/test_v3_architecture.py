@@ -102,6 +102,18 @@ def test_exl3_adapter_require_symbols_fails_loud_on_drift() -> None:
             required_params={"regularize": ("w", "s", "v")},
         )
 
+    renamed_sig = SimpleNamespace(
+        regularize=lambda a, b, c: a, refit_scales=lambda w, q, h, u, v: w
+    )
+    with pytest.raises(Exl3AdapterDriftError, match="missing expected parameter"):
+        require_symbols(
+            renamed_sig,
+            "mock_quant",
+            ("regularize", "refit_scales"),
+            disable_env="PACK_LLAMA_DISABLE_ENCODE_HOOKS",
+            required_params={"regularize": ("w", "s", "v")},
+        )
+
 
 def test_attach_exl3_adapter_strict_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
     incomplete = SimpleNamespace(regularize=lambda *a, **kw: a)
