@@ -609,7 +609,14 @@ def _should_keep_state_on_gpu(
     *,
     headroom_bytes: int = _GPU_STATE_HEADROOM_BYTES,
 ) -> bool:
-    """Return True when calibration `state` fits on GPU with >= 24 GiB headroom."""
+    """Return True only when GPU-resident state is explicitly opted in and fits safely.
+
+    Defaults to False because stock exllamav3 module.forward() can mutate a GPU-resident
+    state[i] buffer in-place during capture_H when prepare_for_device() is a no-op.
+    Opt in with PACK_LLAMA_ENABLE_GPU_STATE=1 (override off with PACK_LLAMA_NO_GPU_STATE=1).
+    """
+    if os.environ.get("PACK_LLAMA_ENABLE_GPU_STATE") != "1":
+        return False
     if os.environ.get("PACK_LLAMA_NO_GPU_STATE") == "1":
         return False
     if not torch.cuda.is_available():
@@ -845,6 +852,7 @@ def _ldlq_2hess_2d_push(
             c_list: list[torch.Tensor] = []
             max_na = 0
             max_lc = 0
+            min_lc_all = B
             for p_idx, (a0, a1, c0, c1, _r0, _r1, _k0, _k1) in enumerate(pairs):
                 n_a, n_c = a1 - a0, c1 - c0
                 if s_loc > n_a + n_c - 2:
@@ -861,8 +869,12 @@ def _ldlq_2hess_2d_push(
                 c_list.append(lc + c0)
                 if n_a > max_na:
                     max_na = n_a
-                if int(lc_list[-1].max().item()) > max_lc:
-                    max_lc = int(lc_list[-1].max().item())
+                cur_max_lc = s_loc - la_lo
+                cur_min_lc = s_loc - la_hi
+                if cur_max_lc > max_lc:
+                    max_lc = cur_max_lc
+                if cur_min_lc < min_lc_all:
+                    min_lc_all = cur_min_lc
 
             if not p_list:
                 continue
@@ -909,20 +921,22 @@ def _ldlq_2hess_2d_push(
             torch.bmm(dE_t, Ln_win, out=upd_out)
             upd_tiles = upd_out.view(T, 16, w_len, 16).permute(0, 2, 1, 3)
             lc_dst = lc_t.unsqueeze(1) - r_u.unsqueeze(0)
-            valid_u = lc_dst >= 0
-            if bool(valid_u.all().item()):
+            if min_lc_all >= w_len - 1:
                 G_rib_all[
                     p_idx_t.unsqueeze(1).expand(T, w_len),
                     la_t.unsqueeze(1).expand(T, w_len),
                     lc_dst,
                 ] += upd_tiles
             else:
+                # For fixed s_loc, each (p_idx, la) pair is unique, so clamped scatter is race-free.
                 for r_i in range(w_len):
-                    mask_r = lc_t >= r_i
-                    if bool(mask_r.any().item()):
-                        G_rib_all[p_idx_t[mask_r], la_t[mask_r], lc_t[mask_r] - r_i] += upd_tiles[
-                            mask_r, r_i
-                        ]
+                    if max_lc < r_i:
+                        continue
+                    valid_r = (lc_t >= r_i).view(T, 1, 1)
+                    lc_dst_r = (lc_t - r_i).clamp(min=0)
+                    G_rib_all[p_idx_t, la_t, lc_dst_r] += torch.where(
+                        valid_r, upd_tiles[:, r_i], 0.0
+                    )
 
         # Outer horizontal & vertical dense BLAS-3 pushes for finished super-tiles on S.
         for p_idx, (a0, a1, c0, c1, r0, r1, k0, k1) in enumerate(pairs):
@@ -963,8 +977,9 @@ def ribbon_ldlq_2hess(
     so outer updates run as BLAS-3 GEMMs (`O(K N^2 + K^2 N)`) and intra-ribbon feedback
     stays L2-resident with zero `.item()` host syncs. When `L_out` is strictly diagonal,
     automatically dispatches to the exact row-by-row 1-sided fast-path.
-    Uses 2D super-tile `B x B` anti-diagonal `S = A + C` push (with `K > N` transpose and
-    compact ring `E_rib`) unless `PACK_LLAMA_NO_2D_PUSH=1` or `use_2d_push=False`.
+    Uses the zero-sync Triton staircase path by default. Opt in to the 2D super-tile
+    `B x B` anti-diagonal `S = A + C` push path with `PACK_LLAMA_ENABLE_2D_PUSH=1` or
+    `use_2d_push=True`.
     """
     size_k, size_n = weight.shape
     assert size_k % 16 == 0 and size_n % 16 == 0
@@ -984,7 +999,10 @@ def ribbon_ldlq_2hess(
         stream_ctx = nullcontext()
 
     enable_2d = (
-        (os.environ.get("PACK_LLAMA_NO_2D_PUSH") != "1")
+        (
+            os.environ.get("PACK_LLAMA_ENABLE_2D_PUSH") == "1"
+            and os.environ.get("PACK_LLAMA_NO_2D_PUSH") != "1"
+        )
         if use_2d_push is None
         else bool(use_2d_push)
     )

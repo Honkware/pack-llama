@@ -420,8 +420,9 @@ def test_a3_2d_push_and_transpose_bit_exact(
 
     wq_stock, enc_stock = _reference_stock_ldlq_2hess(w, l_in, l_out, qmod)
 
-    # 2D push path (default; auto-transposes when K > N).
+    # 2D push path (opt-in via PACK_LLAMA_ENABLE_2D_PUSH=1; auto-transposes when K > N).
     monkeypatch.delenv("PACK_LLAMA_NO_2D_PUSH", raising=False)
+    monkeypatch.setenv("PACK_LLAMA_ENABLE_2D_PUSH", "1")
     wq_2d, enc_2d = ribbon_ldlq_2hess(
         w, l_in, l_out, {"devices": [0]}, quant_mod=qmod, ribbon_width=b
     )
@@ -459,7 +460,15 @@ def test_a3_2d_push_and_transpose_bit_exact(
         assert torch.equal(enc_t, enc_nt)
         assert torch.equal(wq_t, wq_nt)
 
-    # Rollback guard PACK_LLAMA_NO_2D_PUSH=1 matches identically.
+    # Default path (without PACK_LLAMA_ENABLE_2D_PUSH=1) uses zero-sync staircase identically.
+    monkeypatch.delenv("PACK_LLAMA_ENABLE_2D_PUSH", raising=False)
+    wq_def, enc_def = ribbon_ldlq_2hess(
+        w, l_in, l_out, {"devices": [0]}, quant_mod=qmod, ribbon_width=b
+    )
+    assert torch.equal(enc_def, enc_stock)
+    assert torch.equal(wq_def, wq_stock)
+    # Rollback guard PACK_LLAMA_NO_2D_PUSH=1 overrides opt-in identically.
+    monkeypatch.setenv("PACK_LLAMA_ENABLE_2D_PUSH", "1")
     monkeypatch.setenv("PACK_LLAMA_NO_2D_PUSH", "1")
     wq_stair, enc_stair = ribbon_ldlq_2hess(
         w, l_in, l_out, {"devices": [0]}, quant_mod=qmod, ribbon_width=b
@@ -586,6 +595,15 @@ def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
 ) -> None:
     state_13g = 13 * (1 << 30)
     monkeypatch.delenv("PACK_LLAMA_NO_GPU_STATE", raising=False)
+    monkeypatch.delenv("PACK_LLAMA_ENABLE_GPU_STATE", raising=False)
+    # Safe default: GPU-resident state is OFF unless explicitly opted in.
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(f2s, "_cuda_free_bytes", return_value=80 * (1 << 30)),
+    ):
+        assert _should_keep_state_on_gpu(state_13g, "cuda:0") is False
+
+    monkeypatch.setenv("PACK_LLAMA_ENABLE_GPU_STATE", "1")
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(f2s, "_cuda_free_bytes", return_value=60 * (1 << 30)),
@@ -632,6 +650,7 @@ def test_a4_gpu_state_low_vram_fallback_and_pinned_pool(
     try:
         # Mark active + sufficient free VRAM -> clear skipped.
         handle["gpu_state_stats"]["active"] = True
+        monkeypatch.setenv("PACK_LLAMA_ENABLE_GPU_STATE", "1")
         monkeypatch.delenv("PACK_LLAMA_NO_GPU_STATE", raising=False)
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
