@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-from typing import Any
 
 import torch
 
@@ -326,6 +325,6 @@ else:
         alpha: float,
         base_jac: float,
         eps: float,
-    ) -> tuple[Any, Any, Any, Any]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _ = ls_c, lt_c, lse_s, lse_t, jac_s, alpha, base_jac, eps
         raise RuntimeError("Triton is not installed")

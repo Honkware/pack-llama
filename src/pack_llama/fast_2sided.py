@@ -287,6 +287,7 @@ class _PackedSymHandle:
         return out
 
     def unpack_scaled(self, device: torch.device, scale: torch.Tensor | None) -> torch.Tensor:
+        eff: torch.Tensor | None
         if self._diag_scale is not None:
             ds = self._diag_scale.to(device=device, dtype=torch.float32)
             eff = (
@@ -597,6 +598,7 @@ def ribbon_ldlq_2hess(
 
     devices = quant_args["devices"]
     use_cuda = L_in.device.type == "cuda"
+    stream_ctx: Any
     if use_cuda:
         for d in devices:
             torch.cuda.synchronize(d)

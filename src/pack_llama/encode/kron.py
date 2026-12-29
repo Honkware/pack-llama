@@ -156,9 +156,9 @@ def compute_eh14_scales_with_guards(
 
     # Universal guard 2: symmetric RMS gauge balance (without hard min-normal clamp).
     if bool(alive_col.any()):
-        rms_u = max(float(torch.sqrt((su_mag * su_mag).mean()).item()), eps)
-        rms_v = max(float(torch.sqrt((sv_mag[alive_col] * sv_mag[alive_col]).mean()).item()), eps)
-        g = math.sqrt(rms_v / rms_u)
+        rms_u_f = max(float(torch.sqrt((su_mag * su_mag).mean()).item()), eps)
+        rms_v_f = max(float(torch.sqrt((sv_mag[alive_col] * sv_mag[alive_col]).mean()).item()), eps)
+        g = math.sqrt(rms_v_f / rms_u_f)
         su_mag = su_mag * g
         sv_mag = torch.where(alive_col, sv_mag / g, torch.zeros_like(sv_mag))
 

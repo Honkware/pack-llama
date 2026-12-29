@@ -346,7 +346,7 @@ def compute_target_acceptance_weights(
     ``sum_v min(p_t, p_d) = 1 - TV(p_t, p_d)``. When ``block_size`` is provided, applies
     exact block-drafting prefix survival x continuation derivatives.
     """
-    return compute_survival_weighted_token_weights(
+    res = compute_survival_weighted_token_weights(
         target_probs_or_logits,
         draft_ref_logits,
         gamma_acc=gamma,
@@ -355,6 +355,8 @@ def compute_target_acceptance_weights(
         gamma_pos=gamma_pos,
         eps=eps,
     )
+    assert isinstance(res, torch.Tensor)
+    return res
 
 
 def solve_weighted_draft_logit_ridge(

@@ -179,10 +179,11 @@ class Qwen4GatedResidual(nn.Module):
         self.use_combine = use_combine
         flat_dim = hc_mult * hidden_size
 
-        self.hc_norm = nn.Module()
+        self.hc_norm: Any = nn.Module()
         self.hc_norm.weight = nn.Parameter(torch.zeros(flat_dim))
         self.input_mix_weight_down = nn.Linear(flat_dim, rank, bias=False)
         self.input_mix_weight_up = nn.Linear(rank, flat_dim, bias=False)
+        self.block_inject_weight: nn.Linear | None
         if use_combine:
             self.block_inject_weight = nn.Linear(flat_dim, hc_mult, bias=False)
         else:
@@ -206,7 +207,7 @@ class Qwen4GatedResidual(nn.Module):
             )
         return post, mixed
 
-    def apply(
+    def apply(  # type: ignore[override]
         self,
         streams: torch.Tensor,
         y: torch.Tensor,
@@ -253,9 +254,9 @@ class Qwen4QSAAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, cfg.hidden_size, bias=False)
 
-        self.q_norm = nn.Module()
+        self.q_norm: Any = nn.Module()
         self.q_norm.weight = nn.Parameter(torch.zeros(self.head_dim))
-        self.k_norm = nn.Module()
+        self.k_norm: Any = nn.Module()
         self.k_norm.weight = nn.Parameter(torch.zeros(self.head_dim))
 
         # Frozen at init weights; dense causal SDPA is exact for S <= 2051.
@@ -497,9 +498,9 @@ class Qwen4ExpMTPModel(nn.Module):
         self.config = cfg
         flat_dim = cfg.hc_mult * cfg.hidden_size
 
-        self.pre_fc_norm_hidden = nn.Module()
+        self.pre_fc_norm_hidden: Any = nn.Module()
         self.pre_fc_norm_hidden.weight = nn.Parameter(torch.zeros(flat_dim))
-        self.pre_fc_norm_embedding = nn.Module()
+        self.pre_fc_norm_embedding: Any = nn.Module()
         self.pre_fc_norm_embedding.weight = nn.Parameter(torch.zeros(cfg.hidden_size))
         self.fc_hidden = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
         self.fc_embedding = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
@@ -666,7 +667,7 @@ class Qwen4ExpMTPModel(nn.Module):
                 _assign(rel, tensor, src_key)
 
         # Handle per-expert weights.
-        mlp = self.layers[0].mlp
+        mlp: Any = self.layers[0].mlp
         prefix = "mtp.layers.0.mlp.experts."
         has_per_expert = False
         with torch.no_grad():
@@ -775,7 +776,7 @@ class Qwen4ExpMTPModel(nn.Module):
                 continue
             out[f"mtp.{name}"] = param.detach().to(device="cpu", dtype=dtype).contiguous()
 
-        mlp = self.layers[0].mlp
+        mlp: Any = self.layers[0].mlp
         for e_idx in range(self.config.num_experts):
             out[f"mtp.layers.0.mlp.experts.{e_idx}.gate_proj.weight"] = (
                 mlp.expert_gate_weight[e_idx].detach().to(device="cpu", dtype=dtype).contiguous()

@@ -339,6 +339,8 @@ class EXL3GroupedProjection(nn.Module):
         suh_stack = torch.stack(
             [s.detach().to(device=target_dev, dtype=torch.float16) for s in suh_list], dim=0
         )
+        self.svh_base: torch.Tensor
+        self.suh_f16: torch.Tensor
         self.register_buffer("svh_base", svh_stack.clone(), persistent=False)
         self.svh_delta = nn.Parameter(torch.zeros_like(self.svh_base))
         self.register_buffer("suh_f16", suh_stack.contiguous(), persistent=False)

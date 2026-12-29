@@ -222,12 +222,14 @@ class StreamedBlockOffloader:
                     if gpu_t.is_cuda:
                         gpu_t.record_stream(cur_s)
         if idx in self._resident:
-            cur_s = torch.cuda.current_stream(self.compute_device) if self.use_cuda else None
+            evict_s: torch.cuda.Stream | None = (
+                torch.cuda.current_stream(self.compute_device) if self.use_cuda else None
+            )
             for owner, key, kind, cpu_t in self._slots[idx]:
-                if cur_s is not None:
+                if evict_s is not None:
                     cur_t = self._current(owner, key, kind)
                     if cur_t.is_cuda:
-                        cur_t.record_stream(cur_s)
+                        cur_t.record_stream(evict_s)
                 self._assign(owner, key, kind, cpu_t)
             self._resident.discard(idx)
 

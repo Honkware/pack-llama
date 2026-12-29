@@ -249,7 +249,7 @@ def project_to_common_subspace(
 
     # Build common eigenbasis from trace-normalized average so high-energy pools do not dominate.
     norm_mats = [a / max(float(np.trace(a)) / max(1, d), 1e-18) for a in sym]
-    mean_h = sum(norm_mats) / float(len(norm_mats))
+    mean_h = np.mean(np.stack(norm_mats, axis=0), axis=0)
     mean_h = 0.5 * (mean_h + mean_h.T)
     _evals, evecs = np.linalg.eigh(mean_h)
     vr = evecs[:, -r:]
@@ -807,11 +807,8 @@ def run_activation_vjp_probe(
         active_layers = sorted({l_idx for l_idx, _role, _nm, _m in hooked_specs})
         routers = _discover_moe_routers(model)
 
-        embed_mod = (
-            model.get_input_embeddings()
-            if callable(getattr(model, "get_input_embeddings", None))
-            else None
-        )
+        get_emb_fn = getattr(model, "get_input_embeddings", None)
+        embed_mod = get_emb_fn() if callable(get_emb_fn) else None
         if not isinstance(embed_mod, torch.nn.Module):
             embed_mod = next(
                 (m for m in model.modules() if isinstance(m, torch.nn.Embedding)), None

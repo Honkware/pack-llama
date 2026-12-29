@@ -1661,7 +1661,9 @@ def solve_optimal_cal_mix(
 
         if subspace_rank > 0 and d > int(subspace_rank):
             r = int(subspace_rank)
-            mean_h = sum(damped_p) / len(damped_p) + sum(norm_q) / len(norm_q)
+            mean_h = np.mean(np.stack(damped_p, axis=0), axis=0) + np.mean(
+                np.stack(norm_q, axis=0), axis=0
+            )
             mean_h = 0.5 * (mean_h + mean_h.T)
             evals, evecs = np.linalg.eigh(mean_h)
             vr = evecs[:, -r:]

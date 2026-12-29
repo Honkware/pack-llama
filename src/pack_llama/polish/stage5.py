@@ -257,6 +257,9 @@ class _ScaledFrozenLinear(torch.nn.Module):
         train_bias: bool = True,
     ) -> None:
         super().__init__()
+        self.w_unit: torch.Tensor
+        self.svh_base: torch.Tensor
+        self.suh_base: torch.Tensor | None
         self.register_buffer("w_unit", w_unit_oi.detach().to(torch.float16), persistent=False)
         self.register_buffer(
             "svh_base", svh_init.detach().to(torch.float32).clone(), persistent=False
@@ -267,13 +270,14 @@ class _ScaledFrozenLinear(torch.nn.Module):
                 "suh_base", suh_init.detach().to(torch.float32).clone(), persistent=False
             )
             if train_suh:
+                assert self.suh_base is not None
                 self.suh_delta: torch.nn.Parameter | None = torch.nn.Parameter(
                     torch.zeros_like(self.suh_base)
                 )
             else:
                 self.suh_delta = None
         else:
-            self.suh_base: torch.Tensor | None = None
+            self.suh_base = None
             self.suh_delta = None
         if bias_init is not None:
             if train_bias:
@@ -345,6 +349,9 @@ class _CompressedEXL3Linear(torch.nn.Module):
         super().__init__()
         from types import SimpleNamespace
 
+        self.trellis: torch.Tensor
+        self.svh_base: torch.Tensor
+        self.suh_base: torch.Tensor
         is_packed = w_or_trellis.ndim == 3 and w_or_trellis.dtype == torch.int16
         store_t = w_or_trellis.detach() if is_packed else w_or_trellis.detach().to(torch.float32)
         self.register_buffer("trellis", store_t, persistent=False)
@@ -1407,7 +1414,7 @@ def run_exl3_torch_polish(
             w = getattr(mod, "weight", None)
             w_key = f"{name}.weight"
             w_disk = _load_key(w_key)
-            if isinstance(w, torch.Tensor) and w.ndim == 1 and w_disk is not None:
+            if isinstance(w, torch.nn.Parameter) and w.ndim == 1 and w_disk is not None:
                 w.data = w_disk.detach().to(device=param_dev, dtype=torch.float32).clone()
                 w.requires_grad_(True)
                 trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None))
@@ -1533,6 +1540,7 @@ def run_exl3_torch_polish(
     ) -> tuple[dict[str, float], float] | dict[str, float]:
         kls: list[torch.Tensor] = []
         val_hiddens: list[torch.Tensor] = []
+        assert lm_head_w is not None
         with torch.no_grad(), TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
             for idx, batch in enumerate(val_batches):
                 if use_stream and stream_offloader is not None and stream_blocks is not None:

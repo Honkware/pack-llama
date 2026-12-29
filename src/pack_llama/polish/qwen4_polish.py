@@ -497,6 +497,7 @@ class _FrozenCastLinear(nn.Module):
         bias: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
+        self.weight: torch.Tensor
         self.register_buffer("weight", weight.detach().clone(), persistent=False)
         if bias is not None:
             self.register_buffer("bias", bias.detach().clone(), persistent=False)
@@ -532,6 +533,9 @@ class _Qwen4FallbackCompressedLinear(nn.Module):
         super().__init__()
         from types import SimpleNamespace
 
+        self.trellis: torch.Tensor
+        self.svh_base: torch.Tensor
+        self.suh_base: torch.Tensor
         is_packed = w_or_trellis.ndim == 3 and w_or_trellis.dtype == torch.int16
         store_t = w_or_trellis.detach() if is_packed else w_or_trellis.detach().to(torch.float32)
         self.register_buffer("trellis", store_t, persistent=False)
@@ -618,6 +622,8 @@ class Qwen4GatedResidual(nn.Module):
             norm_w.detach().float().reshape(self.hc_mult, self.hidden_size).clone()
         )
         # HC projections are strictly frozen during Qwen4 polish.
+        self.down_w: torch.Tensor
+        self.up_w: torch.Tensor
         self.register_buffer("down_w", down_w.detach().float().clone(), persistent=False)
         self.register_buffer("up_w", up_w.detach().float().clone(), persistent=False)
         if self.use_combine and inject_w is not None:
@@ -638,7 +644,7 @@ class Qwen4GatedResidual(nn.Module):
             post = 2.0 * torch.sigmoid(F.linear(flat, self.inject_w.float()) / h_scale)
         return post, mixed
 
-    def apply(
+    def apply(  # type: ignore[override]
         self,
         streams: torch.Tensor,
         y: torch.Tensor,
@@ -689,6 +695,7 @@ class Qwen4PLELayer(nn.Module):
         cw = conv_w.detach().float()
         if cw.ndim == 2:
             cw = cw.unsqueeze(1)
+        self.conv_w: torch.Tensor
         self.register_buffer("conv_w", cw.contiguous(), persistent=False)
         self.conv_kernel_size = int(cw.shape[-1])
         self.conv_state_len = max(self.conv_kernel_size - 1, 0) * self.conv_dilation
@@ -802,6 +809,9 @@ class Qwen4GDNLayer(nn.Module):
         cw = conv1d_w.detach().float()
         if cw.ndim == 2:
             cw = cw.unsqueeze(1)
+        self.conv1d_w: torch.Tensor
+        self.a_log: torch.Tensor
+        self.dt_bias: torch.Tensor
         self.register_buffer("conv1d_w", cw.contiguous(), persistent=False)
         if conv1d_bias is not None:
             self.register_buffer(
@@ -891,6 +901,8 @@ class Qwen4QSAIndexerLite(nn.Module):
         self.scale = 1.0 / math.sqrt(float(self.head_dim))
         self.rms_eps = float(rms_eps)
         self.index_qk_proj = index_qk_proj
+        self.q_norm_w: torch.Tensor
+        self.k_norm_w: torch.Tensor
         self.register_buffer("q_norm_w", q_norm_w.detach().float().clone(), persistent=False)
         self.register_buffer("k_norm_w", k_norm_w.detach().float().clone(), persistent=False)
 
@@ -1059,6 +1071,7 @@ class Qwen4MoEMLP(nn.Module):
         grouped_experts: Qwen4GroupedMoEExperts | None = None,
     ) -> None:
         super().__init__()
+        self.router_w: torch.Tensor
         self.register_buffer("router_w", router_w.detach().float().clone(), persistent=False)
         self.top_k = int(top_k)
         self.experts = nn.ModuleList(experts)
@@ -1594,7 +1607,7 @@ def _build_qwen4_runner_from_shards(
             bias_t = _get_tensor(f"{key_prefix}.bias")
             can_comp = _HAS_EXLLAMAV3_EXT and target_dev.type == "cuda"
             if can_comp:
-                mod = compressed_linear_cls(
+                mod: Any = compressed_linear_cls(
                     trellis.to(target_dev),
                     svh.to(target_dev),
                     suh.to(target_dev),
@@ -1742,6 +1755,7 @@ def _build_qwen4_runner_from_shards(
                 norm_w=nw_t.to(l_dev),
                 gate_activation=cfg.output_gate_type,
             ).to(l_dev)
+            assert isinstance(attn_mod, Qwen4GDNLayer)
             trainable.append(
                 (
                     f"{ak}.norm.weight",
@@ -2271,7 +2285,11 @@ def run_qwen4_exl3_polish(
             if blk.ple is not None:
                 if precomputed_ple is not None and li in precomputed_ple:
                     ple_emb_li = precomputed_ple[li]
-                elif ple_hist is not None and blk.ple._ple_embedding_fn is not None:
+                elif (
+                    ple_hist is not None
+                    and isinstance(blk.ple, Qwen4PLELayer)
+                    and blk.ple._ple_embedding_fn is not None
+                ):
                     with torch.no_grad():
                         ple_emb_li = blk.ple._ple_embedding_fn(ple_hist)
             do_ckpt = bool(
@@ -2383,7 +2401,7 @@ def run_qwen4_exl3_polish(
                 ple_hist = _build_ple_hist(ids_cpu)
                 entry: dict[int, torch.Tensor] = {}
                 for li, blk in enumerate(blocks):
-                    if blk.ple is not None and blk.ple._ple_embedding_fn is not None:
+                    if isinstance(blk.ple, Qwen4PLELayer) and blk.ple._ple_embedding_fn is not None:
                         entry[li] = blk.ple._ple_embedding_fn(ple_hist).detach().cpu()
                 val_ple_cache.append(entry)
 

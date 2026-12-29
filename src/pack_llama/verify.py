@@ -296,14 +296,16 @@ def _normalize_token_batches(
     if not seq:
         return []
     if isinstance(seq[0], (list, tuple, torch.Tensor)):
-        return [
-            [
-                int(x)
-                for x in (row.detach().cpu().tolist() if isinstance(row, torch.Tensor) else row)
-            ]
-            for row in seq
-        ]
-    return [[int(x) for x in seq]]
+        out: list[list[int]] = []
+        for row in seq:
+            if isinstance(row, torch.Tensor):
+                out.append([int(x) for x in row.detach().cpu().tolist()])
+            elif isinstance(row, (list, tuple)):
+                out.append([int(x) for x in row])
+            else:
+                out.append([int(row)])  # type: ignore[call-overload]
+        return out
+    return [[int(x) for x in seq]]  # type: ignore[call-overload]
 
 
 def compute_divergence_64(
