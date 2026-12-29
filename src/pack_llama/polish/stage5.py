@@ -706,19 +706,51 @@ def _build_skeleton_from_quant_dir(
     already present in quant_dir (leaving quantized linear weights as tiny placeholders
     until Pass 2 swaps them for _CompressedEXL3Linear). Returns None if unsupported.
     """
+    import transformers as _tf
     from safetensors import safe_open
     from transformers import AutoConfig, AutoModelForCausalLM
 
     try:
         cfg = AutoConfig.from_pretrained(str(ref_dir), trust_remote_code=True)
+        mdl: torch.nn.Module | None = None
         with torch.device("meta"):
-            mdl = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+            try:
+                mdl = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+            except (ValueError, KeyError):
+                for cls_name in (
+                    "AutoModelForImageTextToText",
+                    "AutoModelForVision2Seq",
+                    "AutoModel",
+                ):
+                    cls_obj = getattr(_tf, cls_name, None)
+                    from_cfg = getattr(cls_obj, "from_config", None) if cls_obj is not None else None
+                    if not callable(from_cfg):
+                        continue
+                    try:
+                        mdl = from_cfg(cfg, trust_remote_code=True)
+                        break
+                    except (ValueError, KeyError):
+                        continue
+        if mdl is None:
+            return None
     except (ValueError, RuntimeError, OSError, ImportError, TypeError, AttributeError):
         return None
 
     # Identify non-trellis keys supplied by quant_dir (exclude .trellis/.suh/.svh/.mcg/.mul1).
     quant_bases = {k[: -len(".trellis")] for k in shard_map if k.endswith(".trellis")}
     shard_cache: dict[str, dict[str, torch.Tensor]] = {}
+    non_text_tokens = (
+        "vision_tower",
+        "vision_encoder",
+        "vision_model",
+        "visual.",
+        "v.blk.",
+        "multi_modal_projector",
+        "mm_projector",
+        "merger",
+        "vision_language_adapter",
+        "mtp",
+    )
 
     def _load_q(key: str) -> torch.Tensor | None:
         rel = shard_map.get(key)
@@ -745,6 +777,15 @@ def _build_skeleton_from_quant_dir(
             if q_val is not None and tuple(q_val.shape) == tuple(param.shape):
                 mod._parameters[pname] = torch.nn.Parameter(
                     q_val.detach().to(device="cpu", dtype=load_dt), requires_grad=False
+                )
+            elif full_key.endswith("lm_head.weight") or any(
+                tok in full_key.lower() for tok in non_text_tokens
+            ):
+                # Stage-5 text polish streams text decoder blocks only and supplies lm_head_w
+                # separately from Pass 1; stub unused vision/MTP or tied lm_head meta weights.
+                stub_dt = load_dt if param.is_floating_point() else param.dtype
+                mod._parameters[pname] = torch.nn.Parameter(
+                    torch.empty((1,), dtype=stub_dt, device="cpu"), requires_grad=False
                 )
             else:
                 # Required non-trellis weight missing from quant_dir -> abort skeleton safely.

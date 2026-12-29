@@ -10,6 +10,7 @@ Tier 2 module: may import only Tier 0-2 modules (``calibrate``, ``yaqa_fast``).
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import re
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,18 @@ from .yaqa_fast import is_gdn_recurrent_in_key
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h)\.(\d+)(?:\.|$)")
 _GDN_LAYER_TOKENS = ("linear", "gdn", "recurrent", "deltanet", "ssm", "mamba")
 _QSA_LAYER_TOKENS = ("full", "qsa", "softmax", "global", "attention", "attn")
+_EXCLUDED_NON_TEXT_TOKENS = (
+    "vision_tower",
+    "vision_encoder",
+    "vision_model",
+    "visual.",
+    "v.blk.",
+    "multi_modal_projector",
+    "mm_projector",
+    "merger",
+    "vision_language_adapter",
+    "mtp",
+)
 
 
 def _evenly_spaced_pick(candidates: Sequence[int], count: int) -> list[int]:
@@ -197,9 +210,18 @@ def _is_routed_expert_linear(name: str) -> bool:
     return ".experts." in low
 
 
+def _is_excluded_non_text_module(name: str) -> bool:
+    low = name.strip().lower()
+    if low == "visual" or low.endswith(".visual"):
+        return True
+    return any(tok in low for tok in _EXCLUDED_NON_TEXT_TOKENS)
+
+
 def _is_target_probe_linear(name: str, mod: torch.nn.Module) -> str | None:
     """Return 'attn_o' or 'mlp' for hooked linear projections, else None."""
     if not isinstance(mod, torch.nn.Linear):
+        return None
+    if _is_excluded_non_text_module(name):
         return None
     if is_gdn_recurrent_in_key(name):
         return None
@@ -222,12 +244,18 @@ def _is_target_probe_linear(name: str, mod: torch.nn.Module) -> str | None:
 
 def _infer_num_layers(model: torch.nn.Module) -> int:
     cfg = getattr(model, "config", None)
-    for attr in ("num_hidden_layers", "n_layer", "num_layers"):
-        val = getattr(cfg, attr, None)
-        if isinstance(val, int) and val > 0:
-            return val
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    for c_obj in (text_cfg, cfg):
+        if c_obj is None:
+            continue
+        for attr in ("num_hidden_layers", "n_layer", "num_layers"):
+            val = getattr(c_obj, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
     found: set[int] = set()
     for name, _mod in model.named_modules():
+        if _is_excluded_non_text_module(name):
+            continue
         idx = _extract_layer_idx(name)
         if idx is not None:
             found.add(idx)
@@ -238,9 +266,28 @@ def _infer_num_layers(model: torch.nn.Module) -> int:
 
 def _infer_layer_types(model: torch.nn.Module, num_layers: int) -> list[str] | None:
     cfg = getattr(model, "config", None)
-    raw = getattr(cfg, "layer_types", None)
-    if isinstance(raw, (list, tuple)) and len(raw) == num_layers:
-        return [str(x) for x in raw]
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    for c_obj in (text_cfg, cfg):
+        if c_obj is None:
+            continue
+        raw = getattr(c_obj, "layer_types", None)
+        if isinstance(raw, (list, tuple)) and len(raw) == num_layers:
+            return [str(x) for x in raw]
+    return None
+
+
+def _resolve_image_token_id(model: torch.nn.Module, image_token_id: int | None) -> int | None:
+    if image_token_id is not None:
+        return int(image_token_id)
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    for c_obj in (cfg, text_cfg):
+        if c_obj is None:
+            continue
+        for attr in ("image_token_id", "image_token_index"):
+            val = getattr(c_obj, attr, None)
+            if isinstance(val, int):
+                return val
     return None
 
 
@@ -249,6 +296,8 @@ def _discover_moe_routers(model: torch.nn.Module) -> list[tuple[int, str, torch.
     routers: list[tuple[int, str, torch.nn.Module]] = []
     seen_ids: set[int] = set()
     for name, mod in model.named_modules():
+        if _is_excluded_non_text_module(name):
+            continue
         if not hasattr(mod, "experts"):
             continue
         gate = getattr(mod, "gate", None)
@@ -415,14 +464,119 @@ def _finalize_cov(
     return cov
 
 
+def _call_from_pretrained(
+    cls_obj: Any,
+    model_path: str,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+    use_device_map: bool,
+) -> tuple[torch.nn.Module, bool]:
+    from_pt = getattr(cls_obj, "from_pretrained", None)
+    if not callable(from_pt):
+        raise ValueError(f"{cls_obj!r} has no callable from_pretrained")
+
+    attempts: list[tuple[dict[str, Any], bool]] = []
+    if use_device_map:
+        attempts.append(
+            (
+                {
+                    "dtype": dtype,
+                    "low_cpu_mem_usage": True,
+                    "trust_remote_code": True,
+                    "device_map": {"": device},
+                },
+                True,
+            )
+        )
+        attempts.append(
+            (
+                {
+                    "torch_dtype": dtype,
+                    "low_cpu_mem_usage": True,
+                    "trust_remote_code": True,
+                    "device_map": {"": device},
+                },
+                True,
+            )
+        )
+    attempts.append(
+        (
+            {
+                "dtype": dtype,
+                "low_cpu_mem_usage": True,
+                "trust_remote_code": True,
+            },
+            False,
+        )
+    )
+    attempts.append(
+        (
+            {
+                "torch_dtype": dtype,
+                "low_cpu_mem_usage": True,
+                "trust_remote_code": True,
+            },
+            False,
+        )
+    )
+    attempts.append(({"dtype": dtype}, False))
+    attempts.append(({"torch_dtype": dtype}, False))
+
+    last_sig_err: Exception | None = None
+    for kw, placed in attempts:
+        try:
+            return from_pt(model_path, **kw), placed
+        except (TypeError, ImportError) as exc:
+            last_sig_err = exc
+            continue
+        except ValueError as exc:
+            if placed and ("accelerate" in str(exc).lower() or "device_map" in str(exc).lower()):
+                last_sig_err = exc
+                continue
+            raise
+    if last_sig_err is not None:
+        raise last_sig_err
+    return from_pt(model_path), False
+
+
 def _load_model_from_dir(model_dir: str | Path, device: torch.device) -> torch.nn.Module:
-    from transformers import AutoModelForCausalLM
+    import transformers as _tf
 
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(str(model_dir), torch_dtype=dtype)
-    model.to(device)
-    model.eval()
-    return model
+    has_accelerate = importlib.util.find_spec("accelerate") is not None
+    use_device_map = device.type == "cuda" and has_accelerate
+    model_path = str(model_dir)
+
+    last_exc: Exception | None = None
+    for cls_name in (
+        "AutoModelForCausalLM",
+        "AutoModelForImageTextToText",
+        "AutoModelForVision2Seq",
+        "AutoModel",
+    ):
+        cls_obj = getattr(_tf, cls_name, None)
+        if cls_obj is None:
+            continue
+        try:
+            model, placed = _call_from_pretrained(
+                cls_obj,
+                model_path,
+                dtype=dtype,
+                device=device,
+                use_device_map=use_device_map,
+            )
+            if not placed:
+                model.to(device)
+            model.eval()
+            return model
+        except (ValueError, KeyError, OSError) as exc:
+            last_exc = exc
+            continue
+
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError(f"Could not load model from {model_dir}")
 
 
 def run_activation_vjp_probe(
@@ -486,6 +640,7 @@ def run_activation_vjp_probe(
     try:
         num_layers = _infer_num_layers(model)
         eff_layer_types = layer_types if layer_types is not None else _infer_layer_types(model, num_layers)
+        eff_image_token_id = _resolve_image_token_id(model, image_token_id)
         probe_layers = select_probe_layers(arch, num_layers, layer_types=eff_layer_types)
         probe_layer_set = set(probe_layers)
 
@@ -504,15 +659,26 @@ def run_activation_vjp_probe(
         if not hooked_specs:
             # Fallback for ultra-minimal mocks lacking layer indices in module names.
             for mod_name, mod in model.named_modules():
-                if isinstance(mod, torch.nn.Linear) and not is_gdn_recurrent_in_key(mod_name):
+                if (
+                    isinstance(mod, torch.nn.Linear)
+                    and not is_gdn_recurrent_in_key(mod_name)
+                    and not _is_excluded_non_text_module(mod_name)
+                ):
                     hooked_specs.append((0, "mlp", mod_name, mod))
             probe_layers = [0]
 
         active_layers = sorted({l_idx for l_idx, _role, _nm, _m in hooked_specs})
         routers = _discover_moe_routers(model)
 
-        embed_mod = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        embed_mod = (
+            model.get_input_embeddings()
+            if callable(getattr(model, "get_input_embeddings", None))
+            else None
+        )
+        if not isinstance(embed_mod, torch.nn.Module):
+            embed_mod = next((m for m in model.modules() if isinstance(m, torch.nn.Embedding)), None)
         accepts_inputs_embeds = embed_mod is not None and _forward_accepts_kwarg(model, "inputs_embeds")
+        accepts_input_ids = _forward_accepts_kwarg(model, "input_ids")
         accepts_use_cache = _forward_accepts_kwarg(model, "use_cache")
 
         def _run_bucket(bucket_name: str, items: Sequence[Any], mm_items: Sequence[Any] | None, seed_base: int) -> dict[str, Any]:
@@ -523,7 +689,7 @@ def run_activation_vjp_probe(
                     _normalize_batch_item(
                         item,
                         max_seq_len=max_seq_len,
-                        image_token_id=image_token_id,
+                        image_token_id=eff_image_token_id,
                         alpha_vis=alpha_vis,
                         processor=processor,
                         is_multimodal=False,
@@ -535,7 +701,7 @@ def run_activation_vjp_probe(
                         _normalize_batch_item(
                             item,
                             max_seq_len=max_seq_len,
-                            image_token_id=image_token_id,
+                            image_token_id=eff_image_token_id,
                             alpha_vis=alpha_vis,
                             processor=processor,
                             is_multimodal=True,
@@ -627,6 +793,15 @@ def run_activation_vjp_probe(
 
                 return _rhook
 
+            def _force_embed_grad(
+                _m: torch.nn.Module, _inp: tuple[Any, ...], out: Any
+            ) -> Any:
+                if isinstance(out, torch.Tensor) and out.is_floating_point():
+                    # Clone after requires_grad_(True) so in-place VLM visual scatter
+                    # (inputs_embeds[mask] = image_embeds) operates on a non-leaf tensor.
+                    return out.detach().requires_grad_(True).clone()
+                return out
+
             handles: list[Any] = []
             for _l_idx, _role, mod_name, mod in hooked_specs:
                 handles.append(mod.register_forward_hook(_make_probe_hook(mod_name)))
@@ -635,9 +810,6 @@ def run_activation_vjp_probe(
 
             embed_hook_handle = None
             if not accepts_inputs_embeds and embed_mod is not None:
-                def _force_embed_grad(_m: torch.nn.Module, _inp: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
-                    return out.detach().requires_grad_(True)
-
                 embed_hook_handle = embed_mod.register_forward_hook(_force_embed_grad)
                 handles.append(embed_hook_handle)
 
@@ -656,11 +828,30 @@ def run_activation_vjp_probe(
                     if accepts_use_cache:
                         call_kw["use_cache"] = False
 
-                    if accepts_inputs_embeds and embed_mod is not None:
+                    def _call_with_input_ids(kw_map: dict[str, Any] = call_kw, tok_ids: torch.Tensor = ids) -> Any:
+                        tmp_handle = None
+                        if embed_hook_handle is None and embed_mod is not None:
+                            tmp_handle = embed_mod.register_forward_hook(_force_embed_grad)
+                        try:
+                            if accepts_input_ids:
+                                return model(input_ids=tok_ids, **kw_map)
+                            return model(tok_ids, **kw_map)
+                        finally:
+                            if tmp_handle is not None:
+                                tmp_handle.remove()
+
+                    if (
+                        accepts_inputs_embeds
+                        and embed_mod is not None
+                        and "pixel_values" not in call_kw
+                    ):
                         emb = embed_mod(ids).detach().clone().requires_grad_(True)
-                        out = model(inputs_embeds=emb, **call_kw)
+                        try:
+                            out = model(inputs_embeds=emb, **call_kw)
+                        except (ValueError, TypeError):
+                            out = _call_with_input_ids()
                     else:
-                        out = model(ids, **call_kw)
+                        out = _call_with_input_ids()
 
                     logits = _extract_logits(out)
                     if not logits.requires_grad:

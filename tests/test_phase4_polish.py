@@ -422,3 +422,89 @@ def test_polish_subpackage_dag_acyclicity_and_tier_purity() -> None:
         text = (POLISH_DIR / fname).read_text(encoding="utf-8")
         assert "\u2014" not in text, f"em dash found in polish/{fname}"
         assert "\u2013" not in text, f"en dash found in polish/{fname}"
+
+
+def test_build_skeleton_from_quant_dir_falls_back_to_image_text_to_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from pack_llama.polish.stage5 import _build_skeleton_from_quant_dir
+
+    ref_dir = tmp_path / "ref_vlm"
+    quant_dir = tmp_path / "quant_vlm"
+    ref_dir.mkdir()
+    quant_dir.mkdir()
+
+    class _DummyVLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_tower = torch.nn.Module()
+            self.vision_tower.proj = torch.nn.Linear(4, 4, bias=False)
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Embedding(16, 8)
+            self.model.norm = torch.nn.LayerNorm(8, elementwise_affine=True, bias=False)
+            self.model.layers = torch.nn.ModuleList([torch.nn.Linear(8, 8, bias=False)])
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+    from_cfg_calls: list[str] = []
+
+    class _FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(path: str, **kwargs: Any) -> Any:
+            _ = (path, kwargs)
+            return types.SimpleNamespace(model_type="muse_glimmer")
+
+    class _FakeCausalLM:
+        @staticmethod
+        def from_config(cfg: Any, **kwargs: Any) -> torch.nn.Module:
+            _ = (cfg, kwargs)
+            from_cfg_calls.append("AutoModelForCausalLM")
+            raise ValueError(
+                "Unrecognized configuration class MuseGlimmerConfig for AutoModelForCausalLM"
+            )
+
+    class _FakeImageTextToText:
+        @staticmethod
+        def from_config(cfg: Any, **kwargs: Any) -> torch.nn.Module:
+            _ = (cfg, kwargs)
+            from_cfg_calls.append("AutoModelForImageTextToText")
+            return _DummyVLM()
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoConfig = _FakeAutoConfig  # type: ignore[attr-defined]
+    fake_tf.AutoModelForCausalLM = _FakeCausalLM  # type: ignore[attr-defined]
+    fake_tf.AutoModelForImageTextToText = _FakeImageTextToText  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    shard_name = "model.safetensors"
+    emb_w = torch.randn(16, 8, dtype=torch.float16)
+    norm_w = torch.ones(8, dtype=torch.float16)
+    trellis_stub = torch.zeros((1, 1, 4), dtype=torch.int16)
+    save_file(
+        {
+            "model.embed_tokens.weight": emb_w,
+            "model.norm.weight": norm_w,
+            "model.layers.0.trellis": trellis_stub,
+        },
+        str(quant_dir / shard_name),
+    )
+    shard_map = {
+        "model.embed_tokens.weight": shard_name,
+        "model.norm.weight": shard_name,
+        "model.layers.0.trellis": shard_name,
+    }
+
+    skel = _build_skeleton_from_quant_dir(ref_dir, quant_dir, shard_map, torch.float16)
+    assert skel is not None
+    assert from_cfg_calls == ["AutoModelForCausalLM", "AutoModelForImageTextToText"]
+    assert all(p.device.type == "cpu" for p in skel.parameters())
+    assert tuple(skel.model.layers[0].weight.shape) == (1, 1)
+    assert torch.allclose(skel.model.embed_tokens.weight, emb_w)
+    assert torch.allclose(skel.model.norm.weight, norm_w)
+
+    # Missing required text weight (embed_tokens) must still abort cleanly with None.
+    bad_map = {"model.norm.weight": shard_name, "model.layers.0.trellis": shard_name}
+    assert _build_skeleton_from_quant_dir(ref_dir, quant_dir, bad_map, torch.float16) is None
