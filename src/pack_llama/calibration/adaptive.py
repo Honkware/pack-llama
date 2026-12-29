@@ -10,6 +10,7 @@ import torch
 from safetensors.torch import load_file
 
 from .builder import _encode_text, write_multiscale_cal
+from .packing import detect_recurring_boilerplate_ngrams, iter_clean_ngrams
 from .pools import DEFAULT_STAGE1_LENGTHS, DEFAULT_STAGE5_LENGTHS
 
 _DEFAULT_STANDARD_CAL_MAX_TOKENS = 786432
@@ -285,14 +286,7 @@ def _collect_ngram_set(
     if ngram_n <= 0:
         return grams
     for row in rows:
-        t = tuple(int(x) for x in row)
-        if len(t) < ngram_n:
-            continue
-        for i in range(len(t) - ngram_n + 1):
-            g = t[i : i + ngram_n]
-            if ignore_ngrams and g in ignore_ngrams:
-                continue
-            grams.add(g)
+        grams.update(iter_clean_ngrams(row, ngram_n, ignore_ngrams))
     return grams
 
 
@@ -307,13 +301,7 @@ def _count_ngram_overlap(
         return 0
     hits = 0
     for row in rows:
-        t = tuple(int(x) for x in row)
-        if len(t) < ngram_n:
-            continue
-        for i in range(len(t) - ngram_n + 1):
-            g = t[i : i + ngram_n]
-            if ignore_ngrams and g in ignore_ngrams:
-                continue
+        for g in iter_clean_ngrams(row, ngram_n, ignore_ngrams):
             if g in ref_grams:
                 hits += 1
     return hits
@@ -332,17 +320,13 @@ def _filter_disjoint_rows(
         t = tuple(int(x) for x in row)
         if not t or t in forbidden_rows:
             continue
-        if forbidden_grams and ngram_n > 0 and len(t) >= ngram_n:
-            hit = False
-            for i in range(len(t) - ngram_n + 1):
-                g = t[i : i + ngram_n]
-                if ignore_ngrams and g in ignore_ngrams:
-                    continue
-                if g in forbidden_grams:
-                    hit = True
-                    break
-            if hit:
-                continue
+        if (
+            forbidden_grams
+            and ngram_n > 0
+            and len(t) >= ngram_n
+            and any(g in forbidden_grams for g in iter_clean_ngrams(t, ngram_n, ignore_ngrams))
+        ):
+            continue
         clean.append(list(t))
     return clean
 
@@ -797,7 +781,6 @@ def build_from_solver_weights(
     rng = random.Random(int(seed))
     ev_rows_t = [tuple(int(x) for x in r[:max_cols_all]) for r in eval_rows if len(r) > 0]
     ev_set = set(ev_rows_t)
-    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n, ignore_ngrams=ignore_ngrams)
 
     row_weights: dict[tuple[int, ...], list[float]] | None = (
         {} if token_weights_by_pool is not None else None
@@ -805,8 +788,8 @@ def build_from_solver_weights(
     row_tmasks: dict[tuple[int, ...], list[float]] | None = (
         {} if tmasks_by_pool is not None else None
     )
-    clean_pools: dict[str, list[list[int]]] = {}
-    retention_stats: dict[str, dict[str, int]] = {}
+    raw_counts: dict[str, int] = {}
+    trimmed_by_pool: dict[str, list[list[int]]] = {}
     for name in sorted(pool_rows.keys()):
         raw_list = pool_rows[name]
         w_list = token_weights_by_pool.get(name) if token_weights_by_pool is not None else None
@@ -830,14 +813,30 @@ def build_from_solver_weights(
                 row_weights[t_key] = [float(x) for x in w_list[idx][: len(trimmed)]]
             if row_tmasks is not None and m_list is not None:
                 row_tmasks[t_key] = [float(x) for x in m_list[idx][: len(trimmed)]]
-        dedup = _dedup_row_lists(trimmed_rows)
+        raw_counts[name] = len(raw_list)
+        trimmed_by_pool[name] = trimmed_rows
+
+    eff_ignore_ngrams: set[tuple[int, ...]] = set(ignore_ngrams) if ignore_ngrams else set()
+    auto_bp = detect_recurring_boilerplate_ngrams(
+        [ev_rows_t, *trimmed_by_pool.values()],
+        ngram_n=ngram_n,
+        min_doc_freq=0.5,
+        min_docs=4,
+    )
+    eff_ignore_ngrams.update(auto_bp)
+    ev_grams = _collect_ngram_set(ev_rows_t, ngram_n, ignore_ngrams=eff_ignore_ngrams)
+
+    clean_pools: dict[str, list[list[int]]] = {}
+    retention_stats: dict[str, dict[str, int]] = {}
+    for name in sorted(trimmed_by_pool.keys()):
+        dedup = _dedup_row_lists(trimmed_by_pool[name])
         n_before_ev = len(dedup)
         if ev_set or ev_grams:
             dedup = _filter_disjoint_rows(
-                dedup, ev_grams, ev_set, ngram_n, ignore_ngrams=ignore_ngrams
+                dedup, ev_grams, ev_set, ngram_n, ignore_ngrams=eff_ignore_ngrams
             )
         retention_stats[name] = {
-            "raw": len(raw_list),
+            "raw": raw_counts[name],
             "dedup": n_before_ev,
             "after_eval_decontam": len(dedup),
         }
@@ -948,14 +947,14 @@ def build_from_solver_weights(
             ord_seed=seed + 1,
         )
         val_set = {tuple(r) for r in va_rows}
-        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=ignore_ngrams)
+        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=eff_ignore_ngrams)
         rem_pools = {
             k: _filter_disjoint_rows(
                 clean_pools[k][val_doc_quotas.get(k, 0) :],
                 val_grams,
                 val_set,
                 ngram_n,
-                ignore_ngrams=ignore_ngrams,
+                ignore_ngrams=eff_ignore_ngrams,
             )
             for k in sorted(clean_pools.keys())
         }
@@ -978,14 +977,14 @@ def build_from_solver_weights(
             ord_seed=seed + 1,
         )
         val_set = {tuple(r) for r in va_rows}
-        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=ignore_ngrams)
+        val_grams = _collect_ngram_set(va_rows, ngram_n, ignore_ngrams=eff_ignore_ngrams)
         rem_pools = {
             k: _filter_disjoint_rows(
                 clean_pools[k][val_q.get(k, 0) :],
                 val_grams,
                 val_set,
                 ngram_n,
-                ignore_ngrams=ignore_ngrams,
+                ignore_ngrams=eff_ignore_ngrams,
             )
             for k in sorted(clean_pools.keys())
         }
@@ -1032,7 +1031,7 @@ def build_from_solver_weights(
         va_rows,
         ev_rows_t,
         ngram_n=ngram_n,
-        ignore_ngrams=ignore_ngrams,
+        ignore_ngrams=eff_ignore_ngrams,
         raise_on_overlap=True,
     )
     write_multiscale_cal(
@@ -1068,6 +1067,8 @@ def build_from_solver_weights(
         "weights_used": {k: round(v, 6) for k, v in norm_w.items()},
         "has_token_weights": uniq_tr_weights is not None,
         "has_tmask": uniq_tr_tmasks is not None,
+        "auto_boilerplate_ngrams": len(auto_bp),
+        "effective_ignore_ngrams": len(eff_ignore_ngrams),
         "pool_retention": retention_stats,
         "disjoint_audit": audit_s1,
     }
@@ -1121,7 +1122,7 @@ def build_from_solver_weights(
             va_rows,
             ev_rows_t,
             ngram_n=ngram_n,
-            ignore_ngrams=ignore_ngrams,
+            ignore_ngrams=eff_ignore_ngrams,
             raise_on_overlap=True,
         )
         write_multiscale_cal(

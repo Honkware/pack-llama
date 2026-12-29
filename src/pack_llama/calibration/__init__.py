@@ -26,7 +26,10 @@ from .builder import (
 from .packing import (
     build_assistant_token_weights,
     build_template_boilerplate_ngrams,
+    detect_recurring_boilerplate_ngrams,
+    detect_shared_prefix_len,
     interleave_length_blocked,
+    iter_clean_ngrams,
     pack_pool_documents,
 )
 from .solver import solve_optimal_cal_mix, solve_polish_cal_mix
@@ -41,8 +44,11 @@ __all__ = [
     "build_model_adapted_cal_pack",
     "build_template_boilerplate_ngrams",
     "build_vlm_token_weights",
+    "detect_recurring_boilerplate_ngrams",
+    "detect_shared_prefix_len",
     "interleave_length_blocked",
     "interleave_stratified_rows",
+    "iter_clean_ngrams",
     "load_auto_cal_rows",
     "load_balanced_anchor_rows",
     "pack_dual_tau_teacher",

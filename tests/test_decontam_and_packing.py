@@ -163,3 +163,82 @@ def test_length_blocked_interleave_and_build_persists_tmask_and_pools(tmp_path: 
         meta = sf.metadata() or {}
         assert "pool_names" in meta
         assert sf.get_tensor("lengths").min().item() >= 256
+
+
+def test_boilerplate_token_mask_eliminates_15_plus_1_boundary_collisions() -> None:
+    header = list(range(9000, 9024))
+    # All eval and clean rows share the 24-token header + identical first user word (777).
+    eval_rows = [header + [777] + list(range(1000 + i * 50, 1040 + i * 50)) for i in range(4)]
+    cal_clean = header + [777] + list(range(5000, 5040))
+    cal_leaked = header + [777] + eval_rows[0][25:]
+
+    ignore = {tuple(header[i : i + 16]) for i in range(len(header) - 16 + 1)}
+    ev_grams: set[tuple[int, ...]] = set()
+    for r in eval_rows:
+        for i in range(len(r) - 16 + 1):
+            g = tuple(r[i : i + 16])
+            if g not in ignore:
+                ev_grams.add(g)
+    # Without token-level masking, the raw 15+1 boundary gram IS in ev_grams.
+    assert tuple(header[-15:] + [777]) in ev_grams
+
+    from pack_llama.calibration.adaptive import _collect_ngram_set
+
+    masked_ev_grams = _collect_ngram_set(eval_rows, 16, ignore_ngrams=ignore)
+    assert tuple(header[-15:] + [777]) not in masked_ev_grams
+
+    kept = _filter_disjoint_rows(
+        [cal_clean, cal_leaked],
+        masked_ev_grams,
+        {tuple(r) for r in eval_rows},
+        ngram_n=16,
+        ignore_ngrams=ignore,
+    )
+    assert kept == [cal_clean]
+    audit = verify_cal_disjointness(kept, eval_rows, ngram_n=16, ignore_ngrams=ignore)
+    assert audit["passed"] is True
+
+
+def test_auto_recurring_boilerplate_handles_dynamic_headers_and_packed_rows(tmp_path: Path) -> None:
+    # Dynamic date token differs between eval (23) and on_policy (29), plus identical 1st word (777).
+    hdr_eval = list(range(8000, 8008)) + [23] + list(range(8010, 8034))
+    hdr_op = list(range(8000, 8008)) + [29] + list(range(8010, 8034))
+    eval_rows = [hdr_eval + [777] + list(range(1000 + i * 200, 1180 + i * 200)) for i in range(6)]
+    op_clean = [hdr_op + [777] + list(range(5000 + i * 200, 5180 + i * 200)) for i in range(16)]
+    op_leaked = [
+        hdr_op + [777] + eval_rows[0][len(hdr_eval) + 1 :],
+        hdr_op + [777] + eval_rows[1][len(hdr_eval) + 1 :],
+    ]
+    web_rows = [[20000 + i * 200 + j for j in range(180)] for i in range(16)]
+
+    out_tr = tmp_path / "tr_auto.safetensors"
+    out_va = tmp_path / "va_auto.safetensors"
+    audit = build_from_solver_weights(
+        out_tr,
+        out_va,
+        pool_rows={"web_prose": web_rows, "on_policy": op_clean + op_leaked},
+        weights={"web_prose": 0.5, "on_policy": 0.5},
+        n_train=8,
+        n_val=4,
+        stage1_lengths=((256, 0.5), (512, 0.5)),
+        eval_rows=eval_rows,
+        eos_token_id=2,
+        pack_documents=True,
+        length_block_size=4,
+        strict_pool_balance=True,
+        seed=7,
+    )
+    assert audit["disjoint_audit"]["passed"] is True
+    assert audit["auto_boilerplate_ngrams"] > 0
+    assert audit["pool_retention"]["on_policy"]["after_eval_decontam"] == 16
+
+
+def test_detect_shared_prefix_len() -> None:
+    from pack_llama.calibration.packing import detect_shared_prefix_len
+
+    hdr = list(range(7000, 7048))
+    chat_rows = [hdr + [100 + i * 5 + j for j in range(20)] for i in range(8)]
+    assert detect_shared_prefix_len(chat_rows, min_rows=4) == 48
+
+    diverse_rows = [[1000 + i * 100 + j for j in range(60)] for i in range(8)]
+    assert detect_shared_prefix_len(diverse_rows, min_rows=4) == 0

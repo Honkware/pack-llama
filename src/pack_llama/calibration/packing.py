@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import random
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 
@@ -31,6 +32,111 @@ def _extract_ngrams(seq: Sequence[int], ngram_n: int) -> set[tuple[int, ...]]:
     return {t[i : i + ngram_n] for i in range(len(t) - ngram_n + 1)}
 
 
+def iter_clean_ngrams(
+    seq: Sequence[int],
+    ngram_n: int,
+    ignore_ngrams: set[tuple[int, ...]] | None = None,
+) -> Iterator[tuple[int, ...]]:
+    """Yield n-grams containing zero tokens covered by any matched boilerplate n-gram."""
+    t = seq if isinstance(seq, tuple) else tuple(int(x) for x in seq)
+    n_len = len(t)
+    if ngram_n <= 0 or n_len < ngram_n:
+        return
+    if not ignore_ngrams:
+        for i in range(n_len - ngram_n + 1):
+            yield t[i : i + ngram_n]
+        return
+    bp_until = [0] * n_len
+    for i in range(n_len - ngram_n + 1):
+        if t[i : i + ngram_n] in ignore_ngrams:
+            end = i + ngram_n
+            if end > bp_until[i]:
+                bp_until[i] = end
+    cur_bp_end = 0
+    clean_run = 0
+    for pos in range(n_len):
+        if bp_until[pos] > cur_bp_end:
+            cur_bp_end = bp_until[pos]
+        if pos < cur_bp_end:
+            clean_run = 0
+        else:
+            clean_run += 1
+            if clean_run >= ngram_n:
+                yield t[pos - ngram_n + 1 : pos + 1]
+
+
+def detect_recurring_boilerplate_ngrams(
+    row_groups: Sequence[Sequence[Sequence[int]]],
+    *,
+    ngram_n: int = 16,
+    min_doc_freq: float = 0.5,
+    min_docs: int = 4,
+    max_sample_docs: int = 64,
+    max_scan_tokens: int = 2048,
+) -> set[tuple[int, ...]]:
+    """Detect template/system-header n-grams recurring across >= min_doc_freq unique rows in any group."""
+    if ngram_n <= 0 or min_docs <= 0 or max_sample_docs <= 0 or max_scan_tokens < ngram_n:
+        return set()
+    req_min = max(2, int(min_docs))
+    found: set[tuple[int, ...]] = set()
+    for group in row_groups:
+        seen: dict[tuple[int, ...], None] = {}
+        for row in group:
+            if len(row) < ngram_n:
+                continue
+            t = row if isinstance(row, tuple) else tuple(int(x) for x in row)
+            if t not in seen:
+                seen[t] = None
+                if len(seen) >= max_sample_docs:
+                    break
+        if len(seen) < req_min:
+            continue
+        sample = list(seen.keys())
+        threshold = max(int(min_docs), int(math.ceil(float(min_doc_freq) * len(sample))))
+        df: dict[tuple[int, ...], int] = {}
+        for t in sample:
+            head = t[:max_scan_tokens]
+            uniq = {head[i : i + ngram_n] for i in range(len(head) - ngram_n + 1)}
+            for g in uniq:
+                df[g] = df.get(g, 0) + 1
+        for g, cnt in df.items():
+            if cnt >= threshold:
+                found.add(g)
+    return found
+
+
+def detect_shared_prefix_len(
+    rows: Sequence[Sequence[int]],
+    *,
+    min_rows: int = 4,
+    max_prefix_len: int = 2048,
+) -> int:
+    """Return the longest common token prefix across the dominant (>=50%) row cluster, or 0."""
+    if len(rows) < max(2, int(min_rows)) or max_prefix_len <= 0:
+        return 0
+    clusters: dict[tuple[int, ...], list[Sequence[int]]] = {}
+    for r in rows:
+        if len(r) < 4:
+            continue
+        key = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+        clusters.setdefault(key, []).append(r)
+    if not clusters:
+        return 0
+    dominant = max(clusters.values(), key=len)
+    if len(dominant) < max(int(min_rows), (len(rows) + 1) // 2):
+        return 0
+    limit = min(int(max_prefix_len), min(len(r) for r in dominant))
+    first = dominant[0]
+    prefix_len = 0
+    for pos in range(limit):
+        tok0 = int(first[pos])
+        if all(int(r[pos]) == tok0 for r in dominant[1:]):
+            prefix_len = pos + 1
+        else:
+            break
+    return prefix_len
+
+
 def build_template_boilerplate_ngrams(
     tokenizer: Any,
     *,
@@ -55,30 +161,34 @@ def build_template_boilerplate_ngrams(
 
     boilerplate: set[tuple[int, ...]] = set()
     for use_system in (False, True):
-        for tv in var_sets:
-            pair_common: set[tuple[int, ...]] | None = None
-            valid_pairs = 0
-            for pair_idx in range(int(sentinel_pairs)):
-                nonce_a = f"sent_{uuid.uuid4().hex}_{pair_idx}a"
-                nonce_b = f"sent_{uuid.uuid4().hex}_{pair_idx}b"
-                nonce_c = f"sent_{uuid.uuid4().hex}_{pair_idx}c"
-                msgs: list[dict[str, str]] = []
-                if use_system:
-                    msgs.append({"role": "system", "content": f"sys_{nonce_a}"})
-                msgs.append({"role": "user", "content": f"usr_{nonce_b}"})
-                msgs.append({"role": "assistant", "content": f"ast_{nonce_c}"})
-                try:
-                    rendered = apply_fn(msgs, tokenize=False, add_generation_prompt=False, **tv)
-                except (TypeError, ValueError, KeyError):
-                    break
-                if not isinstance(rendered, str) or not rendered:
-                    break
-                ids = _encode_ids(tokenizer, rendered)
-                grams = _extract_ngrams(ids, ngram_n)
-                pair_common = grams if pair_common is None else (pair_common & grams)
-                valid_pairs += 1
-            if valid_pairs >= 2 and pair_common:
-                boilerplate.update(pair_common)
+        for add_gen in (False, True):
+            for tv in var_sets:
+                pair_common: set[tuple[int, ...]] | None = None
+                valid_pairs = 0
+                for pair_idx in range(int(sentinel_pairs)):
+                    nonce_a = f"sent_{uuid.uuid4().hex}_{pair_idx}a"
+                    nonce_b = f"sent_{uuid.uuid4().hex}_{pair_idx}b"
+                    nonce_c = f"sent_{uuid.uuid4().hex}_{pair_idx}c"
+                    msgs: list[dict[str, str]] = []
+                    if use_system:
+                        msgs.append({"role": "system", "content": f"sys_{nonce_a}"})
+                    msgs.append({"role": "user", "content": f"usr_{nonce_b}"})
+                    if not add_gen:
+                        msgs.append({"role": "assistant", "content": f"ast_{nonce_c}"})
+                    try:
+                        rendered = apply_fn(
+                            msgs, tokenize=False, add_generation_prompt=add_gen, **tv
+                        )
+                    except (TypeError, ValueError, KeyError):
+                        break
+                    if not isinstance(rendered, str) or not rendered:
+                        break
+                    ids = _encode_ids(tokenizer, rendered)
+                    grams = _extract_ngrams(ids, ngram_n)
+                    pair_common = grams if pair_common is None else (pair_common & grams)
+                    valid_pairs += 1
+                if valid_pairs >= 2 and pair_common:
+                    boilerplate.update(pair_common)
     return boilerplate
 
 
@@ -443,6 +553,9 @@ __all__ = [
     "_validate_pool_balance",
     "build_assistant_token_weights",
     "build_template_boilerplate_ngrams",
+    "detect_recurring_boilerplate_ngrams",
+    "detect_shared_prefix_len",
     "interleave_length_blocked",
+    "iter_clean_ngrams",
     "pack_pool_documents",
 ]
