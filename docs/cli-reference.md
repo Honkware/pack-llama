@@ -20,12 +20,55 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 `--effort fast` skips automatic `H_out` collection and polish, uses 128 calibration rows, and runs one Kronecker refit round. `--effort standard` uses 250 calibration rows and automatic polish selection (`POLISH_AUTO_MAX_BPW = 4.2`, `POLISH_HARD_DISABLE_BPW = 4.6`). `--effort max` enables sign search, full polish mode, and probe-free LDLQ-shaped MILP allocation.
 
+## Key Quantization Flags (`quant`, `ladder`)
+
+| Flag | Purpose |
+|---|---|
+| `--out-scales auto\|always\|never` | Policy for output-scale refitting and emission (`auto` respects Hessian availability) |
+| `--hout-pr-target <float>` | Participation-ratio floor for trace-preserving `H_out` shrinkage (`0` disables) |
+| `--hout-rho-max <float>` | Maximum retention weight during PR-targeted `H_out` shrinkage |
+| `--hout-diag-cap <float>` | Upper-tail cap on `H_out` diagonal relative to the robust positive median |
+| `--no-up-down-fold` | Disable exact pre-quant SwiGLU/GeGLU `up -> down` algebraic folding |
+| `--no-ssm-norm-fold` | Disable exact pre-quant SSM norm to `out_proj` algebraic folding |
+| `--enable-rms-norm-fold` | Enable opt-in RMSNorm input folding |
+| `--polish-train-data <path>` | Optional safetensors pack for `PolishEngine` training |
+| `--polish-val-data <path>` | Held-out primary validation safetensors for early stopping and blending |
+| `--polish-general-val <path>` | Held-out general-domain safetensors for dual-domain Pareto alpha-blend guarding |
+| `--polish-max-general-regress <float>` | Maximum relative regression permitted on general-domain validation KLD |
+| `--checkpoint-interval <sec>` | Layer checkpoint write interval during `exllamav3` conversion |
+
+## Evaluation Flags (`bench`)
+
+| Flag | Purpose |
+|---|---|
+| `--gate` | Verify stock `exllamav3` binary contract, provenance schema v3, and red-flag checks |
+| `--profile main\|unbound` | Select evaluation profile and ship-gate thresholds |
+| `--suites wiki2,owt,selfgen` | Comma-separated held-out evaluation suites |
+| `--selfgen-trace <path>` | Held-out BF16 self-generation trace JSON for `selfgen` KLD |
+| `--baseline-dir <dir>` | Optional baseline EXL3 checkpoint directory for parity comparison |
+| `--cal-path <path>` | Calibration safetensors path for disjointness verification |
+| `--kv-modes <csv>` | Comma-separated KV cache modes (default `fp16`) |
+| `--target-bpw <float>` | Target bitrate used for ship-gate thresholds |
+| `--out-json <path>` / `--out-md <path>` | Output JSON and Markdown benchmark reports |
+
 ## Common Workflows
 
 Quantize a single checkpoint with a preset config:
 
 ```bash
 pack-llama quant --config configs/max_quality.yaml -i /models/base -w /work/base -o /out/base-3.5bpw -b 3.5
+```
+
+Quantize with PR-targeted `H_out` shrinkage and dual-domain guarded polish:
+
+```bash
+pack-llama quant -i /models/base -w /work/base -o /out/base-3.5bpw -b 3.5 \
+  -hess /work/base_yaqa_hess --out-scales auto --hout-pr-target 0.05 \
+  -cd /work/cal_train.safetensors \
+  --polish-train-data /work/polish_train.safetensors \
+  --polish-val-data /work/cal_val.safetensors \
+  --polish-general-val /work/general_val.safetensors \
+  --effort max --polish auto
 ```
 
 Quantize a multi-rung ladder sharing cached prep artifacts and Hessians:
