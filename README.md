@@ -28,7 +28,7 @@
 
 - Attaches reversible in-process hooks through one fail-loud `exl3_adapter` that checks upstream symbols before patching.
 - Combines Fisher MILP bit allocation, two-sided Kronecker scale refit, block V/O balancing, and generalized `PolishEngine` scale optimization.
-- Verifies exported shards and metadata locally with provenance schema v3 checks before finishing.
+- Verifies exported shards and metadata locally with provenance checks before finishing.
 
 ## Getting Started
 

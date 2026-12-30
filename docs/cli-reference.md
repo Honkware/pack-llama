@@ -41,7 +41,7 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 | Flag | Purpose |
 |---|---|
-| `--gate` | Verify stock `exllamav3` binary contract, provenance schema v3, and red-flag checks |
+| `--gate` | Verify stock `exllamav3` binary contract, provenance metadata, and red-flag checks |
 | `--profile main\|unbound` | Select evaluation profile and ship-gate thresholds |
 | `--suites wiki2,owt,selfgen` | Comma-separated held-out evaluation suites |
 | `--selfgen-trace <path>` | Held-out BF16 self-generation trace JSON for `selfgen` KLD |
