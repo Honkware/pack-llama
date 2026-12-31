@@ -564,7 +564,7 @@ def test_collect_yaqa_partial_ckpt_resume_exact_equivalence(tmp_path: Path, monk
 
     ref_files = sorted(p.name for p in ref_dir.glob("*.safetensors"))
     res_files = sorted(p.name for p in res_dir.glob("*.safetensors"))
-    assert ref_files == res_files and len(ref_files) == 2
+    assert ref_files == res_files and len(ref_files) == 3 and "lm_head.safetensors" in ref_files
     for fname in ref_files:
         ta = load_file(str(ref_dir / fname), device="cpu")
         tb = load_file(str(res_dir / fname), device="cpu")

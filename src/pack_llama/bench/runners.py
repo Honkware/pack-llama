@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -11,11 +12,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .manifest import compute_file_sha256
 from .stats import paired_mcnemar_test, summarize_logit_metrics
 from .verify_gates import score_vlm_visual_dependence_kld
 from .verify_metrics import kv_amplification_ratio
 
 STANDARD_SUITES: tuple[str, ...] = ("wiki2", "owt", "selfgen")
+LONG_8K_SUITE: str = "long_8k"
+LONG_8K_SLICE: tuple[int, int] = (2048, 8192)
+EXTENDED_SUITES: tuple[str, ...] = ("wiki2", "owt", "selfgen", "long_8k")
 DEFAULT_KV_MODES: tuple[str, ...] = ("fp16",)
 
 
@@ -39,11 +44,67 @@ def check_baseline_bpw_parity(
     }
 
 
-def load_selfgen_trace(path: Path | str) -> list[dict[str, Any]]:
-    """Load self-generated rollout trace records from JSON or JSONL."""
+def _read_pinned_sha256(pin_path: Path) -> str:
+    raw = pin_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"Empty SHA-256 pin file: {pin_path}")
+    if raw.startswith("{"):
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or not isinstance(obj.get("sha256"), str):
+            raise ValueError(f"Invalid SHA-256 pin JSON in {pin_path}")
+        return obj["sha256"].strip().lower()
+    return raw.split()[0].strip().lower()
+
+
+def verify_selfgen_trace_sha256(
+    path: Path | str,
+    expected_sha256: str | None = None,
+    *,
+    pin_file: Path | str | None = None,
+) -> str:
+    """Compute and verify (or atomically pin) the SHA-256 digest of a self-gen trace file."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Self-gen trace file not found: {p}")
+    actual = compute_file_sha256(p).lower()
+    if expected_sha256 is not None:
+        exp = str(expected_sha256).strip().lower()
+        if not exp:
+            raise ValueError("expected_sha256 must be a non-empty hex digest")
+        if actual != exp:
+            raise ValueError(
+                f"Self-gen trace SHA-256 mismatch for {p}: expected {exp}, got {actual}"
+            )
+    if pin_file is not None:
+        pin_p = Path(pin_file).expanduser().resolve()
+        if pin_p.is_file():
+            pinned = _read_pinned_sha256(pin_p)
+            if actual != pinned:
+                raise ValueError(
+                    f"Self-gen trace SHA-256 drift against pin {pin_p}: "
+                    f"pinned {pinned}, got {actual}"
+                )
+        else:
+            pin_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = pin_p.with_suffix(pin_p.suffix + ".tmp")
+            payload = {"trace_file": p.name, "sha256": actual}
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, pin_p)
+    return actual
+
+
+def load_selfgen_trace(
+    path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    pin_file: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Load self-generated rollout trace records from JSON or JSONL with optional SHA-256 check."""
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Self-gen trace file not found: {p}")
+    if expected_sha256 is not None or pin_file is not None:
+        verify_selfgen_trace_sha256(p, expected_sha256=expected_sha256, pin_file=pin_file)
     text = p.read_text(encoding="utf-8").strip()
     if not text:
         return []
@@ -111,6 +172,68 @@ def _mean_fkl_from_logits(logits_p: torch.Tensor, logits_q: torch.Tensor) -> flo
     return float((p * (lp_p - lp_q)).sum(dim=-1).clamp(min=0.0).mean().item())
 
 
+def slice_suite_window(
+    logits_fp: torch.Tensor,
+    logits_q: torch.Tensor,
+    *,
+    target_ids: torch.Tensor | Sequence[int] | None = None,
+    baseline_logits: torch.Tensor | None = None,
+    start: int = LONG_8K_SLICE[0],
+    end: int = LONG_8K_SLICE[1],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | Sequence[int] | None,
+    torch.Tensor | None,
+    tuple[int, int],
+]:
+    """Slice logits and optional targets along the sequence axis [start:end] (e.g. [2048:8192])."""
+    if logits_fp.shape != logits_q.shape:
+        raise ValueError(
+            f"logits_fp {tuple(logits_fp.shape)} and logits_q {tuple(logits_q.shape)} must match"
+        )
+    if logits_fp.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D (T, V) or 3D (B, T, V) logits, got shape {tuple(logits_fp.shape)}")
+    seq_len = int(logits_fp.shape[-2])
+    s_i = max(0, int(start))
+    e_i = min(seq_len, int(end))
+    if e_i <= s_i:
+        raise ValueError(
+            f"Empty suite slice [{s_i}:{e_i}] for sequence length {seq_len} "
+            f"(requested [{start}:{end}])"
+        )
+    if logits_fp.ndim == 3:
+        fp_s = logits_fp[:, s_i:e_i, :]
+        q_s = logits_q[:, s_i:e_i, :]
+        base_s = baseline_logits[:, s_i:e_i, :] if baseline_logits is not None else None
+    else:
+        fp_s = logits_fp[s_i:e_i, :]
+        q_s = logits_q[s_i:e_i, :]
+        base_s = baseline_logits[s_i:e_i, :] if baseline_logits is not None else None
+
+    tgt_s: torch.Tensor | Sequence[int] | None = target_ids
+    if target_ids is not None:
+        if isinstance(target_ids, torch.Tensor):
+            if target_ids.ndim == 2 and logits_fp.ndim == 3:
+                tgt_s = target_ids[:, s_i:e_i]
+            elif target_ids.ndim == 1 and target_ids.numel() == seq_len:
+                tgt_s = target_ids[s_i:e_i]
+            elif logits_fp.ndim == 3 and target_ids.numel() == int(logits_fp.shape[0]) * seq_len:
+                tgt_s = target_ids.reshape(int(logits_fp.shape[0]), seq_len)[:, s_i:e_i]
+        else:
+            t_list = list(target_ids)
+            if len(t_list) == seq_len:
+                tgt_s = t_list[s_i:e_i]
+            elif logits_fp.ndim == 3 and len(t_list) == int(logits_fp.shape[0]) * seq_len:
+                bsz = int(logits_fp.shape[0])
+                tgt_s = [
+                    tok
+                    for b in range(bsz)
+                    for tok in t_list[b * seq_len + s_i : b * seq_len + e_i]
+                ]
+    return fp_s, q_s, tgt_s, base_s, (s_i, e_i)
+
+
 def evaluate_suite_from_logits(
     suite_name: str,
     logits_fp: torch.Tensor,
@@ -118,11 +241,34 @@ def evaluate_suite_from_logits(
     *,
     target_ids: torch.Tensor | Sequence[int] | None = None,
     baseline_logits: torch.Tensor | None = None,
+    eval_slice: tuple[int, int] | None = None,
     block_size: int | None = None,
     n_boot: int = 500,
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Score one benchmark suite from paired teacher/quant (and optional stock-EXL3) logits."""
+    sname = str(suite_name).strip().lower()
+    eff_slice = eval_slice
+    if (
+        eff_slice is None
+        and sname == LONG_8K_SUITE
+        and logits_fp.ndim in (2, 3)
+        and int(logits_fp.shape[-2]) > LONG_8K_SLICE[0]
+    ):
+        eff_slice = LONG_8K_SLICE
+
+    applied_slice: tuple[int, int] | None = None
+    seq_len_full: int | None = int(logits_fp.shape[-2]) if logits_fp.ndim in (2, 3) else None
+    if eff_slice is not None:
+        logits_fp, logits_q, target_ids, baseline_logits, applied_slice = slice_suite_window(
+            logits_fp,
+            logits_q,
+            target_ids=target_ids,
+            baseline_logits=baseline_logits,
+            start=eff_slice[0],
+            end=eff_slice[1],
+        )
+
     metrics = summarize_logit_metrics(
         logits_fp,
         logits_q,
@@ -136,6 +282,10 @@ def evaluate_suite_from_logits(
         "status": "ok",
         "metrics": metrics,
     }
+    if applied_slice is not None:
+        result["eval_slice"] = [int(applied_slice[0]), int(applied_slice[1])]
+        if seq_len_full is not None:
+            result["seq_len_full"] = seq_len_full
     if baseline_logits is not None:
         base_metrics = summarize_logit_metrics(
             logits_fp,

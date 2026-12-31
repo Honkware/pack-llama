@@ -380,8 +380,10 @@ def run_trait_trunk_polish(
                 val_ple_cache.append(entry)
 
     def _eval_runner_kld() -> dict[str, float]:
+        from ...core.pool import reference_precision
+
         kls: list[torch.Tensor] = []
-        with torch.no_grad():
+        with torch.no_grad(), reference_precision():
             for idx, batch in enumerate(eval_val_batches):
                 ple_entry = val_ple_cache[idx] if idx < len(val_ple_cache) else None
                 h_s = _forward_pre_head(batch, use_ckpt=False, precomputed_ple=ple_entry)

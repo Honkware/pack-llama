@@ -387,34 +387,66 @@ def refit_scales_kronecker_fp16(
         c_mat = cur_su.unsqueeze(1) * q_w
         hc = hin_w @ c_mat
         if hout_w is not None and hout_w.ndim == 2:
-            g_c = c_mat.T @ hc
-            m_cw = hc.T @ w_w
-            a_v = hout_w * g_c
-            a_v = 0.5 * (a_v + a_v.T)
-            rhs_v = (hout_w * m_cw).sum(dim=1)
-            del g_c, m_cw
-            ridge_v = max(1e-6 * float(a_v.diagonal().abs().mean().item()), 1e-12)
-            a_v.diagonal().add_(ridge_v)
             try:
-                l_v, info_v = torch.linalg.cholesky_ex(a_v)
-                if int(info_v.item()) == 0:
-                    sv_next = torch.cholesky_solve(rhs_v.unsqueeze(-1), l_v).squeeze(-1)
-                else:
-                    sv_next = torch.linalg.solve(a_v, rhs_v)
-                del l_v, info_v
+                g_c = c_mat.T @ hc
+                m_cw = hc.T @ w_w
+                a_v = hout_w * g_c
+                a_v = 0.5 * (a_v + a_v.T)
+                rhs_v = (hout_w * m_cw).sum(dim=1)
+                del g_c, m_cw
+                ridge_v = max(1e-6 * float(a_v.diagonal().abs().mean().item()), 1e-12)
+                a_v.diagonal().add_(ridge_v)
+                try:
+                    l_v, info_v = torch.linalg.cholesky_ex(a_v)
+                    if int(info_v.item()) == 0:
+                        sv_next = torch.cholesky_solve(rhs_v.unsqueeze(-1), l_v).squeeze(-1)
+                    else:
+                        sv_next = torch.linalg.solve(a_v, rhs_v)
+                    del l_v, info_v
+                except RuntimeError:
+                    sv_next = cur_sv
+                if zv_mask is not None:
+                    sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
+                cand_sv16 = _project_v_fp16(sv_next)
+                v_w = cand_sv16.to(work_dtype)
+                cand_loss = (
+                    float((v_w * (a_v @ v_w)).sum(dtype=torch.float64).item())
+                    - ridge_v * float((v_w * v_w).sum(dtype=torch.float64).item())
+                    - 2.0 * float((v_w * rhs_v).sum(dtype=torch.float64).item())
+                    + den_loss
+                )
+                del a_v, rhs_v
             except RuntimeError:
-                sv_next = cur_sv
-            if zv_mask is not None:
-                sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
-            cand_sv16 = _project_v_fp16(sv_next)
-            v_w = cand_sv16.to(work_dtype)
-            cand_loss = (
-                float((v_w * (a_v @ v_w)).sum(dtype=torch.float64).item())
-                - ridge_v * float((v_w * v_w).sum(dtype=torch.float64).item())
-                - 2.0 * float((v_w * rhs_v).sum(dtype=torch.float64).item())
-                + den_loss
-            )
-            del a_v, rhs_v
+                # Memory-bounded block-diagonal 2D solve (never silently drop to H_out = I).
+                blk = 4096
+                sv_next = cur_sv.clone()
+                for b0 in range(0, out_dim, blk):
+                    b1 = min(out_dim, b0 + blk)
+                    c_b = c_mat[:, b0:b1]
+                    hc_b = hc[:, b0:b1]
+                    w_b = w_w[:, b0:b1]
+                    ho_b = hout_w[b0:b1, b0:b1]
+                    a_b = ho_b * (c_b.T @ hc_b)
+                    a_b = 0.5 * (a_b + a_b.T)
+                    rhs_b = (ho_b * (hc_b.T @ w_b)).sum(dim=1)
+                    ridge_b = max(1e-6 * float(a_b.diagonal().abs().mean().item()), 1e-12)
+                    a_b.diagonal().add_(ridge_b)
+                    try:
+                        l_b, info_b = torch.linalg.cholesky_ex(a_b)
+                        if int(info_b.item()) == 0:
+                            sv_next[b0:b1] = torch.cholesky_solve(rhs_b.unsqueeze(-1), l_b).squeeze(
+                                -1
+                            )
+                        else:
+                            sv_next[b0:b1] = torch.linalg.solve(a_b, rhs_b)
+                        del l_b, info_b
+                    except RuntimeError:
+                        pass
+                    del a_b, rhs_b
+                if zv_mask is not None:
+                    sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
+                cand_sv16 = _project_v_fp16(sv_next)
+                cand_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, cur_su, cand_sv16.to(work_dtype))
             sv_ulp_cand = None
         else:
             # Diagonal H_out (or identity) decouples output columns exactly.

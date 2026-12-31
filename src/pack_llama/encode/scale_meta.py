@@ -29,7 +29,7 @@ class Exl3HookConfig:
     enable_kron_refit: bool = True
     enable_gdn_out: bool = True
     enable_gdn_in_guard: bool = True
-    enable_sinkhorn_fisher: bool = True
+    enable_sinkhorn_fisher: bool = False
     enforce_gate_up_lockstep: bool = True
     enable_sign_search: bool = True
     sign_search_trials: int = 6
@@ -45,6 +45,9 @@ class Exl3HookConfig:
     hout_pr_target: float = 0.05
     hout_rho_max: float = 0.95
     hout_diag_cap: float = 16.0
+    hout_max_2d_dim: int = 4096
+    enable_hz_weighted_hin: bool = False
+    hz_hin_beta: float = 0.5
 
 
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
@@ -89,14 +92,16 @@ def _coerce_hout_tensor(
     pr_target: float = 0.0,
     rho_max: float = 0.95,
     diag_cap: float = 0.0,
+    max_2d_dim: int = 4096,
 ) -> torch.Tensor | None:
-    """Coerce packed 2-sided Hessian handles or oversized 2D H_out into a torch.Tensor for kron_refit."""
+    """Coerce packed 2-sided Hessian handles or 2D H_out into a torch.Tensor for kron_refit."""
     if ho is None:
         return None
+    lim_2d = max(1, int(max_2d_dim))
     if not isinstance(ho, torch.Tensor):
         shape = tuple(int(x) for x in getattr(ho, "shape", ()))
         n_dim = shape[0] if shape else 0
-        if n_dim > 0 and n_dim <= 4096:
+        if 0 < n_dim <= lim_2d:
             unpack_fn = getattr(ho, "unpack_scaled", None)
             to_fn = getattr(ho, "to", None)
             if callable(unpack_fn):
@@ -112,7 +117,7 @@ def _coerce_hout_tensor(
             ho = diag_fn() if callable(diag_fn) else None
     if not isinstance(ho, torch.Tensor):
         return None
-    if ho.ndim == 2 and ho.shape[0] > 4096:
+    if ho.ndim == 2 and ho.shape[0] > lim_2d:
         d_vec = torch.diagonal(ho).detach().to(torch.float32).contiguous()
         if diag_cap > 0.0:
             from ..ldlq.hessian import cap_hout_diag
@@ -131,6 +136,92 @@ def _coerce_hout_tensor(
 
         return cap_hout_diag(ho, max_ratio=diag_cap)
     return ho
+
+
+def blend_hin_trace_matched(
+    h_std: torch.Tensor,
+    h_hz: torch.Tensor | None,
+    *,
+    beta: float = 0.5,
+) -> torch.Tensor:
+    """Trace-matched convex blend `(1 - beta) * H_in_std + beta * (tr(H_std)/tr(H_hz)) * H_in_hz`.
+
+    Accepts 2D `(K, K)` `h_std` and either 2D `(K, K)` or 1D packed upper-tri `K*(K+1)//2` `h_hz`.
+    Preserves exact trace and PSD property, and gracefully returns `h_std` when `h_hz` is absent or zero.
+    """
+    b = max(0.0, min(1.0, float(beta)))
+    if h_hz is None or b <= 0.0 or h_std.ndim != 2 or h_std.shape[0] != h_std.shape[1]:
+        return h_std
+    k_dim = int(h_std.shape[0])
+    if k_dim <= 0:
+        return h_std
+
+    if h_hz.ndim == 1:
+        if h_hz.numel() != k_dim * (k_dim + 1) // 2:
+            return h_std
+        from ..core.sym_ops import unpack_sym_fast
+
+        hz_2d = unpack_sym_fast(h_hz, k_dim, h_std.device)
+    elif h_hz.ndim == 2 and h_hz.shape == (k_dim, k_dim):
+        hz_2d = h_hz.detach().to(device=h_std.device)
+    else:
+        return h_std
+
+    work_dt = torch.float32 if h_std.is_cuda else torch.float64
+    s_std = h_std.detach().to(dtype=work_dt)
+    s_std = 0.5 * (s_std + s_std.T)
+    s_hz = hz_2d.detach().to(device=h_std.device, dtype=work_dt)
+    s_hz = 0.5 * (s_hz + s_hz.T)
+
+    tr_std = float(torch.diagonal(s_std).sum().item())
+    tr_hz = float(torch.diagonal(s_hz).sum().item())
+    if tr_hz <= 1e-30 or tr_std <= 0.0:
+        return h_std
+    s_hz_matched = s_hz * (tr_std / tr_hz)
+    blended = (1.0 - b) * s_std + b * s_hz_matched
+    return blended.to(dtype=h_std.dtype).contiguous()
+
+
+def _load_hin_hz_for_quant_args(
+    quant_args: dict[str, Any] | None,
+    k_dim: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Resolve `hin_hz` from `quant_args` directly or from `{hessians_dir}/{key}.safetensors`."""
+    if not isinstance(quant_args, dict):
+        return None
+    direct = quant_args.get("H_in_hz")
+    if direct is None:
+        direct = quant_args.get("hin_hz")
+    if isinstance(direct, torch.Tensor):
+        if (direct.ndim == 2 and direct.shape == (k_dim, k_dim)) or (
+            direct.ndim == 1 and direct.numel() == k_dim * (k_dim + 1) // 2
+        ):
+            return direct.detach().to(device=device)
+        return None
+    hess_dir = quant_args.get("hessians_dir") or quant_args.get("hessians")
+    key = quant_args.get("key") or quant_args.get("name") or quant_args.get("layer_name")
+    if not hess_dir or not key:
+        return None
+    from pathlib import Path
+
+    from safetensors import safe_open
+
+    cand = Path(str(hess_dir)) / f"{key}.safetensors"
+    if not cand.is_file():
+        return None
+    try:
+        with safe_open(str(cand), framework="pt", device="cpu") as f:
+            if "hin_hz" not in set(f.keys()):
+                return None
+            t = f.get_tensor("hin_hz")
+            if (t.ndim == 2 and t.shape == (k_dim, k_dim)) or (
+                t.ndim == 1 and t.numel() == k_dim * (k_dim + 1) // 2
+            ):
+                return t.to(device=device)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
 def _is_gdn_in_role(role_or_name: str) -> bool:
@@ -319,7 +410,7 @@ def _try_kron_refit_single(
     """Try multiplicative Kronecker FP16 scale refit on one tensor; `ho=None` uses `H_out = I`."""
     if w_t.numel() * 4 > 1_500_000_000:
         return None
-    ho_t = _coerce_hout_tensor(ho)
+    ho_t = _coerce_hout_tensor(ho, max_2d_dim=active_cfg.hout_max_2d_dim)
     if ho_t is not None and ho_t.shape[0] != w_t.shape[1]:
         return None
     ho = ho_t

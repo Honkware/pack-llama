@@ -93,7 +93,7 @@ def _build_module_meta(cfg: Any, linears: list[Any]) -> dict[str, Any]:
 def install_algebraic_fold_hooks(
     convert_mod: Any,
     *,
-    enable_up_down_fold: bool = True,
+    enable_up_down_fold: bool = False,
     enable_ssm_norm_fold: bool = True,
     enable_rms_norm_fold: bool = False,
     traits: ArchTrait = ArchTrait.NONE,

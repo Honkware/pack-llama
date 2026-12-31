@@ -137,7 +137,7 @@ def measure_shaped_noise_sensitivities(
     cal_batches: Sequence[Any] | None = None,
     out_path: Path | str | None = None,
     devices: str = "0",
-    rfn_hi: float = 0.09,
+    rfn_hi: float = 0.29,
     rfn_lo: float | None = None,
     had_k: int = 128,
     max_wave_gb: float = 6.0,
@@ -300,7 +300,7 @@ def measure_shaped_noise_sensitivities(
     @torch.no_grad()
     def _build_shaped_noise_crn(
         lin: Any, seed: int, L: Any, su: Any
-    ) -> tuple[Any | None, float, float, float]:
+    ) -> tuple[Any | None, float, float, float, Any]:
         """Build a single CRN shaped noise tensor (when n <= cols_per_chunk) and exact LDLQ amplification."""
         w = lin.inner.weight
         k, n = w.shape
@@ -332,7 +332,7 @@ def measure_shaped_noise_sensitivities(
                                 (col_scale.square() / (hd_norm + 0.02)).clamp_min(1e-12).pow(0.25)
                             )
                             yaqa_sv /= yaqa_sv.square().mean().sqrt().clamp_min(1e-20)
-                            col_scale = col_scale * yaqa_sv
+                            col_scale = yaqa_sv
         col_scale.clamp_(min=1e-4)
 
         # Isotropic reference E[||su_col * col_scale * Z||_F^2] when L = I; sqrt(dw_sq / iso_sq) is exact LDLQ amp.
@@ -352,7 +352,7 @@ def measure_shaped_noise_sensitivities(
             x *= col_scale.unsqueeze(0)
             dw_sq = max(float(x.square().sum().item()), 1e-20)
             ldlq_amp = min(max(math.sqrt(dw_sq / iso_sq), 0.75), 4.0)
-            return x, dw_sq, w_sq, ldlq_amp
+            return x, dw_sq, w_sq, ldlq_amp, col_scale
 
         gen = torch.Generator(device=w.device)
         gen.manual_seed(seed)
@@ -369,7 +369,7 @@ def measure_shaped_noise_sensitivities(
             del xc
         dw_sq = max(dw_sq, 1e-20)
         ldlq_amp = min(max(math.sqrt(dw_sq / iso_sq), 0.75), 4.0)
-        return None, dw_sq, w_sq, ldlq_amp
+        return None, dw_sq, w_sq, ldlq_amp, col_scale
 
     @torch.no_grad()
     def _apply_shaped_noise_crn(
@@ -382,6 +382,7 @@ def measure_shaped_noise_sensitivities(
         x_cached: Any | None,
         dw_sq: float,
         w_sq: float,
+        col_scale: Any | None = None,
     ) -> tuple[float, float]:
         w = lin.inner.weight
         k, n = w.shape
@@ -393,12 +394,13 @@ def measure_shaped_noise_sensitivities(
             Lt = L.mT
             had_t = _get_had_t(w.device)
             su_col = su.view(k, 1).to(w.device, dtype=torch.float32)
-            col_sq = torch.zeros(n, dtype=torch.float32, device=w.device)
-            for a in range(0, k, rows_per_chunk):
-                col_sq += saved[a : a + rows_per_chunk].float().square().sum(dim=0)
-            col_scale = col_sq.sqrt()
-            col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
-            col_scale.clamp_(min=1e-4)
+            if col_scale is None:
+                col_sq = torch.zeros(n, dtype=torch.float32, device=w.device)
+                for a in range(0, k, rows_per_chunk):
+                    col_sq += saved[a : a + rows_per_chunk].float().square().sum(dim=0)
+                col_scale = col_sq.sqrt()
+                col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
+                col_scale.clamp_(min=1e-4)
             cols_per_chunk = max(had_k, (1 << 26) // max(k, 1))
             gen = torch.Generator(device=w.device)
             gen.manual_seed(seed)
@@ -903,10 +905,9 @@ def measure_shaped_noise_sensitivities(
                             m_anchor = hi_val
                             if fid in factors:
                                 L_mat, su_vec = factors[fid]
-                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(
-                                    lin, seed, L_mat, su_vec
+                                x_crn, dw_sq, w_sq_m, ldlq_amp, col_scale = (
+                                    _build_shaped_noise_crn(lin, seed, L_mat, su_vec)
                                 )
-                                m_anchor = hi_val * max(1.0, float(ldlq_amp))
                                 member_specs.append(
                                     {
                                         "lin": lin,
@@ -918,7 +919,8 @@ def measure_shaped_noise_sensitivities(
                                         "x_crn": x_crn,
                                         "dw_sq": dw_sq,
                                         "w_sq": w_sq_m,
-                                        "anchor_rfn": m_anchor,
+                                        "col_scale": col_scale,
+                                        "probe_rfn": m_anchor,
                                         "ldlq_amp": float(ldlq_amp),
                                     }
                                 )
@@ -941,15 +943,17 @@ def measure_shaped_noise_sensitivities(
                                         "x_crn": x_u,
                                         "dw_sq": dw_sq,
                                         "w_sq": w_sq_m,
-                                        "anchor_rfn": m_anchor,
+                                        "col_scale": None,
+                                        "probe_rfn": m_anchor,
                                         "ldlq_amp": 1.0,
                                     }
                                 )
 
-                        group_anchor_rfn = (
-                            sum(float(s["anchor_rfn"]) for s in member_specs) / len(member_specs)
+                        group_probe_rfn = hi_val
+                        group_ldlq_amp = (
+                            sum(float(s["ldlq_amp"]) for s in member_specs) / len(member_specs)
                             if member_specs
-                            else hi_val
+                            else 1.0
                         )
                         lo_ratio = lo_val / max(hi_val, 1e-12)
                         t_levels: list[dict[str, Any]] = []
@@ -961,7 +965,7 @@ def measure_shaped_noise_sensitivities(
                                 for spec in member_specs:
                                     lin = spec["lin"]
                                     sw = spec["saved"]
-                                    m_rfn = spec["anchor_rfn"] * lvl_scale
+                                    m_rfn = spec["probe_rfn"] * lvl_scale
                                     if spec["shaped"]:
                                         r_act, wn = _apply_shaped_noise_crn(
                                             lin,
@@ -973,6 +977,7 @@ def measure_shaped_noise_sensitivities(
                                             spec["x_crn"],
                                             spec["dw_sq"],
                                             spec["w_sq"],
+                                            col_scale=spec["col_scale"],
                                         )
                                     else:
                                         shaped_ok = False
@@ -1019,7 +1024,7 @@ def measure_shaped_noise_sensitivities(
                                     branch_states.append(out_b)
                                 t_levels.append(
                                     {
-                                        "rfn": float(group_anchor_rfn * lvl_scale),
+                                        "rfn": float(group_probe_rfn * lvl_scale),
                                         "rfn_actual": math.sqrt(err_sq / max(w_sq, 1e-20)),
                                         "draw": 0,
                                         "kld": 0.0,
@@ -1031,6 +1036,7 @@ def measure_shaped_noise_sensitivities(
                                 spec["lin"].inner.weight.copy_(spec["saved"])
                                 spec["x_crn"] = None
                                 spec["saved"] = None
+                                spec["col_scale"] = None
                             del member_specs
 
                         entry: dict[str, Any] = {
@@ -1039,7 +1045,8 @@ def measure_shaped_noise_sensitivities(
                             "qbits_key": qbk,
                             "numel": numel,
                             "anchor_k": 3.0,
-                            "anchor_rfn": float(group_anchor_rfn),
+                            "anchor_rfn": 0.15,
+                            "ldlq_amp": float(group_ldlq_amp),
                             "crn_levels": True,
                             "shaped": all(lv["shaped"] for lv in t_levels),
                             "levels": t_levels,

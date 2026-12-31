@@ -21,7 +21,6 @@ from pack_llama.runner import (
     export_shared_moe_yaqa_hessians,
     inspect_model,
     pack_upper_triangle,
-    quantize_with_pre_ldl_order,
     run_doctor,
     run_quant_job,
     run_verify,
@@ -129,26 +128,13 @@ def test_reversible_pack_llama_hooks_and_pre_ldl_order() -> None:
             "salience_suh_calls": 1,
             "slab_out_scales_calls": 1,
             "quadratic_moe_calls": 1,
-            "hot_first_calls": 0,
             "prepare_hout_damped_calls": 1,
-            "two_sided_refit_calls": 1,
             "fp16_gauge_balance_calls": 1,
             "ungated_moe_affinity_experts": 2,
             "eb_shared_hessian_calls": 2,
             "viterbi_v2_enabled": 1,
             "capture_tmask_calls": 0,
         }
-
-    # Verify pre-block_ldl hot_first ordering permutes H before block_ldl and unpermutes weight_q + encoded.
-    h_in_test = torch.diag(torch.cat([torch.full((128,), 100.0), torch.ones((128,))]))
-    wq_ord, enc_ord = quantize_with_pre_ldl_order(
-        w,
-        h_in_test,
-        lambda h_mat: torch.tril(h_mat, diagonal=-1),
-        lambda wp, lp: (wp.clone(), torch.arange(wp.shape[0] // 16).unsqueeze(1).repeat(1, 2)),
-    )
-    assert torch.allclose(wq_ord, w)
-    assert enc_ord.shape == (16, 2)
 
     # Verify complete restoration on context exit.
     assert fake_q.sensitivity_out_scales is _orig_sens
@@ -284,7 +270,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
         ),
         topo,
     )
-    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "auto"
+    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "yaqa"
     assert "-hreg" in argv_h and argv_h[argv_h.index("-hreg") + 1] == "0.1"
     assert "-h1" not in argv_h
 
@@ -562,7 +548,7 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
         cfg, convert_mod=mock_conv, exl3_quant_mod=q_mod2, exl3_linear_mod=SimpleNamespace()
     )
     assert summary["hook_stats"]["salience_suh_calls"] == 0
-    assert summary["hook_stats"]["two_sided_refit_calls"] == 0
+    assert "two_sided_refit_calls" not in summary["hook_stats"]
     assert summary["eptp_result"]["applied"] is True
     assert eptp_called["max_tensors"] == 16
     assert eptp_called["n_train"] == 9 and eptp_called["n_val"] == 1
@@ -1556,7 +1542,7 @@ def test_orchestrator_moe_head_bits_align_routers_and_hout_gate(
         ),
         topo,
     )
-    assert argv_yaqa[argv_yaqa.index("--out_scales") + 1] == "auto"
+    assert argv_yaqa[argv_yaqa.index("--out_scales") + 1] == "yaqa"
 
     # plan_preflight exposes compressed_exl3_fits and compat wrapper does not break.
     host = HostProfile(

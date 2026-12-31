@@ -103,8 +103,21 @@ from .teacher_cache import (
     stream_active_moe_experts,
     streamed_layer_stage5_step,
 )
+from .tiled_fkl import (
+    compute_token_tile_size,
+    eval_student_head_kl_per_token,
+    run_token_tiled_skewed_fkl,
+    student_head_tiled_skewed_fkl_backward,
+    token_tiled_skewed_fkl,
+    zero_sync_matmul_fp32,
+)
 from .triton_kernels import polish_acceleration_status
 from .trunk_engine import run_exl3_torch_polish
+from .ulp_snap import (
+    apply_post_polish_ulp_snap,
+    coupled_su_ulp_cd,
+    fisher_ulp_snap,
+)
 
 __all__ = [
     "DenseSwiGLUMLP",
@@ -157,6 +170,7 @@ __all__ = [
     "align_moe_router_ridge",
     "align_token_weights_for_batch",
     "apply_hf_submodule_surgery",
+    "apply_post_polish_ulp_snap",
     "apply_roco_projection",
     "cap_batches_for_oom",
     "check_onq_rollback_gate",
@@ -164,11 +178,15 @@ __all__ = [
     "chunked_skewed_fkl",
     "compute_loop_rate_16gram",
     "compute_onq_dynamic_kl",
+    "compute_token_tile_size",
+    "coupled_su_ulp_cd",
+    "eval_student_head_kl_per_token",
     "evaluate_engine_gate",
     "evaluate_polish_rollback",
     "evaluate_step0_parity",
     "exl3_bilateral_linear",
     "exl3_svh_linear",
+    "fisher_ulp_snap",
     "greedy_loop_rate_from_hidden",
     "grouped_mm_dispatch",
     "has_16gram_loop",
@@ -187,6 +205,7 @@ __all__ = [
     "run_exl3_block_ridge_polish",
     "run_exl3_torch_polish",
     "run_polish",
+    "run_token_tiled_skewed_fkl",
     "run_trait_trunk_polish",
     "should_run_polish",
     "snap_fp16_with_grad",
@@ -194,7 +213,10 @@ __all__ = [
     "ste_fp16",
     "stream_active_moe_experts",
     "streamed_layer_stage5_step",
+    "student_head_tiled_skewed_fkl_backward",
+    "token_tiled_skewed_fkl",
     "topk_cakld_loss",
     "validate_reconstruct_slice_args",
     "weighted_chunked_skewed_fkl",
+    "zero_sync_matmul_fp32",
 ]

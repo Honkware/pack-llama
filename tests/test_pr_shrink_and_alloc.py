@@ -53,8 +53,12 @@ def test_cap_hout_diag_and_coerce_hout_full_2d_cutoff() -> None:
 
     t_small = _coerce_hout_tensor(_FakeSymHandle(small_full))
     t_big = _coerce_hout_tensor(_FakeSymHandle(big_full))
+    t_big_optin = _coerce_hout_tensor(_FakeSymHandle(big_full), max_2d_dim=8192)
+    t_capped = _coerce_hout_tensor(_FakeSymHandle(small_full), max_2d_dim=32)
     assert t_small is not None and t_small.ndim == 2
     assert t_big is not None and t_big.ndim == 1
+    assert t_big_optin is not None and t_big_optin.ndim == 2
+    assert t_capped is not None and t_capped.ndim == 1
 
 
 def test_launch_recipe_symmetric_attn_floor_and_out_scales_auto(tmp_path: Path) -> None:
@@ -79,4 +83,4 @@ def test_launch_recipe_symmetric_attn_floor_and_out_scales_auto(tmp_path: Path) 
         out_scales="auto",
     )
     argv = build_convert_argv(cfg, topo)
-    assert argv[argv.index("--out_scales") + 1] == "auto"
+    assert argv[argv.index("--out_scales") + 1] == "yaqa"

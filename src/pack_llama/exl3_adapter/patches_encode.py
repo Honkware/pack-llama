@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from ..core.specs import ArchTrait
 from ..encode.kron import (
     compute_eh14_scales_with_guards,
     refit_scales_kronecker_batch_fp16,
@@ -21,20 +22,48 @@ from ..encode.scale_meta import (
     _enforce_gate_up_lockstep,
     _extract_role_and_name,
     _is_gdn_in_role,
+    _load_hin_hz_for_quant_args,
     _maybe_apply_qep_weight,
     _pop_su_meta_ex,
     _record_su_meta,
     _resolve_exl3_convert_module,
     _try_kron_refit_single,
+    blend_hin_trace_matched,
 )
 from ..encode.scales import (
     CholeskyCache,
     _is_gdn_out_role,
+    compute_joint_sinkhorn_fisher_scales,
     select_low_kurtosis_hadamard_signs,
 )
 from ..ldlq.ext_kernels import PATCH_MARKER
 from ..ldlq.hessian import apply_gdn_diag_damping
 from .contract_check import env_disabled
+
+
+def _extract_hout_diag_for_sf(
+    ho_diag_raw: Any,
+    ho_raw: Any,
+    n_dim: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Extract a 1D H_out diagonal of length `n_dim` for Sinkhorn-Fisher scaling."""
+    if isinstance(ho_diag_raw, torch.Tensor) and ho_diag_raw.numel() == n_dim:
+        return ho_diag_raw.detach().to(device=device, dtype=torch.float32).reshape(n_dim)
+    if ho_raw is None:
+        return None
+    if isinstance(ho_raw, torch.Tensor):
+        if ho_raw.ndim == 2 and ho_raw.shape[0] == n_dim and ho_raw.shape[1] == n_dim:
+            return torch.diagonal(ho_raw).detach().to(device=device, dtype=torch.float32)
+        if ho_raw.ndim == 1 and ho_raw.numel() == n_dim:
+            return ho_raw.detach().to(device=device, dtype=torch.float32)
+        return None
+    diag_fn = getattr(ho_raw, "diag", None)
+    if callable(diag_fn):
+        d = diag_fn()
+        if isinstance(d, torch.Tensor) and d.numel() == n_dim:
+            return d.detach().to(device=device, dtype=torch.float32).reshape(n_dim)
+    return None
 
 
 def install_exl3_hooks(
@@ -150,6 +179,11 @@ def install_exl3_hooks(
                         _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
                         _TLS.H_out = quant_args.get("H_out")
                         _TLS.x_max_abs = quant_args.get("x_max_abs")
+                    _TLS.H_in_hz = (
+                        _load_hin_hz_for_quant_args(quant_args, int(weight.shape[0]), weight.device)
+                        if active_cfg.enable_hz_weighted_hin
+                        else None
+                    )
 
                     had_k = int(getattr(mod, "had_k", 128))
                     had_n = int(getattr(mod, "had_n", 128))
@@ -184,7 +218,7 @@ def install_exl3_hooks(
                         entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
 
                 if (
-                    active_cfg.enable_eh14
+                    (active_cfg.enable_eh14 or active_cfg.enable_sinkhorn_fisher)
                     and is_pos_exl3
                     and hasattr(mod, "block_rms")
                     and hasattr(mod, "blockwise_preapply_had_r_")
@@ -206,7 +240,11 @@ def install_exl3_hooks(
                     had_k = int(getattr(mod, "had_k", 128))
                     had_n = int(getattr(mod, "had_n", 128))
 
-                    if not q_fallback and H_diag.numel() == weight.shape[0]:
+                    if (
+                        active_cfg.enable_eh14
+                        and not q_fallback
+                        and H_diag.numel() == weight.shape[0]
+                    ):
                         hc_cache: dict[tuple[Any, ...], float] = entry.setdefault(
                             "h_cond_cache", {}
                         )
@@ -250,6 +288,130 @@ def install_exl3_hooks(
                                 use_eh14 = True
                     else:
                         use_eh14 = False
+
+                    ho_diag_sf = (
+                        None
+                        if (is_gdn_in or _is_gdn_out_role(role) or q_fallback)
+                        else _extract_hout_diag_for_sf(
+                            quant_args.get("out_hessian_diag"),
+                            quant_args.get("H_out"),
+                            int(weight.shape[1]),
+                            weight.device,
+                        )
+                    )
+                    force_out_scales_sf = quant_args.get("apply_out_scales")
+                    apply_out_scales_sf = (
+                        True if force_out_scales_sf is None else bool(force_out_scales_sf)
+                    )
+                    if (
+                        active_cfg.enable_sinkhorn_fisher
+                        and apply_out_scales_sf
+                        and ho_diag_sf is not None
+                        and not q_fallback
+                        and weight.ndim == 2
+                        and H_diag.numel() == weight.shape[0]
+                    ):
+                        x_max_sf = (
+                            quant_args.get("x_max_abs")
+                            if active_cfg.enable_overflow_guard
+                            else None
+                        )
+                        su_sf16, sv_sf16, sf_meta = compute_joint_sinkhorn_fisher_scales(
+                            weight,
+                            H_diag,
+                            ho_diag_sf,
+                            su_in.reshape(-1),
+                            sv_in.reshape(-1),
+                            x_max_abs=x_max_sf if isinstance(x_max_sf, torch.Tensor) else None,
+                        )
+                        if sf_meta.get("used_sinkhorn", False):
+                            codebook_scale = float(getattr(mod, "codebook_scale", 1.00031))
+                            quant_args["zeros"] = bool(weight.abs().amax().item() <= 1e-30)
+                            quant_args["out_scales_hessian"] = True
+                            sv_raw = sv_sf16.to(device=weight.device, dtype=torch.float32).view(
+                                sv_in.shape
+                            )
+                            zero_sv = sv_raw.abs() < 1e-30
+                            alive_sv = ~zero_sv
+                            if bool(alive_sv.any()):
+                                sv_mean = sv_raw[alive_sv].abs().mean().clamp(min=1e-12)
+                                sv = (sv_raw / sv_mean).to(torch.float16).float()
+                                sv = torch.where(zero_sv, torch.zeros_like(sv), sv)
+                            else:
+                                sv = sv_raw
+                            zero_sv_post = sv.abs() < 1e-30
+                            sv_div = torch.where(zero_sv_post, torch.ones_like(sv), sv)
+                            weight /= sv_div
+                            mod.blockwise_preapply_had_r_(weight, had_n)
+
+                            rms_ref = mod.block_rms(weight, dim=1, keepdim=True)
+                            su_raw = su_sf16.to(device=weight.device, dtype=torch.float32).view(
+                                su_in.shape
+                            )
+                            su_raw_mag = su_raw.abs().clamp(min=1e-12)
+                            valid_sf_rows = rms_ref > 1e-12
+                            if bool(valid_sf_rows.any()):
+                                sf_scale_match = rms_ref[valid_sf_rows].mean().clamp(
+                                    min=1e-12
+                                ) / su_raw_mag[valid_sf_rows].mean().clamp(min=1e-12)
+                                su_mag = su_raw_mag * sf_scale_match
+                            else:
+                                su_mag = su_raw_mag
+                            su_sign_v = torch.where(su_raw < 0, -1.0, 1.0)
+                            su = (su_sign_v * su_mag / (-codebook_scale) + 1e-10).float()
+                            if active_cfg.enable_overflow_guard:
+                                if isinstance(x_max_sf, torch.Tensor):
+                                    xmax = (
+                                        x_max_sf.detach()
+                                        .to(device=su.device, dtype=torch.float32)
+                                        .abs()
+                                        .view(-1, 1)
+                                    )
+                                else:
+                                    h_d_sf = (
+                                        H_diag.detach()
+                                        .to(device=su.device, dtype=torch.float32)
+                                        .clamp(min=1e-12)
+                                    )
+                                    xmax = (h_d_sf.sqrt() * 12.0).view(-1, 1)
+                                su_lim = (active_cfg.overflow_limit * 0.995) / xmax.clamp(min=1e-12)
+                                su = torch.clamp(su, min=-su_lim, max=su_lim)
+                            su = su.to(torch.float16).float()
+                            su = torch.where(su.abs() < 1e-12, torch.full_like(su, 1e-4), su)
+                            weight /= su
+                            mod.blockwise_preapply_had_l_(weight, had_k)
+
+                            if not skip_g_scale and hasattr(mod, "g_scale_gss"):
+                                g_scale, mse_scale = mod.g_scale_gss(
+                                    weight, False, quant_args, pb=pb
+                                )
+                            else:
+                                g_scale = 1.0
+                                mse_scale = None
+                            weight *= g_scale
+                            su = (su / g_scale).to(torch.float16).float()
+
+                            if verbose:
+                                print(
+                                    f"     - [pack-llama sinkhorn-fisher] su/sv std: "
+                                    f"{su.std().item():.6f}   {sv.std().item():.6f}"
+                                )
+                                print(f"     - global scale: {g_scale:.6f}")
+                                if mse_scale is not None:
+                                    print(f"     - sample mse: {mse_scale.item():.6f}")
+
+                            _record_su_meta(
+                                su,
+                                quant_args,
+                                k_dim=weight.shape[0],
+                                n_dim=weight.shape[1],
+                                force_h_out_none=is_gdn_in,
+                            )
+                            entry["calls"]["sinkhorn_fisher"] = (
+                                entry["calls"].get("sinkhorn_fisher", 0) + 1
+                            )
+                            entry["calls"]["regularize_eh14"] += 1
+                            return True, weight, g_scale, su, sv
 
                     if use_eh14:
                         codebook_scale = float(getattr(mod, "codebook_scale", 1.00031))
@@ -389,7 +551,7 @@ def install_exl3_hooks(
                     kwargs["H"] = apply_gdn_diag_damping(kwargs["H"])
 
                 if (
-                    active_cfg.enable_eh14
+                    (active_cfg.enable_eh14 or active_cfg.enable_sinkhorn_fisher)
                     and "W" in kwargs
                     and "H" in kwargs
                     and "su_sign" in kwargs
@@ -411,20 +573,48 @@ def install_exl3_hooks(
                             entry["calls"]["qep_coreq"] = entry["calls"].get("qep_coreq", 0) + 1
                     ho_kw = None if is_gdn_in else kwargs.get("H_out")
                     x_max = kwargs.get("x_max_abs") if active_cfg.enable_overflow_guard else None
-                    su, sv, meta = compute_eh14_scales_with_guards(
-                        w_kw,
-                        kwargs["H"],
-                        ho_kw,
-                        kwargs["su_sign"],
-                        kwargs["sv_sign"],
-                        kwargs.get("had_r_fn"),
-                        x_max_abs=x_max,
-                        role=role,
-                        traits=active_cfg.traits,
-                        block_energy_ratio=float(kwargs.get("block_energy_ratio", 1.0)),
-                    )
-                    entry["calls"]["regularize_eh14"] += 1
-                    return su, sv, meta
+                    if (
+                        active_cfg.enable_sinkhorn_fisher
+                        and ho_kw is not None
+                        and not is_gdn_in
+                        and not _is_gdn_out_role(role)
+                        and ArchTrait.SPIKY_VIT not in active_cfg.traits
+                    ):
+                        h_kw = kwargs["H"]
+                        h_in_d = torch.diagonal(h_kw) if h_kw.ndim == 2 else h_kw
+                        ho_d = _extract_hout_diag_for_sf(
+                            None, ho_kw, int(w_kw.shape[1]), w_kw.device
+                        )
+                        if ho_d is not None:
+                            su_sf, sv_sf, sf_meta = compute_joint_sinkhorn_fisher_scales(
+                                w_kw,
+                                h_in_d,
+                                ho_d,
+                                kwargs["su_sign"],
+                                kwargs["sv_sign"],
+                                x_max_abs=x_max if isinstance(x_max, torch.Tensor) else None,
+                            )
+                            if sf_meta.get("used_sinkhorn", False):
+                                entry["calls"]["sinkhorn_fisher"] = (
+                                    entry["calls"].get("sinkhorn_fisher", 0) + 1
+                                )
+                                entry["calls"]["regularize_eh14"] += 1
+                                return su_sf, sv_sf, sf_meta
+                    if active_cfg.enable_eh14:
+                        su, sv, meta = compute_eh14_scales_with_guards(
+                            w_kw,
+                            kwargs["H"],
+                            ho_kw,
+                            kwargs["su_sign"],
+                            kwargs["sv_sign"],
+                            kwargs.get("had_r_fn"),
+                            x_max_abs=x_max,
+                            role=role,
+                            traits=active_cfg.traits,
+                            block_energy_ratio=float(kwargs.get("block_energy_ratio", 1.0)),
+                        )
+                        entry["calls"]["regularize_eh14"] += 1
+                        return su, sv, meta
 
                 entry["calls"]["regularize_orig"] += 1
                 res = orig_regularize(*args, **kwargs)
@@ -482,7 +672,14 @@ def install_exl3_hooks(
                     k in kwargs for k in ("W_tgt", "Q", "H_in", "su", "sv")
                 ):
                     entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
-                    ho_kw = None if rf_gdn_in else kwargs.get("H_out")
+                    ho_kw_raw = None if rf_gdn_in else kwargs.get("H_out")
+                    ho_kw = _coerce_hout_tensor(
+                        ho_kw_raw,
+                        pr_target=active_cfg.hout_pr_target,
+                        rho_max=active_cfg.hout_rho_max,
+                        diag_cap=active_cfg.hout_diag_cap,
+                        max_2d_dim=active_cfg.hout_max_2d_dim,
+                    )
                     return refit_scales_kronecker_fp16(
                         kwargs["W_tgt"],
                         kwargs["Q"],
@@ -517,12 +714,13 @@ def install_exl3_hooks(
                     if rf_gdn_in or force_none:
                         ho_eff: Any = None
                     else:
-                        ho_eff = ho_meta if ho_meta is not None else ho
+                        ho_raw = ho_meta if ho_meta is not None else ho
                         ho_chk = _coerce_hout_tensor(
-                            ho_eff,
+                            ho_raw,
                             pr_target=active_cfg.hout_pr_target,
                             rho_max=active_cfg.hout_rho_max,
                             diag_cap=active_cfg.hout_diag_cap,
+                            max_2d_dim=active_cfg.hout_max_2d_dim,
                         )
                         if (
                             ho_meta is None
@@ -531,6 +729,8 @@ def install_exl3_hooks(
                         ):
                             # Ignore stale TLS H_out from a differently shaped layer; run H_out = I.
                             ho_eff = None
+                        else:
+                            ho_eff = ho_chk
                     xm_eff = xm_meta if xm_meta is not None else x_max_tls
                     rounds = (
                         int(args[5])
@@ -610,13 +810,20 @@ def install_exl3_hooks(
                     if not all(isinstance(t, torch.Tensor) for t in (w_t, q_t, su_t, sv_t, h_t)):
                         plain_idx.append(idx)
                         continue
-                    _found, ho_i, x_max_i, force_none = _pop_su_meta_ex(
+                    _found, ho_i_raw, x_max_i, force_none = _pop_su_meta_ex(
                         su_t, w_t.shape[0], w_t.shape[1]
                     )
                     if force_none and w_t.numel() * 4 <= 1_500_000_000:
                         # GDN recurrent input projection: apply H_out = I Kronecker refit.
                         kron_single.append((idx, None, x_max_i))
                         continue
+                    ho_i = _coerce_hout_tensor(
+                        ho_i_raw,
+                        pr_target=active_cfg.hout_pr_target,
+                        rho_max=active_cfg.hout_rho_max,
+                        diag_cap=active_cfg.hout_diag_cap,
+                        max_2d_dim=active_cfg.hout_max_2d_dim,
+                    )
                     if (
                         not isinstance(ho_i, torch.Tensor)
                         or ho_i.shape[0] != w_t.shape[1]
@@ -824,7 +1031,11 @@ def install_exl3_hooks(
             hooked["quantize_tiles"] = True
 
         for chol_name in ("cholesky_H", "prepare_H", "scaled_ldl"):
-            if chol_name == "scaled_ldl" and not entry["config"].cache_scaled_ldl:
+            if (
+                chol_name == "scaled_ldl"
+                and not entry["config"].cache_scaled_ldl
+                and not entry["config"].enable_hz_weighted_hin
+            ):
                 continue
             if chol_name in originals:
                 orig_chol = originals[chol_name]
@@ -836,6 +1047,37 @@ def install_exl3_hooks(
                     def _wrapped_chol(*args: Any, **kwargs: Any) -> Any:
                         active_cfg: Exl3HookConfig = entry["config"]
                         h_arg = args[0] if args else kwargs.get("H", kwargs.get("H_orig"))
+                        if (
+                            active_cfg.enable_hz_weighted_hin
+                            and isinstance(h_arg, torch.Tensor)
+                            and h_arg.ndim == 2
+                            and h_arg.shape[0] == h_arg.shape[1]
+                        ):
+                            qa_hz = args[2] if len(args) >= 3 else kwargs.get("quant_args")
+                            h_hz = kwargs.get("H_in_hz", kwargs.get("hin_hz"))
+                            if h_hz is None:
+                                h_hz = _load_hin_hz_for_quant_args(
+                                    qa_hz if isinstance(qa_hz, dict) else None,
+                                    int(h_arg.shape[0]),
+                                    h_arg.device,
+                                )
+                            if h_hz is None:
+                                h_hz = getattr(_TLS, "H_in_hz", None)
+                            if isinstance(h_hz, torch.Tensor):
+                                h_blended = blend_hin_trace_matched(
+                                    h_arg, h_hz, beta=active_cfg.hz_hin_beta
+                                )
+                                if h_blended is not h_arg:
+                                    h_arg = h_blended
+                                    if args:
+                                        args = (h_blended, *args[1:])
+                                    elif "H" in kwargs:
+                                        kwargs = {**kwargs, "H": h_blended}
+                                    elif "H_orig" in kwargs:
+                                        kwargs = {**kwargs, "H_orig": h_blended}
+                                    entry["calls"]["hz_hin_blend"] = (
+                                        entry["calls"].get("hz_hin_blend", 0) + 1
+                                    )
                         if (
                             active_cfg.enable_cholesky_cache
                             and (fn_name != "scaled_ldl" or active_cfg.cache_scaled_ldl)

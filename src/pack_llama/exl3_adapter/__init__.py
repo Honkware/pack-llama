@@ -22,6 +22,14 @@ from .patches_2sided import install_fast_2sided_hooks, remove_fast_2sided_hooks
 from .patches_block_vo import install_block_vo_hooks, remove_block_vo_hooks
 from .patches_encode import install_exl3_hooks, remove_exl3_hooks
 from .patches_fold import install_algebraic_fold_hooks, remove_algebraic_fold_hooks
+from .patches_kernels import (
+    KernelHookHandle,
+    _ExtDispatchProxy,
+    attach_kernel_hooks,
+    curvature_weight_context,
+    install_kernel_hooks,
+    remove_kernel_hooks,
+)
 from .patches_moe import (
     DISABLE_MOE_BATCH_ENV,
     adaptive_batch_chunk_elems,
@@ -35,7 +43,6 @@ from .patches_ptq import (
     clamp_slab_scales,
     install_ptq_hooks,
     partition_gpu_pairs,
-    quantize_with_pre_ldl_order,
     winsorized_quadratic_weights,
 )
 from .stack import Exl3HookStack
@@ -58,12 +65,14 @@ def attach_exl3_adapter(
     hout_rho_max: float = 0.95,
     hout_diag_cap: float = 16.0,
     enable_block_vo: bool = True,
-    enable_up_down_fold: bool = True,
+    enable_up_down_fold: bool = False,
     enable_ssm_norm_fold: bool = True,
     enable_rms_norm_fold: bool = False,
     enable_moe_batch: bool = True,
     enable_ptq_hooks: bool = True,
+    enable_kernel_hooks: bool = True,
     ptq_kwargs: dict[str, Any] | None = None,
+    kernel_kwargs: dict[str, Any] | None = None,
     strict: bool = True,
 ) -> dict[str, Any]:
     """Verify upstream exllamav3 contracts and attach all active hooks to stack (LIFO)."""
@@ -105,6 +114,7 @@ def attach_exl3_adapter(
         "algebraic_fold": None,
         "moe_batch": None,
         "ptq": None,
+        "kernels": None,
     }
     if env_disabled("PACK_LLAMA_DISABLE_FAST_2SIDED"):
         summary["fast_2sided"] = {"gpu_state_stats": {"disabled": True}}
@@ -172,6 +182,12 @@ def attach_exl3_adapter(
                 **opts,
             ),
         )
+    if enable_kernel_hooks and hasattr(qmod, "ext"):
+        summary["kernels"] = attach_kernel_hooks(
+            stack,
+            qmod,
+            **dict(kernel_kwargs or {}),
+        )
     return summary
 
 
@@ -180,25 +196,30 @@ __all__ = [
     "DISABLE_PTQ_HOOKS_ENV",
     "Exl3AdapterDriftError",
     "Exl3HookStack",
+    "KernelHookHandle",
+    "_ExtDispatchProxy",
     "adaptive_batch_chunk_elems",
     "adaptive_frac_wave",
     "adaptive_max_stack",
     "attach_exl3_adapter",
+    "attach_kernel_hooks",
     "build_ungated_moe_affinity_hook",
     "clamp_slab_scales",
+    "curvature_weight_context",
     "env_disabled",
     "install_algebraic_fold_hooks",
     "install_block_vo_hooks",
     "install_exl3_hooks",
     "install_fast_2sided_hooks",
+    "install_kernel_hooks",
     "install_moe_batch_hooks",
     "install_ptq_hooks",
     "partition_gpu_pairs",
-    "quantize_with_pre_ldl_order",
     "remove_algebraic_fold_hooks",
     "remove_block_vo_hooks",
     "remove_exl3_hooks",
     "remove_fast_2sided_hooks",
+    "remove_kernel_hooks",
     "require_symbols",
     "resolve_exl3_convert_module",
     "winsorized_quadratic_weights",

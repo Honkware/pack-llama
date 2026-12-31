@@ -251,11 +251,13 @@ def test_collect_yaqa_1pass_8k_oom_fallback_and_finalize_feed(
     )
     err = capsys.readouterr().err
     assert "[yaqa_fast] 8K OOM fallback -> 50% 2K / 50% 4K" in err
-    assert saved == 1
+    assert saved == 2
     assert 2048 in model.seen_lens and 4096 in model.seen_lens
     st = load_file(str(out_dir / "model.layers.0.mlp.down_proj.safetensors"), device="cpu")
     assert torch.isfinite(st["hout"]).all()
     assert (st["hout_diag"] > 0).all()
+    lm_st = load_file(str(out_dir / "lm_head.safetensors"), device="cpu")
+    assert torch.isfinite(lm_st["hout_diag"]).all() and (lm_st["hout_diag"] >= 0).all()
 
     # Also verify _finalize_moe_accum_state invokes FEED when router_weight is provided.
     moe_dir = tmp_path / "moe_out"

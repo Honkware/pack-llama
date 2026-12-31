@@ -13,7 +13,6 @@ from ..exl3_adapter import (
     clamp_slab_scales,
     install_ptq_hooks,
     partition_gpu_pairs,
-    quantize_with_pre_ldl_order,
     winsorized_quadratic_weights,
 )
 from .convert_args import (
@@ -124,7 +123,6 @@ __all__ = [
     "plan_preflight",
     "probe_host",
     "quantize_moe_experts_parallel",
-    "quantize_with_pre_ldl_order",
     "run_doctor",
     "run_ladder_job",
     "run_quant_batch",

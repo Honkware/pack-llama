@@ -18,6 +18,7 @@ from ..core.config import EFFORT_PRESETS, normalize_effort, write_run_config
 from ..core.contract import (
     assert_export_contract,
     inspect_model_topology,
+    load_shard_map,
     min_cal_seqlen,
 )
 from ..core.pool import probe_host
@@ -713,26 +714,19 @@ def run_quant_job(
             )
             cal_ids, cal_tw, cal_lens = _load_cal_tmask_tensors(cfg.cal_data)
             enc_cfg = Exl3HookConfig(
-                enable_eh14=cfg.enable_salience_suh,
-                enable_overflow_guard=True,
-                enable_kron_refit=cfg.enable_two_sided_refit,
-                enable_gdn_out=topo.has_gdn_or_mamba,
-                enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
-                enforce_gate_up_lockstep=True,
-                enable_sign_search=cfg.enable_sign_search,
-                sign_search_trials=cfg.sign_search_trials,
-                enable_cholesky_cache=cfg.enable_cholesky_cache,
-                cache_scaled_ldl=False,
-                refit_rounds=cfg.kron_refit_rounds,
-                traits=topo.traits,
-                hout_pr_target=cfg.hout_pr_target,
-                hout_rho_max=cfg.hout_rho_max,
+                enable_eh14=cfg.enable_salience_suh, enable_overflow_guard=True,
+                enable_kron_refit=cfg.enable_two_sided_refit, enable_gdn_out=topo.has_gdn_or_mamba,
+                enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher, enforce_gate_up_lockstep=True,
+                enable_sign_search=cfg.enable_sign_search, sign_search_trials=cfg.sign_search_trials,
+                enable_cholesky_cache=cfg.enable_cholesky_cache, cache_scaled_ldl=False,
+                refit_rounds=cfg.kron_refit_rounds, traits=topo.traits,
+                hout_pr_target=cfg.hout_pr_target, hout_rho_max=cfg.hout_rho_max,
                 hout_diag_cap=cfg.hout_diag_cap,
+                enable_hz_weighted_hin=cfg.hz_weighted_hin, hz_hin_beta=cfg.hz_hin_beta,
             )
             eff_sigma_reg_out_floor = (
                 min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
-                if cfg.hessians_reg is not None
-                else float(cfg.sigma_reg_out_floor)
+                if cfg.hessians_reg is not None else float(cfg.sigma_reg_out_floor)
             )
             strict_hooks = str(getattr(convert_mod, "__name__", "")).startswith("exllamav3")
             adapter_res = attach_exl3_adapter(
@@ -850,24 +844,6 @@ def run_quant_job(
         train_n = max(1, n_rows - val_n)
         return rows[:train_n], rows[train_n:]
 
-    eptp_result: dict[str, Any] = {"applied": False, "accepted_keys": [], "reason": "disabled"}
-    if cfg.enable_eptp:
-        from ..allocate import eptp as eptp_mod
-
-        try:
-            train_batches, val_batches = _load_polish_split()
-            eptp_result = eptp_mod.run_exl3_eptp_job(
-                cfg.out_dir,
-                cfg.in_dir,
-                train_batches=train_batches,
-                val_batches=val_batches,
-                hessians_dir=eff_hessians_dir,
-                max_tensors=cfg.eptp_max_tensors,
-            )
-        except Exception as exc:
-            _warn(f"eptp skipped: {exc}")
-            eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
-
     polish_applied = False
     polish_result: dict[str, Any] = {
         "applied": False,
@@ -930,7 +906,7 @@ def run_quant_job(
                     "reason": "skipped_no_base_weights",
                 }
             try:
-                s5_max_len = min(max(2048, cfg.cal_cols), 4096)
+                s5_max_len = min(max(2048, cfg.cal_cols), 8192)
                 tr_b, va_b, tr_w, tr_lbl, gva_b = _load_polish_bundle(
                     cfg,
                     max_len=s5_max_len,
@@ -1041,6 +1017,39 @@ def run_quant_job(
                 "mode": cfg.polish_mode,
                 "reason": f"skipped_ge_{POLISH_HARD_DISABLE_BPW:g}_bpw",
             }
+
+    # Stage-5.5: Post-polish selective EPTP re-packing (lm_head + top-K sensitivity projections).
+    eptp_result: dict[str, Any] = {"applied": False, "accepted_keys": [], "reason": "disabled"}
+    if cfg.enable_eptp:
+        from ..allocate import eptp as eptp_mod
+
+        try:
+            train_batches, val_batches = _load_polish_split()
+            gv_path = Path(cfg.polish_general_val) if cfg.polish_general_val else None
+            eptp_gva = (
+                _load_cal_rows_only(gv_path, max_len=cal_seqlen_eff, max_rows=None, dedup=True)
+                if (gv_path is not None and gv_path.is_file())
+                else None
+            )
+            eptp_params = inspect.signature(eptp_mod.run_exl3_eptp_job).parameters
+            has_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in eptp_params.values())
+            s2_eptp_kw: dict[str, Any] = {
+                "general_val_batches": eptp_gva,
+                "clip_ratio": float(getattr(cfg, "eptp_clip_ratio", 0.75)),
+                "patience": int(getattr(cfg, "eptp_patience", 8)),
+                "use_tile_cd": bool(getattr(cfg, "eptp_use_tile_cd", False)),
+                "general_val_guard": bool(getattr(cfg, "eptp_general_val_guard", True)),
+            }
+            eptp_extra: dict[str, Any] = {
+                k: v for k, v in s2_eptp_kw.items() if has_kw or k in eptp_params
+            }
+            eptp_result = eptp_mod.run_exl3_eptp_job(
+                cfg.out_dir, cfg.in_dir, train_batches=train_batches, val_batches=val_batches,
+                hessians_dir=eff_hessians_dir, max_tensors=cfg.eptp_max_tensors, **eptp_extra,
+            )
+        except Exception as exc:
+            _warn(f"eptp skipped: {exc}")
+            eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
 
     eh14_calls = int(encode_calls.get("regularize_eh14", 0))
     kron_single = int(encode_calls.get("kron_refit", encode_calls.get("kron_refit_pos", 0)))
@@ -1159,7 +1168,10 @@ def run_quant_job(
             "pack_llama_encode_hooks": encode_hook_status,
         },
     )
-    assert_export_contract(cfg.out_dir, topo=topo, require_provenance=True)
+    base_bias_keys = frozenset(k for k in load_shard_map(cfg.in_dir) if k.endswith(".bias"))
+    assert_export_contract(
+        cfg.out_dir, topo=topo, base_bias_keys=base_bias_keys, require_provenance=True
+    )
     return {
         "out_dir": str(cfg.out_dir),
         "topology": topo.arch,

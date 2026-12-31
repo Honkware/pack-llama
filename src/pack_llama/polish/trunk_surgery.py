@@ -17,6 +17,7 @@ from .surgery_hf import (
     _build_skeleton_from_quant_dir,
     _CompressedEXL3Linear,
     _find_decoder_layers,
+    _is_lm_head_module_name,
     _is_non_text_module_name,
     _LogCoordNormState,
     _probe_norm_weight_offset,
@@ -355,12 +356,13 @@ def apply_exl3_decoder_surgery(
     polish_suh: bool,
     polish_norms: bool,
     polish_bias: bool,
+    polish_lm_head: bool = True,
     max_scale_delta: float = 0.12,
     max_norm_delta: float = 0.06,
 ) -> tuple[
     list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]], int
 ]:
-    """Replace quantized decoder nn.Linear submodules in-place with compressed EXL3 wrappers."""
+    """Replace quantized decoder (and optional lm_head) nn.Linear submodules with EXL3 wrappers."""
     shard_tensors: dict[str, dict[str, torch.Tensor]] = {}
 
     def _load_key(key: str) -> torch.Tensor | None:
@@ -385,9 +387,10 @@ def apply_exl3_decoder_surgery(
     # Store only module name strings so replaced nn.Linear weights are freed immediately.
     mod_names = [n for n, _ in teacher.named_modules()]
     for name in mod_names:
+        is_lm_head = _is_lm_head_module_name(name)
         if (
             not name
-            or "lm_head" in name
+            or (is_lm_head and not polish_lm_head)
             or "embed_tokens" in name
             or _is_non_text_module_name(name)
         ):
@@ -505,7 +508,12 @@ def apply_exl3_decoder_surgery(
                     )
             else:
                 del mod
-        elif polish_norms and "norm" in name.lower() and hasattr(mod, "weight"):
+        elif (
+            polish_norms
+            and "norm" in name.lower()
+            and "qk_norm" not in name.lower()
+            and hasattr(mod, "weight")
+        ):
             w = getattr(mod, "weight", None)
             w_key = f"{name}.weight"
             w_disk = _load_key(w_key)

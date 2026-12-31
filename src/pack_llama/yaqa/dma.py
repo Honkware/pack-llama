@@ -44,6 +44,7 @@ def plan_yaqa_ram_batches(
     min_flush_rows: int = 2,
     ram_utilization: float = 0.65,
     gpu_accum_bytes: int = 0,
+    samples: int = 1,
 ) -> tuple[list[list[str]], int]:
     """Plan 1-pass or multi-pass YAQA target batches fitting host RAM."""
     req_flush = max(1, int(requested_flush_rows))
@@ -51,13 +52,14 @@ def plan_yaqa_ram_batches(
         return [], req_flush
 
     eff_seq = max(1, int(seq_len))
+    eff_samples = max(1, int(samples))
     budget = max(2 * 1024**3, int(avail_ram_bytes * ram_utilization))
 
     def _acc_bytes(n: int) -> int:
         return (n * (n + 1) // 2 + n) * 4
 
     def _grad_bytes(n: int) -> int:
-        return n * eff_seq * 2
+        return n * eff_seq * 2 * eff_samples
 
     tot_acc = sum(_acc_bytes(int(n)) for _, n in target_dims)
     host_acc_total = max(0, tot_acc - max(0, int(gpu_accum_bytes)))

@@ -179,6 +179,9 @@ def remove_block_vo_hooks(convert_mod: Any, handle: dict[str, Any]) -> None:
     overrides = handle.get("hin_overrides")
     if isinstance(overrides, dict):
         overrides.clear()
+    v_divs = handle.get("v_hout_divs")
+    if isinstance(v_divs, dict):
+        v_divs.clear()
 
 
 __all__ = ["install_block_vo_hooks", "remove_block_vo_hooks"]

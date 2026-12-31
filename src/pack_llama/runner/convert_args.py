@@ -166,34 +166,22 @@ def _apply_regime_floor(
                 exp_floor = max(2.0, round((tb - 1.0) * 2.0) / 2.0)
                 req = max(req, exp_floor)
     else:
+        dense_floor = max(2.0, round((tb - 1.0) * 2.0) / 2.0)
         for nm in names:
             role, _ = classify_tensor_role(nm)
             low = nm.lower()
-            is_layer0 = ".layers.0." in low or low.startswith("layers.0.")
             if (
-                role in ("ffn_gate", "ffn_up", "ffn_down")
+                role in ("ffn_gate", "ffn_up", "ffn_down", "attn_q", "attn_k", "attn_v", "attn_o", "attn_gate")
                 or ".mlp.gate_proj" in low
                 or ".mlp.up_proj" in low
                 or ".mlp.down_proj" in low
-            ):
-                mlp_floor = max(2.0, round((tb - 0.5) * 2.0) / 2.0)
-                req = max(req, mlp_floor)
-            elif (
-                role in ("attn_q", "attn_k", "attn_v", "attn_o", "attn_gate")
                 or ".self_attn.q_proj" in low
                 or ".self_attn.k_proj" in low
                 or ".self_attn.v_proj" in low
                 or ".self_attn.o_proj" in low
                 or ".self_attn.gate_proj" in low
             ):
-                attn_floor = max(2.0, round((tb - 0.5) * 2.0) / 2.0)
-                if is_layer0 and any(
-                    sfx in low for sfx in (".q_proj", ".k_proj", ".v_proj", ".o_proj")
-                ):
-                    attn_floor = max(
-                        attn_floor, min(6.0, max(tb + 1.0, round((tb + 1.0) * 2.0) / 2.0))
-                    )
-                req = max(req, attn_floor)
+                req = max(req, dense_floor)
     if req <= 0.0:
         return bits
     hi = max(bits)
@@ -297,10 +285,11 @@ def compile_recipe_from_sc_measure(
         if members:
             members_by_key[key] = members
 
-        # Decompose kl(r) = b_0 + c * r^alpha with non-negative routing-chaos floor b_0 >= 0.
-        # Only switch to finite-difference c when floor_frac > 0.15 so dense and clean layers stay exact.
+        # Decompose kl(r) = b_0 + c * r^alpha with non-negative routing-chaos floor b_0 >= 0
+        # on MoE models only (dense models have no routing chaos; finite-difference subtraction
+        # would distort clean sub-quadratic layers).
         use_diff = False
-        if pair is not None:
+        if topo.is_moe and pair is not None:
             r_lo, kl_lo, r_hi, kl_hi = pair
             rh_a = r_hi**median_alpha
             rl_a = r_lo**median_alpha
@@ -319,7 +308,7 @@ def compile_recipe_from_sc_measure(
                 raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6
             )
             sens = _raw_log_mean_sens(lvls, alpha_t)
-        alpha_low = max(alpha_t, 2.35)
+        alpha_low = alpha_t
 
         # Resolve per-tensor RFN anchor: explicit rfn_probe (RMS member pooling) > JSON anchor_rfn > default.
         ref_k = float(r.get("anchor_k", 3.0))
@@ -402,7 +391,9 @@ def compile_recipe_from_sc_measure(
         )
 
     # Role-grouped Huber log-residual clipping around lidx >= 4 interior role median.
-    # Tighten from +-0.85 to +-0.35 when role median raw_alpha < 1.2 (routing-chaos contaminated MoE).
+    # Tighten to +-0.35 when role median raw_alpha < 1.2 (routing-chaos contaminated MoE),
+    # keep +-0.85 for MoE, and widen to +-2.5 for clean quadratic dense models so real depth
+    # sensitivity profiles (spanning 2-3 nats across deep stacks) are preserved.
     last_layer_idx = max(0, int(getattr(topo, "num_layers", 0) or 0) - 1)
     for entries_b in role_buckets.values():
         if len(entries_b) < 2:
@@ -414,7 +405,12 @@ def compile_recipe_from_sc_measure(
             else statistics.median(ls for _, _, ls, _ in entries_b)
         )
         role_raw_as = [ra for _, _, _, ra in entries_b if ra is not None and math.isfinite(ra)]
-        huber_delta = 0.35 if (role_raw_as and statistics.median(role_raw_as) < 1.2) else 0.85
+        if role_raw_as and statistics.median(role_raw_as) < 1.2:
+            huber_delta = 0.35
+        elif topo.is_moe:
+            huber_delta = 0.85
+        else:
+            huber_delta = 2.5
         for idx_r, li_b, ls, _ in entries_b:
             key_b = str(staged[idx_r]["key"])
             is_moe_expert_b = ".experts" in key_b and "shared_expert" not in key_b
@@ -705,7 +701,8 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if cfg.cal_data is not None:
         argv.extend(["-cd", str(cfg.cal_data)])
     if cfg.hessians_dir is not None:
-        eff_out_scales = str(cfg.out_scales or "auto")
+        raw_out_scales = str(cfg.out_scales or "auto")
+        eff_out_scales = "yaqa" if raw_out_scales == "auto" else raw_out_scales
         argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", eff_out_scales])
         if cfg.hessians_one_sided:
             argv.append("-h1")

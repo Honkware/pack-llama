@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,6 @@ import torch
 
 from .alpha_blend import (
     apply_decoupled_anchor_and_clamp,
-    is_dual_domain_feasible,
     resolve_bitrate_polish_hparams,
     select_pareto_alpha_blend,
 )
@@ -22,8 +20,6 @@ from .autograd import (
     should_run_polish,
 )
 from .loss_stream import (
-    align_token_weights_for_batch,
-    build_onq_weights,
     cap_batches_for_oom,
     check_onq_rollback_gate,
     greedy_loop_rate_from_hidden,
@@ -42,7 +38,6 @@ from .surgery_hf import (
     _is_lm_head_module_name,
     _is_non_text_module_name,
     set_decoder_ckpt_stride,
-    snap_fp16_with_grad,
 )
 from .teacher_cache import (
     StreamedBlockOffloader,
@@ -55,8 +50,22 @@ from .teacher_cache import (
     recommend_stage5_tuning,
     streamed_layer_stage5_step,
 )
+from .tiled_fkl import (
+    eval_student_head_kl_per_token,
+    student_head_tiled_skewed_fkl_backward,
+    token_tiled_skewed_fkl,
+)
 from .triton_kernels import _HAS_TRITON, triton_skewed_fkl_chunk_pass2
+from .trunk_runtime import (
+    build_bucket_micro_batch,
+    build_polish_diagnostics,
+    build_polish_optimizer_and_scheduler,
+    get_pre_head_hidden,
+    load_hf_causal_or_vlm_model,
+    setup_stream_offloader,
+)
 from .trunk_surgery import apply_exl3_decoder_surgery, prepare_teacher_and_cache
+from .ulp_snap import apply_post_polish_ulp_snap
 
 
 def run_exl3_torch_polish(
@@ -70,6 +79,7 @@ def run_exl3_torch_polish(
     polish_suh: bool = True,
     polish_norms: bool = True,
     polish_bias: bool = True,
+    polish_lm_head: bool = True,
     steps: int | None = None,
     lr: float | None = None,
     warmup_steps: int | None = None,
@@ -80,6 +90,7 @@ def run_exl3_torch_polish(
     chunk_size: int = 8192,
     micro_batch_size: int = 1,
     max_p99_regress: float = 0.03,
+    max_med_regress: float | None = None,
     shuffle_seed: int = 42,
     force: bool = False,
     bitrate_lr_scale: bool = True,
@@ -88,6 +99,9 @@ def run_exl3_torch_polish(
     damp_eps: float = 1e-4,
     ulp_snap: bool = True,
     ulp_snap_use_ema: bool = True,
+    ulp_snap_mode: str = "fisher_cd",
+    use_token_tiled_fkl: bool = True,
+    token_tile_size: int = 512,
     use_compressed_exl3: bool = True,
     stream_layers: bool = False,
     slice_cols: int | None = None,
@@ -209,53 +223,10 @@ def run_exl3_torch_polish(
         }
 
     def _load_hf_model(on_cpu: bool) -> Any:
-        from transformers import AutoModelForCausalLM
-
-        dmap = None if on_cpu else {"": dev}
-        kw: dict[str, Any] = {
-            "torch_dtype": load_dt,
-            "trust_remote_code": True,
-        }
-        if on_cpu:
-            kw["low_cpu_mem_usage"] = True
-        else:
-            kw["device_map"] = dmap
-
-        def _try_load(cls_obj: Any) -> Any:
-            try:
-                return cls_obj.from_pretrained(str(ref_dir), attn_implementation="sdpa", **kw)
-            except (TypeError, NotImplementedError):
-                return cls_obj.from_pretrained(str(ref_dir), **kw)
-            except ValueError as exc:
-                if "unrecognized configuration class" in str(exc).lower():
-                    raise
-                return cls_obj.from_pretrained(str(ref_dir), **kw)
-
-        try:
-            return _try_load(AutoModelForCausalLM)
-        except ValueError:
-            import transformers as _tf
-
-            last_exc: Exception | None = None
-            for cls_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
-                cls_obj = getattr(_tf, cls_name, None)
-                if cls_obj is None:
-                    continue
-                try:
-                    return _try_load(cls_obj)
-                except ValueError as exc:
-                    last_exc = exc
-            raise (last_exc or ValueError(f"Could not load model from {ref_dir}")) from last_exc
+        return load_hf_causal_or_vlm_model(ref_dir, dev=dev, load_dt=load_dt, on_cpu=on_cpu)
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
-        ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)
-        base = getattr(mdl, "model", getattr(mdl, "transformer", None))
-        if base is not None:
-            base = getattr(base, "language_model", base)
-            out = base(input_ids=ids, use_cache=False)
-            return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-        out = mdl(input_ids=ids, output_hidden_states=True, use_cache=False)
-        return out.hidden_states[-1]
+        return get_pre_head_hidden(mdl, batch, dev)
 
     br_hp = resolve_bitrate_polish_hparams(bits)
     eff_steps = int(br_hp["steps"]) if steps is None else int(steps)
@@ -274,6 +245,11 @@ def run_exl3_torch_polish(
         float(br_hp["max_general_regress"])
         if max_general_regress is None
         else float(max_general_regress)
+    )
+    eff_max_med_regress = (
+        (0.01 if float(bits) >= 3.75 else 0.0)
+        if max_med_regress is None
+        else max(0.0, float(max_med_regress))
     )
 
     _prep = prepare_teacher_and_cache(
@@ -322,6 +298,7 @@ def run_exl3_torch_polish(
         polish_suh=polish_suh,
         polish_norms=polish_norms,
         polish_bias=polish_bias,
+        polish_lm_head=polish_lm_head,
         max_scale_delta=eff_max_scale_delta,
         max_norm_delta=eff_max_norm_delta,
     )
@@ -334,14 +311,29 @@ def run_exl3_torch_polish(
             "reason": "skipped: no EXL3 svh tensors matched",
         }
 
+    student_lm_head: torch.nn.Module | None = None
+    if polish_lm_head:
+        for key_t, *_ in trainable:
+            mod_prefix = key_t.rsplit(".", 1)[0]
+            if _is_lm_head_module_name(mod_prefix):
+                try:
+                    student_lm_head = teacher.get_submodule(mod_prefix)
+                except AttributeError:
+                    student_lm_head = None
+                break
+
     # Move remaining CPU non-trellis text decoder params/buffers (embeddings, norms, rotary) to dev
-    # while keeping vision/MTP/lm_head stubs on CPU so they consume zero VRAM.
+    # while keeping vision/MTP/unpolished lm_head stubs on CPU so they consume zero VRAM.
     if not use_stream:
         has_base = getattr(teacher, "model", getattr(teacher, "transformer", None)) is not None
         for m_name, mod in teacher.named_modules():
             if _is_non_text_module_name(m_name):
                 continue
-            if (has_base or reused_quant_skeleton) and _is_lm_head_module_name(m_name):
+            if (
+                (has_base or reused_quant_skeleton)
+                and _is_lm_head_module_name(m_name)
+                and mod is not student_lm_head
+            ):
                 continue
             for param in mod._parameters.values():
                 if param is None or param.device == dev or param.requires_grad:
@@ -360,52 +352,16 @@ def run_exl3_torch_polish(
     stream_rot: Any = None
     stream_pos_embs: list[Any] = []
     if use_stream:
-        stream_blocks = _find_decoder_layers(teacher)
-        if not stream_blocks:
+        s_cfg = setup_stream_offloader(teacher, train_batches, dev)
+        if "error" in s_cfg:
             del teacher, lm_head_w
             gc.collect()
-            return {
-                "applied": False,
-                "accepted": False,
-                "reason": "stream_layers_unsupported: could not locate decoder ModuleList",
-            }
-        base_m = getattr(teacher, "model", getattr(teacher, "transformer", None))
-        base_m = getattr(base_m, "language_model", base_m) if base_m is not None else teacher
-        stream_emb = teacher.get_input_embeddings()
-        stream_norm = getattr(base_m, "norm", getattr(base_m, "ln_f", None))
-        stream_rot = getattr(base_m, "rotary_emb", None)
-        if stream_norm is not None:
-            stream_norm.to(dev)
-        stream_offloader = StreamedBlockOffloader(
-            stream_blocks,
-            dev,
-            inner_tensor_attrs=("trellis", "w_unit", "weight", "q_weight"),
-        )
-        # Validate decoder block forward signature once on a tiny dummy pass.
-        try:
-            probe_ids = (
-                train_batches[0] if train_batches[0].ndim == 2 else train_batches[0].unsqueeze(0)
-            ).to("cpu")
-            with torch.no_grad():
-                h0 = stream_emb(probe_ids).to(dev)
-                pos_ids = torch.arange(h0.shape[1], device=dev).unsqueeze(0).expand(h0.shape[0], -1)
-                p_emb = stream_rot(h0, pos_ids) if stream_rot is not None else None
-                stream_offloader.activate(0)
-                if p_emb is not None:
-                    _ = stream_blocks[0](h0, position_embeddings=p_emb, use_cache=False)
-                else:
-                    _ = stream_blocks[0](h0, use_cache=False)
-                stream_offloader.evict(0)
-            del h0, p_emb
-        except Exception as exc:
-            stream_offloader.evict_all()
-            del teacher, lm_head_w
-            gc.collect()
-            return {
-                "applied": False,
-                "accepted": False,
-                "reason": f"stream_layers_unsupported: {exc}",
-            }
+            return {"applied": False, "accepted": False, "reason": s_cfg["error"]}
+        stream_offloader = s_cfg["stream_offloader"]
+        stream_blocks = s_cfg["stream_blocks"]
+        stream_emb = s_cfg["stream_emb"]
+        stream_norm = s_cfg["stream_norm"]
+        stream_rot = s_cfg["stream_rot"]
     orig_teacher_training: bool | None = None
     orig_layer_gc_flags: list[tuple[Any, bool]] = []
     gc_guard_info: dict[str, Any] = {}
@@ -473,7 +429,13 @@ def run_exl3_torch_polish(
             kls: list[torch.Tensor] = []
             val_hiddens: list[torch.Tensor] = []
             assert lm_head_w is not None
-            with torch.no_grad(), TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
+            from ..core.pool import reference_precision
+
+            with (
+                torch.no_grad(),
+                reference_precision(),
+                TemporaryDeviceContext(lm_head_w, dev) as lhw_dev,
+            ):
                 for idx, batch in enumerate(batches):
                     if use_stream and stream_offloader is not None and stream_blocks is not None:
                         h_s, p_emb = _embed_for_stream(batch)
@@ -493,14 +455,26 @@ def run_exl3_torch_polish(
                     if return_loop_rate:
                         val_hiddens.append(h_s.detach().cpu())
                     h_t = t_hiddens[idx].to(dev)
-                    tok_kl = _chunked_kl_per_token(
-                        h_s,
-                        h_t,
-                        lhw_dev,
-                        chunk_size=chunk_size,
-                        output_multiplier=eff_out_mult,
-                        final_logit_softcapping=eff_softcap,
-                    )
+                    if student_lm_head is not None:
+                        with TemporaryDeviceContext(student_lm_head, dev) as sh_dev:
+                            tok_kl = eval_student_head_kl_per_token(
+                                h_s,
+                                h_t,
+                                sh_dev,
+                                lhw_dev,
+                                token_tile=token_tile_size,
+                                output_multiplier=eff_out_mult,
+                                final_logit_softcapping=eff_softcap,
+                            )
+                    else:
+                        tok_kl = _chunked_kl_per_token(
+                            h_s,
+                            h_t,
+                            lhw_dev,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                        )
                     kls.append(tok_kl.cpu())
                 loop_r = (
                     greedy_loop_rate_from_hidden(val_hiddens, lhw_dev, chunk_size=chunk_size)
@@ -613,39 +587,19 @@ def run_exl3_torch_polish(
         )
         eff_conf_gamma = max(0.0, float(conf_gamma))
 
-        grouped_params: dict[float, list[torch.nn.Parameter]] = {}
-        for key_p, p, _, _, is_rel, k_b, _ in trainable:
-            if is_rel:
-                mult = (
-                    min(2.0, max(0.15, 2.0 ** (-(float(k_b) - 2.5)))) if bitrate_lr_scale else 1.0
-                )
-                base_lr_p = eff_lr * mult
-                if "norm" in key_p.lower():
-                    base_lr_p *= eff_norm_lr_mult
-                lr_grp = round(base_lr_p, 10)
-            else:
-                lr_grp = eff_lr * 0.3
-            grouped_params.setdefault(lr_grp, []).append(p)
-        param_groups = [{"params": ps, "lr": g_lr} for g_lr, ps in sorted(grouped_params.items())]
-        all_cuda = dev.type == "cuda" and all(p.is_cuda for _, p, *_ in trainable)
-        opt_eps = max(1e-8, float(damp_eps))
-        if all_cuda:
-            try:
-                opt = torch.optim.AdamW(param_groups, eps=opt_eps, weight_decay=0.0, fused=True)
-            except (RuntimeError, TypeError):
-                opt = torch.optim.AdamW(param_groups, eps=opt_eps, weight_decay=0.0, foreach=None)
-        else:
-            opt = torch.optim.AdamW(param_groups, eps=opt_eps, weight_decay=0.0, foreach=None)
         total_steps = max(1, eff_steps)
-        wu = max(0, min(eff_warmup, total_steps - 1))
-
-        def _lr_lambda(s: int) -> float:
-            if wu > 0 and s < wu:
-                return float(s + 1) / float(wu)
-            prog = float(s - wu) / float(max(1, total_steps - wu))
-            return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, prog))))
-
-        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
+        opt, sched, lr_min, lr_max = build_polish_optimizer_and_scheduler(
+            trainable,
+            bits=bits,
+            eff_lr=eff_lr,
+            lr_explicit=lr is not None,
+            bitrate_lr_scale=bitrate_lr_scale,
+            eff_norm_lr_mult=eff_norm_lr_mult,
+            damp_eps=damp_eps,
+            total_steps=total_steps,
+            eff_warmup=eff_warmup,
+            dev=dev,
+        )
 
         t_cfg = getattr(
             getattr(teacher, "config", None), "text_config", getattr(teacher, "config", None)
@@ -668,86 +622,25 @@ def run_exl3_torch_polish(
         train_order = torch.randperm(n_train, generator=g_shuf).tolist()
         losses: list[float] = []
         val_history: list[dict[str, Any]] = [{"step": 0, **before_kld}]
+        best_step = 0
         batch_cursor = 0
         ema_start_step = max(0, total_steps - 8)
         ema_decay = 0.8
         ema_grads: dict[str, torch.Tensor] = {}
+        ema_grad_sq: dict[str, torch.Tensor] = {}
 
         def _build_bucket_micro_batch(
             grp_indices: Sequence[int],
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float]:
             assert teacher_train is not None
-            if len(grp_indices) == 1:
-                idx = int(grp_indices[0])
-                bx = train_batches[idx]
-                bx2 = bx if bx.ndim == 2 else bx.unsqueeze(0)
-                row_len = int(bx2.shape[-1])
-                tw = (
-                    align_token_weights_for_batch(
-                        eff_token_weights[idx], row_len, torch.device("cpu")
-                    )
-                    if (eff_token_weights is not None and idx < len(eff_token_weights))
-                    else None
-                )
-                rw = float(row_weights[idx].item()) if row_weights is not None else 1.0
-                return bx2, teacher_train[idx].to(dev), tw, None, rw
-
-            picked_x: list[torch.Tensor] = []
-            picked_t: list[torch.Tensor] = []
-            picked_tw: list[torch.Tensor] = []
-            picked_rw: list[float] = []
-            has_any_tw = False
-            row_len = 0
-            for raw_idx in grp_indices:
-                idx = int(raw_idx)
-                bx = train_batches[idx]
-                bx2 = bx if bx.ndim == 2 else bx.unsqueeze(0)
-                row_len = int(bx2.shape[-1])
-                picked_x.append(bx2)
-                picked_t.append(teacher_train[idx])
-                if eff_token_weights is not None and idx < len(eff_token_weights):
-                    has_any_tw = True
-                    w_row = align_token_weights_for_batch(
-                        eff_token_weights[idx], row_len, torch.device("cpu")
-                    )
-                    assert w_row is not None
-                    picked_tw.append(w_row)
-                else:
-                    picked_tw.append(torch.ones((row_len,), dtype=torch.float32))
-                picked_rw.append(float(row_weights[idx].item()) if row_weights is not None else 1.0)
-
-            sum_rw = sum(picked_rw)
-            rw_uniform = all(abs(r - picked_rw[0]) <= 1e-12 for r in picked_rw)
-            if has_any_tw or not rw_uniform:
-                eff_w_rows: list[torch.Tensor] = []
-                for w_row, rw in zip(picked_tw, picked_rw, strict=True):
-                    denom_r = float(w_row.sum().item())
-                    if denom_r > 1e-12:
-                        eff_w_rows.append(w_row * (rw / denom_r))
-                    else:
-                        eff_w_rows.append(torch.zeros_like(w_row))
-                cat_tw: torch.Tensor | None = torch.cat(eff_w_rows, dim=0)
-            else:
-                cat_tw = None
-
-            onq_w = (
-                build_onq_weights(
-                    len(grp_indices) * row_len,
-                    onq_frac,
-                    dev,
-                    per_row_len=row_len,
-                    row_weights=picked_rw,
-                    token_weights=cat_tw,
-                )
-                if onq_frac > 0.0
-                else None
-            )
-            return (
-                torch.cat(picked_x, dim=0),
-                torch.cat(picked_t, dim=0).to(dev),
-                cat_tw,
-                onq_w,
-                sum_rw,
+            return build_bucket_micro_batch(
+                grp_indices,
+                train_batches=train_batches,
+                teacher_train=teacher_train,
+                eff_token_weights=eff_token_weights,
+                row_weights=row_weights,
+                onq_frac=onq_frac,
+                dev=dev,
             )
 
         def _compute_batch_loss(
@@ -759,7 +652,22 @@ def run_exl3_torch_polish(
             weight_sum: float,
         ) -> torch.Tensor:
             lm_w_dev = lm_w if lm_w.device == h_s.device else lm_w.to(h_s.device)
-            if tok_w is not None or onq_frac > 0.0 or onq_w is not None:
+            if use_token_tiled_fkl:
+                base_loss = token_tiled_skewed_fkl(
+                    h_s,
+                    h_t,
+                    lm_w_dev,
+                    token_weights=tok_w,
+                    alpha=alpha,
+                    token_tile=token_tile_size,
+                    output_multiplier=eff_out_mult,
+                    final_logit_softcapping=eff_softcap,
+                    huber_delta=eff_huber_delta,
+                    conf_gamma=eff_conf_gamma,
+                    onq_frac=onq_frac,
+                    onq_weights=onq_w,
+                )
+            elif tok_w is not None or onq_frac > 0.0 or onq_w is not None:
                 # Fused single 2-pass loop handles token_weights + OnQ with 0 extra lm_head matmuls.
                 base_loss = weighted_chunked_skewed_fkl(
                     h_s,
@@ -861,9 +769,30 @@ def run_exl3_torch_polish(
                             for grp in bucket_groups:
                                 bx, h_t, tw, onq_w, ws = _build_bucket_micro_batch(grp)
                                 h_s = _get_pre_head(teacher, bx)
-                                kl_loss = _compute_batch_loss(h_s, h_t, lhw_dev, tw, onq_w, ws)
-                                (kl_loss / float(accum)).backward()
-                                step_loss += float(kl_loss.detach().item()) / float(accum)
+                                if student_lm_head is not None:
+                                    loss_scale = float(ws) / float(accum)
+                                    kl_unscaled, grad_h = student_head_tiled_skewed_fkl_backward(
+                                        h_s,
+                                        h_t,
+                                        student_lm_head,
+                                        lhw_dev,
+                                        loss_scale=loss_scale,
+                                        token_weights=tw,
+                                        alpha=alpha,
+                                        token_tile=token_tile_size,
+                                        output_multiplier=eff_out_mult,
+                                        final_logit_softcapping=eff_softcap,
+                                        huber_delta=eff_huber_delta,
+                                        conf_gamma=eff_conf_gamma,
+                                        onq_frac=onq_frac,
+                                        onq_weights=onq_w,
+                                    )
+                                    h_s.backward(grad_h)
+                                    step_loss += float(kl_unscaled.detach().item()) * loss_scale
+                                else:
+                                    kl_loss = _compute_batch_loss(h_s, h_t, lhw_dev, tw, onq_w, ws)
+                                    (kl_loss / float(accum)).backward()
+                                    step_loss += float(kl_loss.detach().item()) / float(accum)
                     break
                 except torch.cuda.OutOfMemoryError:
                     opt.zero_grad(set_to_none=True)
@@ -907,12 +836,15 @@ def run_exl3_torch_polish(
             if ulp_snap and ulp_snap_use_ema and step >= ema_start_step:
                 with torch.no_grad():
                     for key, p, _, dt, is_rel, _, _ in trainable:
-                        if is_rel and dt == torch.float16 and p.grad is not None:
+                        if is_rel and dt in (torch.float16, torch.bfloat16) and p.grad is not None:
                             g_cur = p.grad.detach().float()
+                            g_sq = g_cur * g_cur
                             if key in ema_grads:
                                 ema_grads[key].mul_(ema_decay).add_(g_cur, alpha=1.0 - ema_decay)
+                                ema_grad_sq[key].mul_(ema_decay).add_(g_sq, alpha=1.0 - ema_decay)
                             else:
                                 ema_grads[key] = g_cur.clone()
+                                ema_grad_sq[key] = g_sq.clone()
 
             torch.nn.utils.clip_grad_norm_([p for _, p, *_ in trainable], max_norm=1.0)
             opt.step()
@@ -937,8 +869,11 @@ def run_exl3_torch_polish(
                     assert isinstance(cand_raw, dict)
                     cand_kld = cand_raw
                     cand_loop = loop_rate_before
-                ok_cand, _cand_reason = evaluate_polish_rollback(
-                    best_kld, cand_kld, max_p99_regress=max_p99_regress
+                ok_cand, cand_reason = evaluate_polish_rollback(
+                    before_kld,
+                    cand_kld,
+                    max_p99_regress=max_p99_regress,
+                    max_med_regress=eff_max_med_regress,
                 )
                 val_history.append(
                     {
@@ -946,12 +881,14 @@ def run_exl3_torch_polish(
                         "train_loss": step_loss,
                         **cand_kld,
                         "ok": ok_cand,
+                        "reason": cand_reason,
                         "loop_rate": cand_loop,
                     }
                 )
                 if ok_cand and cand_kld["mean"] < best_kld["mean"]:
                     best_kld = dict(cand_kld)
                     best_state = {k: p.detach().clone() for k, p, *_ in trainable}
+                    best_step = step + 1
                     loop_rate_after = cand_loop
 
         # Restore best held-out snapshot and run continuous Pareto general-domain alpha-blend guard.
@@ -963,19 +900,25 @@ def run_exl3_torch_polish(
         general_after_kld: dict[str, float] | None = general_before_kld
         selected_alpha = 1.0
         alpha_blend_history: list[dict[str, Any]] = []
+        rejection_stage = "none"
         accepted, reason = evaluate_polish_rollback(
-            before_kld, after_kld, max_p99_regress=max_p99_regress
+            before_kld,
+            after_kld,
+            max_p99_regress=max_p99_regress,
+            max_med_regress=eff_max_med_regress,
         )
-        if after_kld["mean"] >= before_kld["mean"]:
+        if not accepted:
+            rejection_stage = "val_rollback"
+        elif after_kld["mean"] >= before_kld["mean"]:
             accepted = False
             selected_alpha = 0.0
+            rejection_stage = "no_mean_improvement"
             reason = f"rejected: no held-out mean improvement ({before_kld['mean']:.5g} -> {after_kld['mean']:.5g})"
 
+        def _kld_only(x: Any) -> dict[str, float]:
+            return dict(x[0]) if isinstance(x, tuple) else dict(x)
+
         if accepted and general_val_batches and teacher_general_val is not None:
-
-            def _kld_only(x: Any) -> dict[str, float]:
-                return dict(x[0]) if isinstance(x, tuple) else dict(x)
-
             blend_res = select_pareto_alpha_blend(
                 [(k, p) for k, p, *_ in trainable],
                 originals,
@@ -997,6 +940,7 @@ def run_exl3_torch_polish(
             general_after_kld = blend_res["general_kld"]
             if not blend_res["accepted"]:
                 accepted = False
+                rejection_stage = "alpha_blend_general"
                 reason = "rejected: general_domain_regression_at_all_alphas"
             elif selected_alpha < 1.0:
                 reason = f"accepted_alpha_blend({selected_alpha:g})"
@@ -1013,118 +957,98 @@ def run_exl3_torch_polish(
             if not onq_gate_ok:
                 accepted = False
                 selected_alpha = 0.0
+                rejection_stage = "onq_gate"
                 reason = onq_reason
 
         ulp_snap_kept = False
         snapped_export: dict[str, torch.Tensor] = {}
-        if accepted and ulp_snap:
+        if accepted and ulp_snap and str(ulp_snap_mode).lower() not in ("off", "none", "false"):
             snap_grads: dict[str, torch.Tensor] = {}
+            snap_fisher: dict[str, torch.Tensor] = {}
             if ulp_snap_use_ema and ema_grads:
                 snap_grads = ema_grads
+                snap_fisher = ema_grad_sq
             else:
                 opt.zero_grad(set_to_none=True)
                 n_snap = min(4, n_train)
-                if use_stream and stream_offloader is not None and stream_blocks is not None:
-                    snap_h0: list[torch.Tensor] = []
-                    snap_ht: list[torch.Tensor] = []
-                    stream_pos_embs.clear()
+                with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
                     for s_i in range(n_snap):
                         idx = train_order[s_i]
-                        h0, p_emb = _embed_for_stream(train_batches[idx])
-                        snap_h0.append(h0)
-                        snap_ht.append(teacher_train[idx].cpu())
-                        stream_pos_embs.append(p_emb)
-                    with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
-
-                        def _snap_loss_fn(
-                            h_last: torch.Tensor, m_idx: int, _lw: torch.Tensor = lhw_dev
-                        ) -> torch.Tensor:
-                            h_s = stream_norm(h_last) if stream_norm is not None else h_last
-                            return chunked_skewed_fkl(
-                                h_s,
-                                snap_ht[m_idx].to(dev),
-                                _lw,
-                                alpha=alpha,
-                                chunk_size=chunk_size,
-                                output_multiplier=eff_out_mult,
-                                final_logit_softcapping=eff_softcap,
-                                huber_delta=eff_huber_delta,
-                                conf_gamma=eff_conf_gamma,
-                            )
-
-                        streamed_layer_stage5_step(
-                            stream_blocks,
-                            snap_h0,
-                            _snap_loss_fn,
-                            block_forward=_stream_block_fwd,
-                            offloader=stream_offloader,
-                            compute_device=dev,
-                        )
-                    stream_pos_embs.clear()
-                else:
-                    with TemporaryDeviceContext(lm_head_w, dev) as lhw_dev:
-                        for s_i in range(n_snap):
-                            idx = train_order[s_i]
-                            h_s = _get_pre_head(teacher, train_batches[idx])
-                            h_t = teacher_train[idx].to(dev)
-                            kl_s = chunked_skewed_fkl(
+                        h_s = _get_pre_head(teacher, train_batches[idx])
+                        h_t = teacher_train[idx].to(dev)
+                        if student_lm_head is not None:
+                            _, gh = student_head_tiled_skewed_fkl_backward(
                                 h_s,
                                 h_t,
+                                student_lm_head,
                                 lhw_dev,
+                                loss_scale=1.0 / float(n_snap),
                                 alpha=alpha,
-                                chunk_size=chunk_size,
+                                token_tile=token_tile_size,
                                 output_multiplier=eff_out_mult,
                                 final_logit_softcapping=eff_softcap,
                                 huber_delta=eff_huber_delta,
                                 conf_gamma=eff_conf_gamma,
                             )
+                            h_s.backward(gh)
+                        else:
+                            kl_s = _compute_batch_loss(h_s, h_t, lhw_dev, None, None, 1.0)
                             (kl_s / float(n_snap)).backward()
-                snap_grads = {
-                    key: p.grad.detach().float()
-                    for key, p, _, dt, is_rel, _, _ in trainable
-                    if is_rel and dt == torch.float16 and p.grad is not None
-                }
+                for key, p, _, dt, is_rel, _, _ in trainable:
+                    if is_rel and dt in (torch.float16, torch.bfloat16) and p.grad is not None:
+                        g_det = p.grad.detach().float()
+                        snap_grads[key] = g_det
+                        snap_fisher[key] = g_det * g_det
 
-            with torch.no_grad():
-                for key, p, export_fn, dt, is_rel, _, base_t in trainable:
-                    g_snap = snap_grads.get(key)
-                    if is_rel and dt == torch.float16 and g_snap is not None and base_t is not None:
-                        g_snap_dev = g_snap.to(device=base_t.device, dtype=torch.float32)
-                        eff = export_fn().detach().float()
-                        g_eff = g_snap_dev * torch.where(base_t.detach().float() >= 0.0, 1.0, -1.0)
-                        cand16 = snap_fp16_with_grad(eff, g_eff, midpoint_band=0.5)
-                        snapped_export[key] = cand16
-                        # Inverse-map snapped gain back into log-delta coordinates.
-                        safe_base = torch.where(
-                            base_t.abs() > 1e-12, base_t, torch.ones_like(base_t)
+            ulp_snap_kept, snapped_export, after_kld, general_after_kld = (
+                apply_post_polish_ulp_snap(
+                    trainable=trainable,
+                    best_state=best_state,
+                    snap_grads=snap_grads,
+                    snap_fisher=snap_fisher,
+                    after_kld=after_kld,
+                    general_before_kld=general_before_kld,
+                    general_after_kld=general_after_kld,
+                    eval_val_fn=lambda: _kld_only(_eval_val_kld()),
+                    eval_general_fn=(
+                        (
+                            lambda: _kld_only(
+                                _eval_batches_kld(general_val_batches, teacher_general_val)
+                            )
                         )
-                        ratio = cand16.float() / safe_base
-                        same_sign = (base_t.abs() > 1e-12) & (ratio > 1e-6)
-                        p.copy_(torch.where(same_sign, torch.log(ratio.clamp(min=1e-6)), p))
-                snap_kld = _eval_val_kld()
-                assert isinstance(snap_kld, dict)
-                snap_gen_kld: dict[str, float] | None = None
-                if general_val_batches and teacher_general_val is not None:
-                    gv_s = _eval_batches_kld(general_val_batches, teacher_general_val)
-                    assert isinstance(gv_s, dict)
-                    snap_gen_kld = gv_s
-                ok_snap = is_dual_domain_feasible(
-                    snap_kld,
-                    after_kld,
-                    snap_gen_kld,
-                    general_before_kld,
+                        if (general_val_batches and teacher_general_val is not None)
+                        else None
+                    ),
+                    ulp_snap_mode=ulp_snap_mode,
                     max_p99_regress=max_p99_regress,
                     max_general_regress=eff_max_gen_regress,
                 )
-                if ok_snap and snap_kld["mean"] < after_kld["mean"]:
-                    after_kld = snap_kld
-                    if snap_gen_kld is not None:
-                        general_after_kld = snap_gen_kld
-                    ulp_snap_kept = True
-                else:
-                    snapped_export.clear()
-                    for key, p, *_ in trainable:
-                        p.copy_(best_state[key])
+            )
+
+        diagnostics = build_polish_diagnostics(
+            bits=bits,
+            eff_lr=eff_lr,
+            lr_min=lr_min,
+            lr_max=lr_max,
+            eff_steps=eff_steps,
+            eff_eval_every=eff_eval_every,
+            eff_anchor_wd=eff_anchor_wd,
+            eff_max_med_regress=eff_max_med_regress,
+            eff_max_gen_regress=eff_max_gen_regress,
+            best_step=best_step,
+            val_history=val_history,
+            before_kld=before_kld,
+            after_kld=after_kld,
+            rejection_stage=rejection_stage,
+            accepted=accepted,
+            reason=reason,
+            trainable=trainable,
+            best_state=best_state,
+            originals=originals,
+            lm_head_polished=student_lm_head is not None,
+            ulp_snap_mode=ulp_snap_mode,
+            used_token_tiled_fkl=bool(use_token_tiled_fkl),
+        )
 
         patched_keys: list[str] = []
         if accepted:
@@ -1185,6 +1109,9 @@ def run_exl3_torch_polish(
         "val_history": val_history,
         "patched_keys": len(patched_keys),
         "ulp_snap_kept": ulp_snap_kept,
+        "ulp_snap_mode": ulp_snap_mode,
+        "lm_head_polished": student_lm_head is not None,
+        "diagnostics": diagnostics,
         "output_multiplier": eff_out_mult,
         "final_logit_softcapping": eff_softcap,
         "huber_delta": eff_huber_delta,

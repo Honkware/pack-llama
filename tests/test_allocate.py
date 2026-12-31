@@ -1127,8 +1127,9 @@ def test_measure_shaped_noise_hc_flush_anchor_rfn_and_ctrl_fallback(
         out_path=out_json,
         devices="0",
     )
-    assert payload["rfn_hi"] == 0.09
-    assert payload["results"][0]["anchor_rfn"] == 0.09
+    assert payload["rfn_hi"] == 0.29
+    assert payload["rfn_lo"] == pytest.approx(0.145)
+    assert payload["results"][0]["anchor_rfn"] == 0.15
     assert calls["hc_flush"] > 0
     assert calls["quant_preserve_dict"] > 0
 
@@ -1500,3 +1501,234 @@ def test_shaped_sens_reuses_secondary_worker_model_handle_and_cleans_up(
         for mod_obj, _ in m_obj.fwd_modules:
             assert mod_obj.is_loaded is False
     assert int(stats["stc_closed"]) >= 2  # type: ignore[arg-type]
+
+
+def test_solve_joint_milp_multiple_collapsible_coupled_groups_no_stale_cname() -> None:
+    """Verify multiple collapsible coupled_groups each use their own common_b (no stale cname bug)."""
+    # Group A allows only {2.0, 2.5}; Group B allows only {4.0, 5.0}.
+    # With the stale cname bug, Group A tried to read Group B's rates (4.0, 5.0) and raised KeyError.
+    groups = [
+        TensorGroupSens(
+            name="model.layers.0.mlp.gate_proj",
+            numel=1024,
+            kl_by_bits={2.0: 0.40, 2.5: 0.20},
+            allowed_bits=(2.0, 2.5),
+            coupled_group="l0.gate_up",
+        ),
+        TensorGroupSens(
+            name="model.layers.0.mlp.up_proj",
+            numel=1024,
+            kl_by_bits={2.0: 0.40, 2.5: 0.20},
+            allowed_bits=(2.0, 2.5),
+            coupled_group="l0.gate_up",
+        ),
+        TensorGroupSens(
+            name="model.layers.1.mlp.gate_proj",
+            numel=1024,
+            kl_by_bits={4.0: 0.08, 5.0: 0.02},
+            allowed_bits=(4.0, 5.0),
+            coupled_group="l1.gate_up",
+        ),
+        TensorGroupSens(
+            name="model.layers.1.mlp.up_proj",
+            numel=1024,
+            kl_by_bits={4.0: 0.08, 5.0: 0.02},
+            allowed_bits=(4.0, 5.0),
+            coupled_group="l1.gate_up",
+        ),
+    ]
+    sol = solve_joint_milp(groups, target_bpw=3.5, polish_budget=0.0)
+    assert sol.bits_by_group["model.layers.0.mlp.gate_proj"] in (2.0, 2.5)
+    assert (
+        sol.bits_by_group["model.layers.0.mlp.gate_proj"]
+        == sol.bits_by_group["model.layers.0.mlp.up_proj"]
+    )
+    assert sol.bits_by_group["model.layers.1.mlp.gate_proj"] in (4.0, 5.0)
+    assert (
+        sol.bits_by_group["model.layers.1.mlp.gate_proj"]
+        == sol.bits_by_group["model.layers.1.mlp.up_proj"]
+    )
+
+
+def test_shaped_ldlq_no_ldlq_amp_inflation_and_yaqa_col_scale_replace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify shaped_ldlq never inflates probe rfn or anchor_rfn by ldlq_amp and replaces col_scale with yaqa_sv."""
+    import sys
+    import types
+
+    import torch
+    from safetensors.torch import save_file
+
+    from pack_llama.allocate.shaped_ldlq import measure_shaped_noise_sensitivities
+
+    # Write a YAQA hout_diag file where column 0 has 16x higher H_out than column 1.
+    hess_dir = tmp_path / "hess"
+    hess_dir.mkdir()
+    hout = torch.ones(16, dtype=torch.float32)
+    hout[0] = 16.0
+    save_file({"hout_diag": hout}, str(hess_dir / "model.layers.0.mlp.down_proj.safetensors"))
+
+    class _FakeInner:
+        def __init__(self, w: torch.Tensor) -> None:
+            self.weight = w
+            self.bias = None
+
+    class _FakeLinear:
+        def __init__(self, key: str, w: torch.Tensor, qbits_key: str = "bits") -> None:
+            self.key = key
+            self.qmap = key
+            self.qbits_key = qbits_key
+            self.inner = _FakeInner(w)
+            self.modules: list[object] = []
+            self.caps: dict[str, object] = {}
+
+        def load(self, _dev: object) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, _p: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, p: dict[str, object]) -> torch.Tensor:
+            if "capture" in p:
+                p["capture"][self.qmap] = {"dummy": True}  # type: ignore[index]
+            return x.float() @ self.inner.weight
+
+    torch.manual_seed(7)
+    # Give column 0 a 4x larger weight norm so col_scale * yaqa_sv vs yaqa_sv is distinguishable.
+    w0 = torch.randn((128, 16), dtype=torch.float32) * 0.1
+    w0[:, 0] *= 4.0
+    lin0 = _FakeLinear("model.layers.0.mlp.down_proj", w0)
+    head = _FakeLinear("lm_head", torch.randn((16, 32), dtype=torch.float32) * 0.1, "head_bits")
+    head.qmap = None  # type: ignore[assignment]
+
+    # Strongly ill-conditioned unit-lower L so ldlq_amp > 2.0.
+    L_ill = torch.eye(128, dtype=torch.float32)
+    for i in range(1, 128):
+        L_ill[i, i - 1] = 0.85
+    su_ones = torch.ones(128, dtype=torch.float32)
+
+    class _FakeConfig:
+        stc = None
+
+        @classmethod
+        def from_directory(cls, _d: str) -> _FakeConfig:
+            return cls()
+
+    class _FakeModel:
+        logit_layer_idx = 1
+
+        def __init__(self) -> None:
+            self.fwd_modules = [(lin0, 0), (head, 1)]
+
+        @classmethod
+        def from_config(cls, _c: object) -> _FakeModel:
+            return cls()
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = _FakeConfig  # type: ignore[attr-defined]
+    fake_exl3.Model = _FakeModel  # type: ignore[attr-defined]
+    fake_mods = types.ModuleType("exllamav3.modules")
+    fake_mods.Linear = _FakeLinear  # type: ignore[attr-defined]
+    fake_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
+    fake_q.finalize_capture_H = lambda h_data, qargs, _f: (  # type: ignore[attr-defined]
+        False,
+        None,
+        L_ill.clone(),
+        su_ones.clone(),
+        None,
+    )
+    fake_q.get_hadamard_dt = lambda k, dev, dt, sc: torch.eye(k, device=dev, dtype=dt)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+    monkeypatch.setitem(
+        sys.modules, "exllamav3.modules.quant", types.ModuleType("exllamav3.modules.quant")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3.modules.quant.exl3_lib",
+        types.ModuleType("exllamav3.modules.quant.exl3_lib"),
+    )
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", fake_q)
+
+    eval_rows = [torch.randn((1, 4, 128), dtype=torch.float32)]
+    payload = measure_shaped_noise_sensitivities(
+        tmp_path, eval_rows, devices="0", hessians_dir=hess_dir
+    )
+    entry = payload["results"][0]
+    assert payload["rfn_hi"] == 0.29
+    # ldlq_amp is large (> 1.5), yet anchor_rfn stays constant 0.15 and probed rfn stays 0.29.
+    assert entry["ldlq_amp"] > 1.5
+    assert entry["anchor_rfn"] == 0.15
+    assert entry["levels"][0]["rfn"] == pytest.approx(0.29, rel=1e-4)
+    assert entry["levels"][0]["rfn_actual"] == pytest.approx(0.29, rel=1e-2)
+    assert entry["levels"][1]["rfn"] == pytest.approx(0.145, rel=1e-4)
+
+
+def test_compile_recipe_dense_unlocks_2bpw_and_out_scales_yaqa(tmp_path: Path) -> None:
+    """Verify dense 3.0 bpw unlocks 2.0 bpw for low-sensitivity layers and build_convert_argv uses yaqa."""
+    import json
+
+    from pack_llama.core.specs import ModelTopology, QuantJobConfig
+    from pack_llama.runner.convert_args import build_convert_argv, compile_recipe_from_sc_measure
+
+    topo = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=12,
+        hidden_size=512,
+        intermediate_size=1024,
+        vocab_size=2048,
+        head_dim=64,
+        num_q_heads=8,
+        num_kv_heads=2,
+    )
+    results = []
+    for li in range(12):
+        # Monotonically increasing sensitivity across depth (100x span L0 -> L11).
+        scale = 10.0 ** (2.0 * li / 11.0)
+        results.append(
+            {
+                "key": f"model.layers.{li}.mlp.down_proj",
+                "numel": 512 * 1024,
+                "qbits_key": "bits",
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.29, "kld": 1e-4 * scale, "draw": 0},
+                    {"rfn_actual": 0.145, "kld": 2.5e-5 * scale, "draw": 0},
+                ],
+            }
+        )
+    sc_path = tmp_path / "dense_sc.json"
+    sc_path.write_text(json.dumps({"results": results}), encoding="utf-8")
+    _yml, bits = compile_recipe_from_sc_measure(sc_path, 3.0, topo, default_head_bits=6)
+    assert bits["model.layers.0.mlp.down_proj"] == 2.0
+    assert bits["model.layers.11.mlp.down_proj"] >= 3.5
+
+    # build_convert_argv promotes auto -> yaqa when hessians_dir is present, respects explicit never.
+    cfg_auto = QuantJobConfig(
+        in_dir=tmp_path / "in",
+        work_dir=tmp_path / "w",
+        out_dir=tmp_path / "o",
+        target_bpw=3.0,
+        hessians_dir=tmp_path / "hess",
+        out_scales="auto",
+    )
+    argv_auto = build_convert_argv(cfg_auto, topo)
+    assert argv_auto[argv_auto.index("--out_scales") + 1] == "yaqa"
+
+    cfg_never = QuantJobConfig(
+        in_dir=tmp_path / "in",
+        work_dir=tmp_path / "w",
+        out_dir=tmp_path / "o",
+        target_bpw=3.0,
+        hessians_dir=tmp_path / "hess",
+        out_scales="never",
+    )
+    argv_never = build_convert_argv(cfg_never, topo)
+    assert argv_never[argv_never.index("--out_scales") + 1] == "never"
+

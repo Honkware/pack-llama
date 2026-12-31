@@ -1027,3 +1027,171 @@ def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, m
     )
     plan = plan_preflight(cfg, d_topo, host, fp_draft)
     assert "use cached" in plan["hout_action"]
+
+
+def test_s2_config_yaml_cli_and_yaqa_blend(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    from types import ModuleType
+
+    from pack_llama.cli import build_parser
+    from pack_llama.cli.commands import _build_quant_cfg, cmd_yaqa, cmd_yaqa_blend
+    from pack_llama.core.config import (
+        BUILT_IN_DEFAULTS,
+        load_run_config,
+        merge_config_and_cli,
+        write_run_config,
+    )
+
+    # 1. S1 defaults preserved & all new S2 toggles default safely.
+    assert BUILT_IN_DEFAULTS["enable_up_down_fold"] is False
+    assert BUILT_IN_DEFAULTS["sinkhorn_fisher"] is False
+    assert BUILT_IN_DEFAULTS["hz_weighted_hin"] is False
+    assert BUILT_IN_DEFAULTS["hz_weight_gamma"] == 0.5
+    assert BUILT_IN_DEFAULTS["hz_hin_beta"] == 0.5
+    assert BUILT_IN_DEFAULTS["eptp_clip_ratio"] == 0.75
+    assert BUILT_IN_DEFAULTS["eptp_patience"] == 8
+    assert BUILT_IN_DEFAULTS["eptp_use_tile_cd"] is False
+    assert BUILT_IN_DEFAULTS["eptp_general_val_guard"] is True
+    assert BUILT_IN_DEFAULTS["fastkron"] is False
+
+    # 2. YAML round-trip of all S2 keys.
+    yml_in = tmp_path / "s2.yaml"
+    yml_in.write_text(
+        "\n".join(
+            [
+                "cal:",
+                "  hz_weighted_hin: true",
+                "  hz_weight_gamma: 0.75",
+                "encode:",
+                "  hz_hin_beta: 0.35",
+                "  fastkron: true",
+                "eptp:",
+                "  enabled: true",
+                "  clip_ratio: 0.6",
+                "  patience: 5",
+                "  use_tile_cd: true",
+                "  general_val_guard: false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_run_config(yml_in)
+    merged = merge_config_and_cli(loaded, {})
+    assert merged["hz_weighted_hin"] is True
+    assert merged["hz_weight_gamma"] == 0.75
+    assert merged["hz_hin_beta"] == 0.35
+    assert merged["fastkron"] is True
+    assert merged["eptp_clip_ratio"] == 0.6
+    assert merged["eptp_patience"] == 5
+    assert merged["eptp_use_tile_cd"] is True
+    assert merged["eptp_general_val_guard"] is False
+
+    written = write_run_config(tmp_path / "rt", merged)
+    reloaded = load_run_config(written)
+    assert reloaded["hz_weighted_hin"] is True
+    assert reloaded["hz_weight_gamma"] == 0.75
+    assert reloaded["hz_hin_beta"] == 0.35
+    assert reloaded["fastkron"] is True
+    assert reloaded["eptp_clip_ratio"] == 0.6
+    assert reloaded["eptp_patience"] == 5
+    assert reloaded["eptp_use_tile_cd"] is True
+    assert reloaded["eptp_general_val_guard"] is False
+
+    # 3. CLI parsing for quant S2 flags.
+    parser = build_parser()
+    ns_q = parser.parse_args(
+        [
+            "quant",
+            "-i",
+            str(tmp_path / "m"),
+            "-w",
+            str(tmp_path / "w"),
+            "-o",
+            str(tmp_path / "o"),
+            "-b",
+            "3.0",
+            "--hz-weighted-hin",
+            "--hz-weight-gamma",
+            "0.8",
+            "--hz-hin-beta",
+            "0.4",
+            "--eptp",
+            "--eptp-clip-ratio",
+            "0.65",
+            "--eptp-patience",
+            "4",
+            "--eptp-use-tile-cd",
+            "--no-eptp-general-val-guard",
+            "--fastkron",
+        ]
+    )
+    cfg = _build_quant_cfg(ns_q)
+    assert cfg.hz_weighted_hin is True
+    assert cfg.hz_weight_gamma == 0.8
+    assert cfg.hz_hin_beta == 0.4
+    assert cfg.enable_eptp is True
+    assert cfg.eptp_clip_ratio == 0.65
+    assert cfg.eptp_patience == 4
+    assert cfg.eptp_use_tile_cd is True
+    assert cfg.eptp_general_val_guard is False
+    assert cfg.enable_fastkron is True
+    assert cfg.enable_up_down_fold is False
+    assert cfg.enable_sinkhorn_fisher is False
+
+    # 4. cmd_yaqa forwards --hz-weighted-hin and --hz-weight-gamma.
+    seen_yaqa: dict[str, object] = {}
+    fake_collector = ModuleType("pack_llama.yaqa.collector")
+    fake_collector.run_fast_yaqa_hessians = lambda *a, **kw: seen_yaqa.update(kw) or {"ok": True}
+    monkeypatch.setitem(sys.modules, "pack_llama.yaqa.collector", fake_collector)
+    ns_y = parser.parse_args(
+        [
+            "yaqa",
+            "-i",
+            str(tmp_path / "m"),
+            "-cd",
+            str(tmp_path / "cal.safetensors"),
+            "-o",
+            str(tmp_path / "y"),
+            "--hz-weighted-hin",
+            "--hz-weight-gamma",
+            "0.65",
+        ]
+    )
+    assert cmd_yaqa(ns_y) == 0
+    assert seen_yaqa["hz_weighted_hin"] is True
+    assert seen_yaqa["hz_weight_gamma"] == 0.65
+
+    # 5. yaqa-blend subcommand parses repeatable --source PATH:ALPHA and calls blend lazily.
+    seen_blend: dict[str, object] = {}
+    fake_blend = ModuleType("pack_llama.yaqa.blend")
+
+    def _fake_blend(sources, out_dir, *, trace_normalize=True):
+        seen_blend["sources"] = sources
+        seen_blend["out_dir"] = out_dir
+        seen_blend["trace_normalize"] = trace_normalize
+        return {"ok": True, "n_sources": len(sources)}
+
+    fake_blend.blend_yaqa_hessian_dirs = _fake_blend
+    monkeypatch.setitem(sys.modules, "pack_llama.yaqa.blend", fake_blend)
+    ns_b = parser.parse_args(
+        [
+            "yaqa-blend",
+            "--source",
+            f"{tmp_path / 'a'}:0.7",
+            "--source",
+            f"{tmp_path / 'b'}:0.3",
+            "--out-dir",
+            str(tmp_path / "blended"),
+            "--no-trace-normalize",
+        ]
+    )
+    assert cmd_yaqa_blend(ns_b) == 0
+    assert seen_blend["sources"] == [(tmp_path / "a", 0.7), (tmp_path / "b", 0.3)]
+    assert seen_blend["out_dir"] == tmp_path / "blended"
+    assert seen_blend["trace_normalize"] is False
+
+    ns_bad = parser.parse_args(["yaqa-blend", "--source", "no_alpha_sep", "-o", str(tmp_path / "x")])
+    with pytest.raises(ValueError, match="PATH:ALPHA"):
+        cmd_yaqa_blend(ns_bad)
+

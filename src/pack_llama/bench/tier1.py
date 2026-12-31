@@ -21,6 +21,7 @@ from .runners import (
     lazy_load_exl3_backend,
     load_cal_rows,
     load_selfgen_trace,
+    verify_selfgen_trace_sha256,
 )
 from .stats import block_bootstrap_ci, compute_think_health
 from .verify_gates import (
@@ -145,27 +146,44 @@ def render_standard_bench_markdown(report: dict[str, Any]) -> str:
         meta_parts.append(f"target_bpw: `{report['target_bpw']:.2f}`")
     if report.get("kv_modes"):
         meta_parts.append(f"kv_modes: `{','.join(report['kv_modes'])}`")
+    if report.get("selfgen_trace_sha256"):
+        meta_parts.append(f"selfgen_sha256: `{str(report['selfgen_trace_sha256'])[:16]}`")
     lines.append(" | ".join(meta_parts))
     lines.append("")
 
     lines.append("## Standard Trio (Wiki2, OWT, Self-Gen)")
     lines.append("")
-    lines.append("| Suite | Status | Mean KLD | Median KLD | PPL (FP / Q) | Top-1 Agree |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
+    lines.append(
+        "| Suite | Status | Mean KLD | Median KLD | p99 KLD | High-Margin Flip | PPL (FP / Q) | Top-1 Agree |"
+    )
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     suites_map = report.get("suites", {})
-    suite_labels = {"wiki2": "Wiki2", "owt": "OWT", "selfgen": "Self-Gen"}
+    suite_labels = {
+        "wiki2": "Wiki2",
+        "owt": "OWT",
+        "selfgen": "Self-Gen",
+        "long_8k": "Long-8K [2048:8192]",
+    }
     for key, data in suites_map.items():
         label = suite_labels.get(key, key)
         status = str(data.get("status", "unknown"))
         m = data.get("metrics") or {}
         if status != "ok" or not m:
-            lines.append(f"| {label} | {status} | - | - | - | - |")
+            lines.append(f"| {label} | {status} | - | - | - | - | - | - |")
             continue
         k_mean = f"{m['kld_mean']:.5f}"
         k_med = f"{m['kld_median']:.5f}"
+        k_p99 = f"{m['kld_p99']:.5f}" if "kld_p99" in m else "-"
+        hm_flip = (
+            f"{100.0 * m['high_margin_flip_rate']:.2f}%"
+            if "high_margin_flip_rate" in m
+            else "-"
+        )
         ppl_str = f"{m['ppl_fp']:.3f} / {m['ppl_q']:.3f}" if "ppl_fp" in m and "ppl_q" in m else "-"
         top1_str = f"{100.0 * m['top1_agree']:.2f}%"
-        lines.append(f"| {label} | {status} | {k_mean} | {k_med} | {ppl_str} | {top1_str} |")
+        lines.append(
+            f"| {label} | {status} | {k_mean} | {k_med} | {k_p99} | {hm_flip} | {ppl_str} | {top1_str} |"
+        )
     lines.append("")
 
     parity = report.get("baseline_parity")
@@ -243,6 +261,8 @@ def run_standard_bench(
     profile: str = "main",
     suites: Sequence[str] = STANDARD_SUITES,
     selfgen_trace: Path | str | None = None,
+    selfgen_trace_sha256: str | None = None,
+    selfgen_pin_path: Path | str | None = None,
     kv_modes: Sequence[str] = DEFAULT_KV_MODES,
     manifest_path: Path | str | None = None,
     manifest_repo: str | None = None,
@@ -295,8 +315,14 @@ def run_standard_bench(
 
     trace_rows: list[dict[str, Any]] | None = None
     if selfgen_trace is not None:
+        trace_sha = verify_selfgen_trace_sha256(
+            selfgen_trace,
+            expected_sha256=selfgen_trace_sha256,
+            pin_file=selfgen_pin_path,
+        )
         trace_rows = load_selfgen_trace(selfgen_trace)
         report["selfgen_trace_count"] = len(trace_rows)
+        report["selfgen_trace_sha256"] = trace_sha
 
     if baseline_dir is not None and model_bpw is not None and baseline_bpw is not None:
         report["baseline_parity"] = check_baseline_bpw_parity(
@@ -324,6 +350,7 @@ def run_standard_bench(
                 batch["logits_q"],
                 target_ids=batch.get("target_ids"),
                 baseline_logits=batch.get("baseline_logits"),
+                eval_slice=batch.get("eval_slice"),
                 block_size=batch.get("block_size"),
                 n_boot=n_boot,
                 seed=seed + idx * 1000,
@@ -346,14 +373,17 @@ def run_standard_bench(
                 )
             report["suites"][suite_name] = res
         elif evaluator is not None:
-            report["suites"][suite_name] = evaluator(
-                suite_name=suite_name,
-                model_dir=str(model_dir),
-                ref_dir=str(ref_dir),
-                baseline_dir=str(baseline_dir) if baseline_dir is not None else None,
-                kv_modes=eff_kv_modes,
-                selfgen_trace=trace_rows,
-            )
+            from ..core.pool import reference_precision
+
+            with reference_precision():
+                report["suites"][suite_name] = evaluator(
+                    suite_name=suite_name,
+                    model_dir=str(model_dir),
+                    ref_dir=str(ref_dir),
+                    baseline_dir=str(baseline_dir) if baseline_dir is not None else None,
+                    kv_modes=eff_kv_modes,
+                    selfgen_trace=trace_rows,
+                )
         else:
             if not backend_checked:
                 exl3_backend = lazy_load_exl3_backend()

@@ -2,14 +2,62 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 
 from ..core.sym_ops import _HAS_TRITON, _pack_sym_kernel, triton
+
+SyrkStreamingFn = Callable[[torch.Tensor, torch.Tensor, int, int], bool | None]
+_EXTERNAL_BF16_SYRK_FN: SyrkStreamingFn | None = None
+_EXT_SYRK_PROBED: bool = False
+
+
+def register_bf16_syrk_kernel(fn: SyrkStreamingFn | None) -> None:
+    """Register (or clear with None) an external BF16->FP32 on-GPU streaming SYRK kernel."""
+    global _EXTERNAL_BF16_SYRK_FN, _EXT_SYRK_PROBED
+    _EXTERNAL_BF16_SYRK_FN = fn
+    _EXT_SYRK_PROBED = True
+
+
+def get_bf16_syrk_kernel() -> SyrkStreamingFn | None:
+    """Return registered or auto-discovered compiled BF16->FP32 streaming SYRK helper, if available."""
+    global _EXTERNAL_BF16_SYRK_FN, _EXT_SYRK_PROBED
+    if _EXTERNAL_BF16_SYRK_FN is not None or _EXT_SYRK_PROBED:
+        return _EXTERNAL_BF16_SYRK_FN
+    _EXT_SYRK_PROBED = True
+    try:
+        fast_ops = importlib.import_module("pack_llama.ldlq.fast_ops")
+        fast_syrk = getattr(fast_ops, "syrk_upper_bf16_f32_add_", None)
+        if callable(fast_syrk):
+
+            def _wrapped_fast_syrk(
+                d: torch.Tensor, mat: torch.Tensor, block_cols: int, _token_chunk: int
+            ) -> bool:
+                if not d.is_cuda:
+                    return False
+                fast_syrk(d, mat, block_cols=int(block_cols))
+                return True
+
+            _EXTERNAL_BF16_SYRK_FN = _wrapped_fast_syrk
+            return _EXTERNAL_BF16_SYRK_FN
+    except ImportError:
+        pass
+    for mod_name in ("pack_llama_kernels", "exllamav3_ext"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        fn = getattr(mod, "syrk_upper_bf16_f32_add_", None)
+        if callable(fn):
+            _EXTERNAL_BF16_SYRK_FN = fn
+            return _EXTERNAL_BF16_SYRK_FN
+    return None
 
 
 def pack_sym_gpu(mat: torch.Tensor) -> torch.Tensor:
@@ -114,12 +162,21 @@ def _syrk_upper_bf16_to_f32_add_(
 ) -> None:
     """Accumulate upper-triangular `d.T @ d` into FP32 `mat` without full-tensor FP32 expansion.
 
-    Preserves exact BF16->FP32 promotion semantics (zero FP16 subnormal underflow) while
-    bounding scratch memory to `token_chunk * N * 4` bytes on CUDA.
+    Dispatches to a registered compiled BF16->FP32 streaming SYRK helper when available,
+    otherwise falls back to chunked PyTorch cuBLAS TF32/FP32 SYRK.
     """
     n_tok, n_cols = int(d.shape[0]), int(d.shape[1])
     if n_tok == 0 or n_cols == 0:
         return
+    if d.dtype == torch.bfloat16:
+        ext_fn = get_bf16_syrk_kernel()
+        if ext_fn is not None:
+            try:
+                handled = ext_fn(d, mat, int(block_cols), int(token_chunk))
+                if handled is None or bool(handled):
+                    return
+            except (RuntimeError, NotImplementedError):
+                pass
     if not d.is_cuda:
         d_f32 = d.float() if d.dtype != torch.float32 else d
         mat.addmm_(d_f32.T, d_f32)

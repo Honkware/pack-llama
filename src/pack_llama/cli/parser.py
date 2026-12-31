@@ -15,6 +15,7 @@ from .commands import (
     cmd_polish,
     cmd_quant,
     cmd_yaqa,
+    cmd_yaqa_blend,
 )
 
 SUBCOMMANDS: tuple[str, ...] = (
@@ -256,6 +257,58 @@ def _add_shared_quant_args(parser: argparse.ArgumentParser, *, bits_help: str) -
         "--eptp", dest="enable_eptp", action="store_true", help="Enable EPTP refinement"
     )
     parser.add_argument(
+        "--eptp-clip-ratio",
+        dest="eptp_clip_ratio",
+        type=float,
+        default=None,
+        help="Adaptive trust-region clip ratio for EPTP",
+    )
+    parser.add_argument(
+        "--eptp-patience",
+        dest="eptp_patience",
+        type=int,
+        default=None,
+        help="Consecutive EPTP rejections before early stop",
+    )
+    parser.add_argument(
+        "--eptp-use-tile-cd",
+        dest="eptp_use_tile_cd",
+        action="store_true",
+        help="Enable post-repack tile_cd_requant under EPTP",
+    )
+    parser.add_argument(
+        "--no-eptp-general-val-guard",
+        dest="no_eptp_general_val_guard",
+        action="store_true",
+        help="Disable dual-domain general_val guard in EPTP",
+    )
+    parser.add_argument(
+        "--hz-weighted-hin",
+        dest="hz_weighted_hin",
+        action="store_true",
+        help="Enable HZ-PTQ token-gradient-weighted H_in",
+    )
+    parser.add_argument(
+        "--hz-weight-gamma",
+        dest="hz_weight_gamma",
+        type=float,
+        default=None,
+        help="Exponent gamma for HZ-PTQ token gradient weighting",
+    )
+    parser.add_argument(
+        "--hz-hin-beta",
+        dest="hz_hin_beta",
+        type=float,
+        default=None,
+        help="Blend weight beta for trace-matched H_in_hz",
+    )
+    parser.add_argument(
+        "--fastkron",
+        dest="enable_fastkron",
+        action="store_true",
+        help="Enable FastKron cubic two-sided Kronecker LDLQ",
+    )
+    parser.add_argument(
         "--no-swap", dest="no_swap", action="store_true", help="Disable Hessian CPU swap"
     )
     parser.add_argument("--resume", action="store_true", help="Resume from existing checkpoint")
@@ -382,7 +435,71 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force layer-by-layer streaming",
     )
+    yqa.add_argument(
+        "--harvest-dead-neurons",
+        dest="harvest_dead_neurons",
+        action="store_true",
+        help="Track and export dead-neuron masks for sparse-gated MLPs",
+    )
+    yqa.add_argument(
+        "--no-lm-head-diag",
+        dest="no_lm_head_diag",
+        action="store_true",
+        help="Disable exact O(T*V) lm_head diagonal H_out collection",
+    )
+    yqa.add_argument(
+        "--ledoit-wolf-shrink",
+        dest="ledoit_wolf_shrink",
+        action="store_true",
+        help="Apply OAS/Ledoit-Wolf shrinkage to collected H_out Hessians",
+    )
+    yqa.add_argument(
+        "--samples",
+        dest="samples",
+        type=int,
+        default=1,
+        help="Number of Monte Carlo Fisher draws per row",
+    )
+    yqa.add_argument(
+        "--hz-weighted-hin",
+        dest="hz_weighted_hin",
+        action="store_true",
+        help="Enable HZ-PTQ token-gradient-weighted H_in accumulation",
+    )
+    yqa.add_argument(
+        "--hz-weight-gamma",
+        dest="hz_weight_gamma",
+        type=float,
+        default=0.5,
+        help="Exponent gamma for HZ-PTQ token gradient weighting",
+    )
     yqa.set_defaults(fn=cmd_yaqa)
+
+    ybl = sub.add_parser(
+        "yaqa-blend",
+        help="Blend multiple domain YAQA Hessian directories with convex weights",
+    )
+    ybl.add_argument(
+        "--source",
+        dest="sources",
+        action="append",
+        required=True,
+        help="Repeatable PATH:ALPHA source spec (e.g. --source dir_a:0.7 --source dir_b:0.3)",
+    )
+    ybl.add_argument(
+        "-o",
+        "--out-dir",
+        dest="out_dir",
+        required=True,
+        help="Output blended Hessian directory",
+    )
+    ybl.add_argument(
+        "--no-trace-normalize",
+        dest="no_trace_normalize",
+        action="store_true",
+        help="Disable per-shard trace normalization before convex blending",
+    )
+    ybl.set_defaults(fn=cmd_yaqa_blend)
 
     qnt = sub.add_parser("quant", help="Quantize a single EXL3 checkpoint via stock exllamav3")
     _add_shared_quant_args(qnt, bits_help="Target bitrate in bpw (e.g. 3.5)")

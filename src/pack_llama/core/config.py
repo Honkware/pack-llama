@@ -71,7 +71,20 @@ ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
 )
 
 ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "cal": frozenset({"rows", "cols", "data", "polish_val_data", "stock_cal", "feed_cold_experts"}),
+    "cal": frozenset(
+        {
+            "rows",
+            "cols",
+            "data",
+            "polish_val_data",
+            "stock_cal",
+            "feed_cold_experts",
+            "harvest_dead_neurons",
+            "collect_lm_head_diag",
+            "hz_weighted_hin",
+            "hz_weight_gamma",
+        }
+    ),
     "alloc": frozenset(
         {
             "recipe",
@@ -104,6 +117,8 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "enable_up_down_fold",
             "enable_ssm_norm_fold",
             "enable_rms_norm_fold",
+            "hz_hin_beta",
+            "fastkron",
         }
     ),
     "polish": frozenset(
@@ -121,7 +136,16 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "max_general_regress",
         }
     ),
-    "eptp": frozenset({"enabled", "max_tensors"}),
+    "eptp": frozenset(
+        {
+            "enabled",
+            "max_tensors",
+            "clip_ratio",
+            "patience",
+            "use_tile_cd",
+            "general_val_guard",
+        }
+    ),
     "runtime": frozenset({"no_swap", "resume", "checkpoint_interval"}),
 }
 
@@ -146,6 +170,10 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "polish_val_data": None,
     "stock_cal": False,
     "feed_cold_experts": True,
+    "harvest_dead_neurons": False,
+    "collect_lm_head_diag": True,
+    "hz_weighted_hin": False,
+    "hz_weight_gamma": 0.5,
     "recipe": None,
     "hessians_dir": None,
     "one_sided_hout": False,
@@ -158,7 +186,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "hout_rho_max": 0.95,
     "hout_diag_cap": 16.0,
     "salience_suh": False,
-    "sinkhorn_fisher": True,
+    "sinkhorn_fisher": False,
     "slab_out_scales": True,
     "kron_refit": True,
     "kron_refit_rounds": 2,
@@ -169,9 +197,11 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "fp16_gauge_balance": True,
     "moe_affinity_eps": 0.01,
     "sigma_reg_out_floor": 0.05,
-    "enable_up_down_fold": True,
+    "enable_up_down_fold": False,
     "enable_ssm_norm_fold": True,
     "enable_rms_norm_fold": False,
+    "hz_hin_beta": 0.5,
+    "fastkron": False,
     "polish_mode": "auto",
     "polish_norms": True,
     "polish_ulp_snap": True,
@@ -185,6 +215,10 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "polish_max_general_regress": None,
     "eptp_enabled": False,
     "eptp_max_tensors": 48,
+    "eptp_clip_ratio": 0.75,
+    "eptp_patience": 8,
+    "eptp_use_tile_cd": False,
+    "eptp_general_val_guard": True,
     "no_swap": False,
     "checkpoint_interval": None,
     "resume": False,
@@ -198,6 +232,10 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("cal", "polish_val_data"): "polish_val_data",
     ("cal", "stock_cal"): "stock_cal",
     ("cal", "feed_cold_experts"): "feed_cold_experts",
+    ("cal", "harvest_dead_neurons"): "harvest_dead_neurons",
+    ("cal", "collect_lm_head_diag"): "collect_lm_head_diag",
+    ("cal", "hz_weighted_hin"): "hz_weighted_hin",
+    ("cal", "hz_weight_gamma"): "hz_weight_gamma",
     ("alloc", "recipe"): "recipe",
     ("alloc", "hessians_dir"): "hessians_dir",
     ("alloc", "one_sided_hout"): "one_sided_hout",
@@ -224,6 +262,8 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("encode", "enable_up_down_fold"): "enable_up_down_fold",
     ("encode", "enable_ssm_norm_fold"): "enable_ssm_norm_fold",
     ("encode", "enable_rms_norm_fold"): "enable_rms_norm_fold",
+    ("encode", "hz_hin_beta"): "hz_hin_beta",
+    ("encode", "fastkron"): "fastkron",
     ("polish", "mode"): "polish_mode",
     ("polish", "norms"): "polish_norms",
     ("polish", "ulp_snap"): "polish_ulp_snap",
@@ -237,6 +277,10 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("polish", "max_general_regress"): "polish_max_general_regress",
     ("eptp", "enabled"): "eptp_enabled",
     ("eptp", "max_tensors"): "eptp_max_tensors",
+    ("eptp", "clip_ratio"): "eptp_clip_ratio",
+    ("eptp", "patience"): "eptp_patience",
+    ("eptp", "use_tile_cd"): "eptp_use_tile_cd",
+    ("eptp", "general_val_guard"): "eptp_general_val_guard",
     ("runtime", "no_swap"): "no_swap",
     ("runtime", "checkpoint_interval"): "checkpoint_interval",
     ("runtime", "resume"): "resume",
@@ -393,6 +437,10 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "data": str(resolved["cal_data"]) if resolved.get("cal_data") is not None else None,
             "stock_cal": bool(resolved.get("stock_cal", False)),
             "feed_cold_experts": bool(resolved.get("feed_cold_experts", True)),
+            "harvest_dead_neurons": bool(resolved.get("harvest_dead_neurons", False)),
+            "collect_lm_head_diag": bool(resolved.get("collect_lm_head_diag", True)),
+            "hz_weighted_hin": bool(resolved.get("hz_weighted_hin", False)),
+            "hz_weight_gamma": float(resolved.get("hz_weight_gamma", 0.5)),
         },
         "alloc": {
             "recipe": str(resolved["recipe"]) if resolved.get("recipe") is not None else None,
@@ -415,7 +463,7 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
         },
         "encode": {
             "salience_suh": bool(resolved.get("salience_suh", False)),
-            "sinkhorn_fisher": bool(resolved.get("sinkhorn_fisher", True)),
+            "sinkhorn_fisher": bool(resolved.get("sinkhorn_fisher", False)),
             "slab_out_scales": bool(resolved.get("slab_out_scales", True)),
             "kron_refit": bool(resolved.get("kron_refit", True)),
             "kron_refit_rounds": int(resolved.get("kron_refit_rounds", 2)),
@@ -426,9 +474,11 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "fp16_gauge_balance": bool(resolved.get("fp16_gauge_balance", True)),
             "moe_affinity_eps": float(resolved.get("moe_affinity_eps", 0.01)),
             "sigma_reg_out_floor": float(resolved.get("sigma_reg_out_floor", 0.05)),
-            "enable_up_down_fold": bool(resolved.get("enable_up_down_fold", True)),
+            "enable_up_down_fold": bool(resolved.get("enable_up_down_fold", False)),
             "enable_ssm_norm_fold": bool(resolved.get("enable_ssm_norm_fold", True)),
             "enable_rms_norm_fold": bool(resolved.get("enable_rms_norm_fold", False)),
+            "hz_hin_beta": float(resolved.get("hz_hin_beta", 0.5)),
+            "fastkron": bool(resolved.get("fastkron", False)),
         },
         "polish": {
             "mode": str(resolved.get("polish_mode", "auto")),
@@ -462,6 +512,10 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
         "eptp": {
             "enabled": bool(resolved.get("eptp_enabled", False)),
             "max_tensors": int(resolved.get("eptp_max_tensors", 48)),
+            "clip_ratio": float(resolved.get("eptp_clip_ratio", 0.75)),
+            "patience": int(resolved.get("eptp_patience", 8)),
+            "use_tile_cd": bool(resolved.get("eptp_use_tile_cd", False)),
+            "general_val_guard": bool(resolved.get("eptp_general_val_guard", True)),
         },
         "runtime": {
             "no_swap": bool(resolved.get("no_swap", False)),

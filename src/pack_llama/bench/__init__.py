@@ -11,6 +11,9 @@ from .manifest import (
 )
 from .runners import (
     DEFAULT_KV_MODES,
+    EXTENDED_SUITES,
+    LONG_8K_SLICE,
+    LONG_8K_SUITE,
     STANDARD_SUITES,
     check_baseline_bpw_parity,
     evaluate_kv_modes_from_logits,
@@ -19,6 +22,8 @@ from .runners import (
     lazy_load_exl3_backend,
     load_cal_rows,
     load_selfgen_trace,
+    slice_suite_window,
+    verify_selfgen_trace_sha256,
 )
 from .stats import (
     block_bootstrap_ci,
@@ -31,6 +36,9 @@ from .tier1 import render_standard_bench_markdown, run_standard_bench
 __all__ = [
     "DEFAULT_KV_MODES",
     "DEFAULT_MANIFEST_REPO",
+    "EXTENDED_SUITES",
+    "LONG_8K_SLICE",
+    "LONG_8K_SUITE",
     "STANDARD_SUITES",
     "block_bootstrap_ci",
     "check_baseline_bpw_parity",
@@ -47,6 +55,8 @@ __all__ = [
     "paired_mcnemar_test",
     "render_standard_bench_markdown",
     "run_standard_bench",
+    "slice_suite_window",
     "summarize_logit_metrics",
     "verify_eval_disjoint_from_cal",
+    "verify_selfgen_trace_sha256",
 ]

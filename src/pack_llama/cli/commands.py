@@ -98,7 +98,17 @@ def _build_quant_cfg(
         "sign_search_trials": args.sign_search_trials,
         "kron_refit_rounds": args.kron_refit_rounds,
         "auto_hout": True if args.adjoint_alloc else None,
+        "hz_weighted_hin": True if getattr(args, "hz_weighted_hin", False) else None,
+        "hz_weight_gamma": getattr(args, "hz_weight_gamma", None),
+        "hz_hin_beta": getattr(args, "hz_hin_beta", None),
+        "fastkron": True if getattr(args, "enable_fastkron", False) else None,
         "eptp_enabled": True if args.enable_eptp else None,
+        "eptp_clip_ratio": getattr(args, "eptp_clip_ratio", None),
+        "eptp_patience": getattr(args, "eptp_patience", None),
+        "eptp_use_tile_cd": True if getattr(args, "eptp_use_tile_cd", False) else None,
+        "eptp_general_val_guard": (
+            False if getattr(args, "no_eptp_general_val_guard", False) else None
+        ),
         "no_swap": True if args.no_swap else None,
         "resume": True if args.resume else None,
         "checkpoint_interval": int(raw_ckpt_interval) if raw_ckpt_interval is not None else None,
@@ -177,12 +187,22 @@ def _build_quant_cfg(
         enable_cholesky_cache=bool(resolved["cholesky_cache"]),
         enable_eptp=bool(resolved["eptp_enabled"]),
         eptp_max_tensors=int(resolved["eptp_max_tensors"]),
+        eptp_clip_ratio=float(resolved["eptp_clip_ratio"]),
+        eptp_patience=int(resolved["eptp_patience"]),
+        eptp_use_tile_cd=bool(resolved["eptp_use_tile_cd"]),
+        eptp_general_val_guard=bool(resolved["eptp_general_val_guard"]),
         polish_norms=bool(resolved["polish_norms"]),
         polish_huber_delta=float(resolved["polish_huber_delta"]),
         polish_conf_gamma=float(resolved["polish_conf_gamma"]),
         polish_ulp_snap=bool(resolved["polish_ulp_snap"]),
         auto_polish_mix=bool(resolved["auto_polish_mix"]),
         feed_cold_experts=bool(resolved["feed_cold_experts"]),
+        harvest_dead_neurons=bool(resolved["harvest_dead_neurons"]),
+        collect_lm_head_diag=bool(resolved["collect_lm_head_diag"]),
+        hz_weighted_hin=bool(resolved["hz_weighted_hin"]),
+        hz_weight_gamma=float(resolved["hz_weight_gamma"]),
+        hz_hin_beta=float(resolved["hz_hin_beta"]),
+        enable_fastkron=bool(resolved["fastkron"]),
         polish_onpolicy_frac=resolved_frac,
         disable_onq=bool(resolved["disable_onq"]),
         polish_train_data=(
@@ -354,6 +374,21 @@ def cmd_yaqa(args: argparse.Namespace) -> int:
 
     if not args.model_dir or not args.cal_data:
         raise ValueError("yaqa --mode collect requires -i/--model-dir and -cd/--cal-data")
+    yaqa_extra: dict[str, Any] = {}
+    if int(getattr(args, "samples", 1)) != 1:
+        yaqa_extra["samples"] = int(args.samples)
+    if bool(getattr(args, "no_lm_head_diag", False)):
+        yaqa_extra["collect_lm_head_diag"] = False
+    if bool(getattr(args, "ledoit_wolf_shrink", False)):
+        yaqa_extra["ledoit_wolf_shrink"] = True
+    if bool(getattr(args, "harvest_dead_neurons", False)):
+        yaqa_extra["harvest_dead_neurons"] = True
+    if bool(getattr(args, "hz_weighted_hin", False)):
+        yaqa_extra["hz_weighted_hin"] = True
+    if getattr(args, "hz_weight_gamma", None) is not None and (
+        bool(getattr(args, "hz_weighted_hin", False)) or float(args.hz_weight_gamma) != 0.5
+    ):
+        yaqa_extra["hz_weight_gamma"] = float(args.hz_weight_gamma)
     res = run_fast_yaqa_hessians(
         args.model_dir,
         args.cal_data,
@@ -362,32 +397,88 @@ def cmd_yaqa(args: argparse.Namespace) -> int:
         rows=int(args.rows),
         cols=int(args.max_seq_len),
         feed_cold_experts=not bool(args.no_feed_cold_experts),
+        **yaqa_extra,
+    )
+    _print_json(res)
+    return 0
+
+
+def _parse_yaqa_blend_sources(raw_sources: list[str]) -> list[tuple[Path, float]]:
+    parsed: list[tuple[Path, float]] = []
+    for item in raw_sources:
+        if ":" not in item:
+            raise ValueError(f"Invalid --source {item!r}; expected PATH:ALPHA (e.g. dir_a:0.7)")
+        raw_path, raw_alpha = item.rsplit(":", 1)
+        if not raw_path.strip():
+            raise ValueError(f"Invalid --source {item!r}; path must be non-empty")
+        try:
+            alpha = float(raw_alpha)
+        except ValueError as exc:
+            raise ValueError(f"Invalid alpha in --source {item!r}: {raw_alpha!r}") from exc
+        parsed.append((Path(raw_path), alpha))
+    if not parsed:
+        raise ValueError("yaqa-blend requires at least one --source PATH:ALPHA")
+    return parsed
+
+
+def cmd_yaqa_blend(args: argparse.Namespace) -> int:
+    from ..yaqa.blend import blend_yaqa_hessian_dirs
+
+    sources = _parse_yaqa_blend_sources(list(args.sources or []))
+    res = blend_yaqa_hessian_dirs(
+        sources,
+        Path(args.out_dir),
+        trace_normalize=not bool(getattr(args, "no_trace_normalize", False)),
     )
     _print_json(res)
     return 0
 
 
 def cmd_quant(args: argparse.Namespace) -> int:
+    import os
+
     from ..runner.orchestrator import run_quant_job
 
     cfg = _build_quant_cfg(args)
-    res = run_quant_job(cfg)
+    prev_fk = os.environ.get("PACK_LLAMA_FASTKRON")
+    if cfg.enable_fastkron:
+        os.environ["PACK_LLAMA_FASTKRON"] = "1"
+    try:
+        res = run_quant_job(cfg)
+    finally:
+        if cfg.enable_fastkron:
+            if prev_fk is None:
+                os.environ.pop("PACK_LLAMA_FASTKRON", None)
+            else:
+                os.environ["PACK_LLAMA_FASTKRON"] = prev_fk
     _print_json(res)
     return 0
 
 
 def cmd_ladder(args: argparse.Namespace) -> int:
+    import os
+
     from ..runner.ladder import run_ladder_job
 
     if not args.bits:
         raise ValueError("ladder requires -b/--bits (e.g. 2.5,3.0,3.5,4.0)")
     cfg = _build_quant_cfg(args, bits_override=float(str(args.bits).split(",")[0]))
-    res = run_ladder_job(
-        cfg,
-        args.bits,
-        sc_recipe=bool(args.sc_recipe),
-        sc_dir=args.sc_dir,
-    )
+    prev_fk = os.environ.get("PACK_LLAMA_FASTKRON")
+    if cfg.enable_fastkron:
+        os.environ["PACK_LLAMA_FASTKRON"] = "1"
+    try:
+        res = run_ladder_job(
+            cfg,
+            args.bits,
+            sc_recipe=bool(args.sc_recipe),
+            sc_dir=args.sc_dir,
+        )
+    finally:
+        if cfg.enable_fastkron:
+            if prev_fk is None:
+                os.environ.pop("PACK_LLAMA_FASTKRON", None)
+            else:
+                os.environ["PACK_LLAMA_FASTKRON"] = prev_fk
     _print_json(res)
     return 0
 
@@ -556,4 +647,5 @@ __all__ = [
     "cmd_polish",
     "cmd_quant",
     "cmd_yaqa",
+    "cmd_yaqa_blend",
 ]

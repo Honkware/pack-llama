@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -521,3 +523,40 @@ class ShmLayerRing:
                 path.unlink()
             return True
         return False
+
+
+@contextmanager
+def reference_precision() -> Iterator[None]:
+    """Disable FP16/BF16 reduced-precision CUDA matmul reductions during eval/accept gates."""
+    try:
+        import torch
+    except Exception:
+        yield
+        return
+    matmul = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
+    if matmul is None:
+        yield
+        return
+    attrs = ("allow_fp16_reduced_precision_reduction", "allow_bf16_reduced_precision_reduction")
+    saved: list[tuple[str, object]] = []
+    for attr in attrs:
+        if not hasattr(matmul, attr):
+            continue
+        try:
+            prev = getattr(matmul, attr)
+            saved.append((attr, prev))
+            new_val: object = (
+                tuple(False if isinstance(x, bool) else x for x in prev)
+                if isinstance(prev, tuple)
+                else False
+            )
+            setattr(matmul, attr, new_val)
+        except (AttributeError, TypeError):
+            continue
+    try:
+        yield
+    finally:
+        for attr, prev in reversed(saved):
+            with suppress(AttributeError, TypeError):
+                setattr(matmul, attr, prev)
+

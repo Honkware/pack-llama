@@ -355,7 +355,6 @@ def test_patches_ptq_math_oracles_and_hooks(tmp_path: Path) -> None:
         clamp_slab_scales,
         install_ptq_hooks,
         partition_gpu_pairs,
-        quantize_with_pre_ldl_order,
         winsorized_quadratic_weights,
     )
 
@@ -381,32 +380,7 @@ def test_patches_ptq_math_oracles_and_hooks(tmp_path: Path) -> None:
     assert torch.allclose(su_b * sv_b, su * sv, atol=1e-6, rtol=1e-6)
     assert abs(float(su_b.mean().item()) - 2.0) < 1e-5
 
-    # quantize_with_pre_ldl_order preserves exact identity roundtrip for 1-sided and 2-sided.
-    torch.manual_seed(19)
-    w = torch.randn(32, 256, dtype=torch.float32)
-    h_in = torch.eye(32) * torch.linspace(1.0, 32.0, 32)
-    h_out = torch.eye(256) * torch.linspace(1.0, 16.0, 256)
-    wq_1, _ = quantize_with_pre_ldl_order(
-        w,
-        h_in,
-        lambda h: h,
-        lambda wp, _lp: (wp * 2.0, torch.zeros((wp.shape[0] // 16, wp.shape[1] // 16))),
-    )
-    assert torch.allclose(wq_1, w * 2.0, atol=1e-6)
-    wq_2, _ = quantize_with_pre_ldl_order(
-        w,
-        h_in,
-        lambda h: h,
-        lambda wp, _lp: (wp, torch.zeros((wp.shape[0] // 16, wp.shape[1] // 16))),
-        h_out_r=h_out,
-        ldlq_2hess_fn=lambda wp, _li, _lo: (
-            wp * 3.0,
-            torch.zeros((wp.shape[0] // 16, wp.shape[1] // 16)),
-        ),
-    )
-    assert torch.allclose(wq_2, w * 3.0, atol=1e-6)
-
-    # install_ptq_hooks exercises salience_suh scaling and 2-sided diagonal ALS refit.
+    # install_ptq_hooks exercises salience_suh scaling and fp16_gauge_balance even over _wrapped_refit_scales.
     seen_su: list[torch.Tensor] = []
 
     def _orig_reg(weight, su, sv, qa, verbose, h_diag, pb, skip_g_scale=False, q_fallback=False):
@@ -416,13 +390,13 @@ def test_patches_ptq_math_oracles_and_hooks(tmp_path: Path) -> None:
     def _orig_prep_hout(h_o, sv, qa, verbose, dev):
         return h_o, qa
 
-    def _orig_refit(weight, weight_q, h, su, sv, *a, **kw):
-        raise AssertionError("2-sided ALS path should intercept refit_scales")
+    def _wrapped_refit_scales(weight, weight_q, h, su, sv, *a, **kw):
+        return weight_q, su * 4.0, sv * 0.25, 1.0, 0.5
 
     qmod = SimpleNamespace(
         regularize=_orig_reg,
         prepare_H_out=_orig_prep_hout,
-        refit_scales=_orig_refit,
+        refit_scales=_wrapped_refit_scales,
     )
     linmod = SimpleNamespace(Linear=SimpleNamespace(capture_H=lambda *a, **kw: None))
     w_big = torch.randn(128, 64, dtype=torch.float32)
@@ -441,12 +415,15 @@ def test_patches_ptq_math_oracles_and_hooks(tmp_path: Path) -> None:
         wq_r, su_r, sv_r, e_b, e_a = qmod.refit_scales(w_big, w_big * 0.9, torch.eye(128), su0, sv0)
     assert stats["salience_suh_calls"] == 1
     assert stats["prepare_hout_damped_calls"] == 1
-    assert stats["two_sided_refit_calls"] == 1
+    assert stats["fp16_gauge_balance_calls"] == 1
+    assert "hot_first_calls" not in stats
+    assert "two_sided_refit_calls" not in stats
     assert not torch.allclose(seen_su[0], su0)
     assert e_a <= e_b + 1e-9
+    assert abs(float(su_r.pow(2).mean().sqrt()) - float(sv_r.pow(2).mean().sqrt())) < 1e-4
     assert wq_r.shape == w_big.shape and su_r.shape == su0.shape and sv_r.shape == sv0.shape
     assert qmod.regularize is _orig_reg
-    assert qmod.refit_scales is _orig_refit
+    assert qmod.refit_scales is _wrapped_refit_scales
 
     # cli/commands recipe fallback and bounds validation.
     from pack_llama.cli.commands import _build_quant_cfg, _resolve_recipe_target_bpw

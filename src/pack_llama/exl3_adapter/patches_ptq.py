@@ -13,7 +13,6 @@ import torch
 
 from ..core.specs import parse_device_indices
 from ..encode import _TLS as _ENCODE_TLS
-from ..encode.kron import compute_block16_hot_first_order, refit_scales_2hess_als
 from ..encode.scales import compute_salience_suh
 from ..ldlq.hessian import moe_eb_shared_hessian_fast, shrink_lw_qis
 from .contract_check import env_disabled, require_symbols
@@ -84,77 +83,6 @@ def winsorized_quadratic_weights(rw: torch.Tensor, winsor_q: float = 0.99) -> to
     return (rw32 * rw32).to(rw.dtype)
 
 
-def _hot_first_order(
-    h_mat: torch.Tensor, *, slab_size: int = 128, block_size: int = 16
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Block-hot-first ordering based on Hessian diagonal energy."""
-    if block_size == 16:
-        return compute_block16_hot_first_order(h_mat)
-    n = h_mat.shape[0]
-    if n < block_size or n % block_size != 0:
-        ident = torch.arange(n, device=h_mat.device, dtype=torch.long)
-        return ident, ident
-    del slab_size
-    n_blocks = n // block_size
-    diag = torch.diagonal(h_mat.detach().to(torch.float64)).clamp(min=0.0)
-    energy = diag.view(n_blocks, block_size).mean(dim=1)
-    order_blocks = torch.argsort(energy, descending=True, stable=True)
-    offsets = torch.arange(block_size, device=h_mat.device, dtype=torch.long)
-    perm = (order_blocks.unsqueeze(1) * block_size + offsets.unsqueeze(0)).reshape(-1)
-    inv = torch.empty_like(perm)
-    inv[perm] = torch.arange(n, device=h_mat.device, dtype=torch.long)
-    return perm, inv
-
-
-def quantize_with_pre_ldl_order(
-    weight_r: torch.Tensor,
-    h_in_r: torch.Tensor,
-    block_ldl_fn: Any,
-    ldlq_fn: Any,
-    *,
-    h_out_r: torch.Tensor | None = None,
-    ldlq_2hess_fn: Any | None = None,
-    block_size: int = 16,
-    slab_size: int = 128,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Permute H_in_r (and H_out_r) BEFORE block_ldl, run LDLQ, then unpermute weight_q and encoded.
-
-    Never permute post-LDL factor L directly because L is lower-triangular with zero diagonal.
-    Permuting H_r before block_ldl preserves exact objective invariance.
-    """
-
-    def _order(h_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return _hot_first_order(h_mat, slab_size=slab_size, block_size=block_size)
-
-    _, n_dim = weight_r.shape
-    perm_in, inv_in = _order(h_in_r)
-    blk_inv_in = torch.div(inv_in[::block_size], block_size, rounding_mode="floor")
-    h_in_p = h_in_r.index_select(0, perm_in).index_select(1, perm_in)
-    l_in_p = block_ldl_fn(h_in_p)
-
-    if (
-        h_out_r is not None
-        and ldlq_2hess_fn is not None
-        and n_dim >= 2 * slab_size
-        and n_dim % slab_size == 0
-    ):
-        perm_out, inv_out = _order(h_out_r)
-        blk_inv_out = torch.div(inv_out[::block_size], block_size, rounding_mode="floor")
-        h_out_p = h_out_r.index_select(0, perm_out).index_select(1, perm_out)
-        l_out_p = block_ldl_fn(h_out_p)
-        w_p = weight_r.index_select(0, perm_in).index_select(1, perm_out)
-        wq_p, enc_p = ldlq_2hess_fn(w_p, l_in_p, l_out_p)
-        wq = wq_p.index_select(0, inv_in).index_select(1, inv_out)
-        enc = enc_p.index_select(0, blk_inv_in).index_select(1, blk_inv_out)
-        return wq, enc
-
-    w_p = weight_r.index_select(0, perm_in)
-    wq_p, enc_p = ldlq_fn(w_p, l_in_p)
-    wq = wq_p.index_select(0, inv_in)
-    enc = enc_p.index_select(0, blk_inv_in)
-    return wq, enc
-
-
 def _clamp_su_overflow(su_t: torch.Tensor, x_max: Any) -> torch.Tensor:
     if not isinstance(x_max, torch.Tensor) or x_max.numel() != su_t.numel():
         return su_t
@@ -184,8 +112,8 @@ def install_ptq_hooks(
     enable_salience_suh: bool = True,
     enable_slab_out_scales: bool = True,
     enable_quadratic_moe_h: bool = True,
-    enable_hot_first: bool = True,
-    enable_two_sided_refit: bool = True,
+    enable_hot_first: bool = False,
+    enable_two_sided_refit: bool = False,
     enable_fp16_gauge_balance: bool = True,
     enable_viterbi_v2: bool = True,
     enable_ungated_moe_affinity: bool = True,
@@ -198,13 +126,12 @@ def install_ptq_hooks(
     strict: bool = False,
 ) -> Iterator[dict[str, int]]:
     """Reversibly install pack-llama PTQ hooks into stock exllamav3 without duplicate fallback math."""
+    del enable_hot_first, enable_two_sided_refit
     stats: dict[str, int] = {
         "salience_suh_calls": 0,
         "slab_out_scales_calls": 0,
         "quadratic_moe_calls": 0,
-        "hot_first_calls": 0,
         "prepare_hout_damped_calls": 0,
-        "two_sided_refit_calls": 0,
         "fp16_gauge_balance_calls": 0,
         "ungated_moe_affinity_experts": 0,
         "eb_shared_hessian_calls": 0,
@@ -534,11 +461,7 @@ def install_ptq_hooks(
 
         _patch(q_mod, "prepare_H_out_batch", _pl_prepare_H_out_batch)
 
-    if (
-        (enable_two_sided_refit or enable_fp16_gauge_balance)
-        and q_mod is not None
-        and hasattr(q_mod, "refit_scales")
-    ):
+    if enable_fp16_gauge_balance and q_mod is not None and hasattr(q_mod, "refit_scales"):
         orig_refit = q_mod.refit_scales
 
         def _pl_refit_scales(
@@ -550,52 +473,15 @@ def install_ptq_hooks(
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            ho = getattr(tls, "H_out", None)
-            if ho is None:
-                ho = getattr(tls, "out_hessian_diag", None)
             x_max = getattr(tls, "x_max_abs", None)
             if x_max is None:
                 x_max = getattr(_ENCODE_TLS, "x_max_abs", None)
             tls.H_out = None
             tls.out_hessian_diag = None
             tls.x_max_abs = None
-            if (
-                enable_two_sided_refit
-                and isinstance(ho, torch.Tensor)
-                and ho.ndim == 2
-                and ho.shape[0] == weight.shape[1]
-            ):
-                ho_dev = ho.to(device=weight.device, dtype=weight.dtype)
-                r_f, c_f = refit_scales_2hess_als(weight, weight_q, H, ho_dev)
-                wq_new = weight_q * r_f.view(-1, 1) * c_f.view(1, -1)
-                su_f = su.reshape(-1) * r_f.reshape(-1)
-                sv_f = sv.reshape(-1) * c_f.reshape(-1)
-                if enable_fp16_gauge_balance:
-                    su_f, sv_f = _balance_gauge(su_f, sv_f)
-                    su_f = _clamp_su_overflow(su_f, x_max)
-                    stats["fp16_gauge_balance_calls"] += 1
-                stats["two_sided_refit_calls"] += 1
-                den_e = max(
-                    float(((H @ weight) * (weight @ ho_dev)).sum().item()),
-                    1e-30,
-                )
-                e_b = (
-                    float(((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item())
-                    / den_e
-                )
-                e_a = (
-                    float(((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item())
-                    / den_e
-                )
-                return wq_new, su_f.view(su.shape), sv_f.view(sv.shape), e_b, e_a
 
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
-            if (
-                enable_fp16_gauge_balance
-                and getattr(orig_refit, "__name__", "") != "_wrapped_refit_scales"
-                and isinstance(res, tuple)
-                and len(res) >= 3
-            ):
+            if isinstance(res, tuple) and len(res) >= 3:
                 wq_r, su_r, sv_r = res[0], res[1], res[2]
                 su_b, sv_b = _balance_gauge(su_r, sv_r)
                 su_b = _clamp_su_overflow(su_b, x_max)
@@ -665,9 +551,6 @@ def install_ptq_hooks(
 
         _patch(conv_mod, "get_H_data", _pl_get_h_data_lw)
 
-    if enable_hot_first and hasattr(q_mod, "block_ldl") and hasattr(q_mod, "ldlq"):
-        stats["hot_first_calls"] = 0
-
     try:
         yield stats
     finally:
@@ -685,6 +568,5 @@ __all__ = [
     "clamp_slab_scales",
     "install_ptq_hooks",
     "partition_gpu_pairs",
-    "quantize_with_pre_ldl_order",
     "winsorized_quadratic_weights",
 ]

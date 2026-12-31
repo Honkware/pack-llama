@@ -267,15 +267,36 @@ def _save_partial_ckpt_raw(ckpt_path: Path, payload: dict[str, Any]) -> bool:
                         entry_meta["tensors"][opt_name] = s_key
                 moe_manifest[l_str] = entry_meta
 
+        lm_head_diag_t = payload.get("lm_head_diag")
+        lm_head_w_sum = payload.get("lm_head_w_sum")
+        if isinstance(lm_head_diag_t, torch.Tensor):
+            lm_cpu = lm_head_diag_t.detach().cpu().contiguous()
+            tensors["lm_head_diag"] = lm_cpu
+            digests["lm_head_diag"] = _tensor_blake2b_hex(lm_cpu)
+
+        hhz_raw = payload.get("hin_hz_packed") or {}
+        hhz_index: dict[str, str] = {}
+        if isinstance(hhz_raw, dict):
+            for idx, key in enumerate(sorted(hhz_raw.keys())):
+                t_val = hhz_raw[key]
+                if isinstance(t_val, torch.Tensor) and t_val.numel() > 0:
+                    hhz_name = f"hhz.{idx}"
+                    t_cpu = t_val.detach().cpu().contiguous()
+                    tensors[hhz_name] = t_cpu
+                    digests[hhz_name] = _tensor_blake2b_hex(t_cpu)
+                    hhz_index[str(key)] = hhz_name
+
         # Ensure safetensors always has a valid metadata manifest even when target dict is empty.
         manifest: dict[str, Any] = {
             "version": _PARTIAL_CKPT_RAW_VERSION,
             "meta": meta,
             "key_index": key_index,
             "extra_hd_keys": extra_hd_keys,
+            "hhz_index": hhz_index,
             "tok_counts": {str(k): tc[k] for k in sorted(tc.keys())},
             "tok_weight_sums": {str(k): float(tws[k]) for k in sorted(tws.keys())},
             "moe_accum": moe_manifest,
+            "lm_head_w_sum": float(lm_head_w_sum) if lm_head_w_sum is not None else None,
             "digests": digests,
         }
         manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
@@ -394,6 +415,18 @@ class _AsyncPartialCkptWriter:
                         st_copy[sk] = sv
                 moe_snap[int(l_idx)] = (str(pref), st_copy)
             snap["moe_accum"] = moe_snap
+        lm_diag_raw = payload.get("lm_head_diag")
+        if isinstance(lm_diag_raw, torch.Tensor):
+            snap["lm_head_diag"] = self._copy_tensor_into(hd_cache, "__lm_head_diag__", lm_diag_raw)
+        if payload.get("lm_head_w_sum") is not None:
+            snap["lm_head_w_sum"] = float(payload["lm_head_w_sum"])
+        hhz_raw = payload.get("hin_hz_packed")
+        if isinstance(hhz_raw, dict) and hhz_raw:
+            snap["hin_hz_packed"] = {
+                k: self._copy_tensor_into(hp_cache, f"__hhz__.{k}", v)
+                for k, v in hhz_raw.items()
+                if isinstance(v, torch.Tensor) and v.numel() > 0
+            }
         return snap
 
     def _reap_locked(self) -> bool:
@@ -603,6 +636,13 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
             if hd_name in loaded_tensors:
                 hd[orig_key] = loaded_tensors[hd_name]
 
+        hhz_index = manifest.get("hhz_index") or {}
+        hhz: dict[str, torch.Tensor] = {}
+        if isinstance(hhz_index, dict):
+            for orig_key, hhz_name in hhz_index.items():
+                if hhz_name in loaded_tensors:
+                    hhz[orig_key] = loaded_tensors[hhz_name]
+
         payload: dict[str, Any] = {
             "meta": meta,
             "hout_packed": hp,
@@ -610,6 +650,9 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
             "tok_counts": tok_counts,
             "tok_weight_sums": tok_weight_sums,
             "moe_accum": None,
+            "lm_head_diag": loaded_tensors.get("lm_head_diag"),
+            "lm_head_w_sum": manifest.get("lm_head_w_sum"),
+            "hin_hz_packed": hhz,
         }
         moe_manifest = manifest.get("moe_accum")
         if moe_manifest is not None:
@@ -743,6 +786,9 @@ def _load_partial_ckpt(
         "tok_counts": tc,
         "tok_weight_sums": tws,
         "moe_accum": None,
+        "lm_head_diag": payload.get("lm_head_diag"),
+        "lm_head_w_sum": payload.get("lm_head_w_sum"),
+        "hin_hz_packed": payload.get("hin_hz_packed") or {},
     }
     if expected_moe_layers:
         if payload.get("moe_accum") is None:

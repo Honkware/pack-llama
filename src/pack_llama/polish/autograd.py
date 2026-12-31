@@ -1024,6 +1024,7 @@ def evaluate_polish_rollback(
     before_kld: dict[str, float],
     after_kld: dict[str, float],
     max_p99_regress: float = 0.03,
+    max_med_regress: float = 0.0,
 ) -> tuple[bool, str]:
     """Strict held-out Mean + Med + p99 rollback gate for post-refit polish."""
     b_mean = _extract_kld_metric(before_kld, ("mean", "kld_mean", "wiki2_mean_kl"), "mean")
@@ -1048,7 +1049,9 @@ def evaluate_polish_rollback(
     if a_mean > b_mean:
         return False, f"rejected: mean KLD regressed ({b_mean:.5g} -> {a_mean:.5g})"
 
-    if a_med > b_med:
+    med_tol = max(0.0, float(max_med_regress))
+    med_limit = b_med * (1.0 + med_tol) if b_med > 0.0 else b_med
+    if a_med > med_limit:
         return False, f"rejected: median KLD regressed ({b_med:.5g} -> {a_med:.5g})"
 
     return (
