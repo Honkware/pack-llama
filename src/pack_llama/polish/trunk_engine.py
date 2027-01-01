@@ -42,12 +42,14 @@ from .surgery_hf import (
     set_decoder_ckpt_stride,
 )
 from .teacher_cache import (
+    PolishOutOfMemoryError,
     StreamedBlockOffloader,
     TemporaryDeviceContext,
     _collect_streamed_teacher_pre_head,
     _plan_length_bucketed_microbatches,
     _resolve_stage5_mbs,
     _should_keep_lm_head_on_gpu,
+    find_out_of_memory,
     load_shard_map,
     recommend_stage5_tuning,
     streamed_layer_stage5_step,
@@ -254,25 +256,31 @@ def run_exl3_torch_polish(
         else max(0.0, float(max_med_regress))
     )
 
-    _prep = prepare_teacher_and_cache(
-        root=root,
-        ref_path=ref_path,
-        shard_map=shard_map,
-        train_batches=train_batches,
-        val_batches=val_batches,
-        steps=eff_steps,
-        token_weights=token_weights,
-        row_pool_labels=list(row_pool_labels) if row_pool_labels is not None else None,
-        output_multiplier=output_multiplier,
-        final_logit_softcapping=final_logit_softcapping,
-        teacher_cache_path=teacher_cache_path,
-        use_stream=use_stream,
-        dev=dev,
-        load_dt=load_dt,
-        load_hf_model=_load_hf_model,
-        get_pre_head=_get_pre_head,
-        general_val_batches=general_val_batches,
-    )
+    try:
+        _prep = prepare_teacher_and_cache(
+            root=root,
+            ref_path=ref_path,
+            shard_map=shard_map,
+            train_batches=train_batches,
+            val_batches=val_batches,
+            steps=eff_steps,
+            token_weights=token_weights,
+            row_pool_labels=list(row_pool_labels) if row_pool_labels is not None else None,
+            output_multiplier=output_multiplier,
+            final_logit_softcapping=final_logit_softcapping,
+            teacher_cache_path=teacher_cache_path,
+            use_stream=use_stream,
+            dev=dev,
+            load_dt=load_dt,
+            load_hf_model=_load_hf_model,
+            get_pre_head=_get_pre_head,
+            general_val_batches=general_val_batches,
+        )
+    except RuntimeError as exc:
+        if find_out_of_memory(exc) is None:
+            raise
+        mode_tag = "streamed" if use_stream else "resident"
+        raise PolishOutOfMemoryError("teacher_cache", mode_tag, exc) from exc
     if "error" in _prep:
         return {"applied": False, "accepted": False, "reason": _prep["error"]}
     train_batches = _prep["train_batches"]
@@ -285,6 +293,7 @@ def run_exl3_torch_polish(
     eff_out_mult = _prep["eff_out_mult"]
     eff_softcap = _prep["eff_softcap"]
     teacher = _prep["teacher"]
+    teacher_mode = str(_prep.get("teacher_mode", "unknown"))
     reused_quant_skeleton = _prep["reused_quant_skeleton"]
 
     trainable, used_compressed = apply_exl3_decoder_surgery(
@@ -1094,6 +1103,10 @@ def run_exl3_torch_polish(
 
         if stream_offloader is not None:
             stream_offloader.evict_all()
+    except RuntimeError as exc:
+        if find_out_of_memory(exc) is None:
+            raise
+        raise PolishOutOfMemoryError("train", teacher_mode, exc) from exc
     finally:
         if teacher is not None and orig_teacher_training is not None:
             teacher.train(orig_teacher_training)
@@ -1116,6 +1129,7 @@ def run_exl3_torch_polish(
         "num_params": len(trainable),
         "used_compressed": used_compressed,
         "stream_layers": use_stream,
+        "teacher_mode": teacher_mode,
         "reused_quant_skeleton": reused_quant_skeleton,
         "gdn_dense": is_gdn_dense,
         "steps": len(losses),

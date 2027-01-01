@@ -20,6 +20,8 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 `--effort fast` skips automatic `H_out` collection and polish, uses 128 calibration rows, and runs one Kronecker refit round. `--effort standard` uses 250 calibration rows and automatic polish selection (`POLISH_AUTO_MAX_BPW = 4.2`, `POLISH_HARD_DISABLE_BPW = 4.6`). `--effort max` enables sign search, full polish mode, and probe-free LDLQ-shaped MILP allocation.
 
+If Stage-5 polish runs out of GPU memory, `quant` exits non-zero without trying `ridge`. The failure is recorded under `pack_llama_stage5` in `<out_dir>/quantization_config.json`, and `bench --gate` rejects the checkpoint. A Stage-5 result rejected by its own validation check still falls back to `ridge` in `auto` mode.
+
 ## Key Quantization Flags (`quant`, `ladder`)
 
 | Flag | Purpose |
@@ -41,7 +43,7 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 | Flag | Purpose |
 |---|---|
-| `--gate` | Verify stock `exllamav3` binary contract, provenance metadata, and red-flag checks |
+| `--gate` | Verify stock `exllamav3` binary contract, provenance metadata, Stage-5 completion, and red-flag checks |
 | `--profile main\|unbound` | Select evaluation profile and ship-gate thresholds |
 | `--suites wiki2,owt,selfgen` | Comma-separated held-out evaluation suites |
 | `--selfgen-trace <path>` | Held-out BF16 self-generation trace JSON for `selfgen` KLD |

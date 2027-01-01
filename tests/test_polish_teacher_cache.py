@@ -513,6 +513,7 @@ def test_stage5_non_streamed_teacher_cache_miss_frees_teacher_and_hit_skips_hf_l
     gc.collect()
     assert res1["applied"] is True
     assert res1["stream_layers"] is False
+    assert res1["teacher_mode"] == "resident"
     assert res1["reused_quant_skeleton"] is True
     assert len(hf_load_calls) == 1
     assert len(skeleton_calls) == 1
@@ -546,6 +547,7 @@ def test_stage5_non_streamed_teacher_cache_miss_frees_teacher_and_hit_skips_hf_l
     gc.collect()
     assert res2["applied"] is True
     assert res2["stream_layers"] is False
+    assert res2["teacher_mode"] == "disk_cache"
     assert res2["reused_quant_skeleton"] is True
     assert len(hf_load_calls) == 1
     assert len(skeleton_calls) == 2

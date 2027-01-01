@@ -18,6 +18,55 @@ except ImportError:
     _exllamav3_ext = None
 
 
+class PolishOutOfMemoryError(torch.cuda.OutOfMemoryError):
+    """Unrecovered Stage-5 OOM tagged with the phase and teacher mode it happened in."""
+
+    def __init__(self, phase: str, teacher_mode: str, cause: BaseException) -> None:
+        super().__init__(f"stage5 out of memory in {phase} (teacher={teacher_mode}): {cause}")
+        self.phase = phase
+        self.teacher_mode = teacher_mode
+        self.cause = cause
+
+
+def find_out_of_memory(exc: BaseException) -> BaseException | None:
+    """Return the GPU OOM in an exception chain, or None when the failure has another cause."""
+    untyped: BaseException | None = None
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, torch.cuda.OutOfMemoryError):
+            return cur
+        # CUDA extensions outside torch surface allocator failures as a plain RuntimeError.
+        if isinstance(cur, RuntimeError) and "out of memory" in str(cur).lower():
+            untyped = cur
+        cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+    return untyped
+
+
+def oom_failure_receipt(oom: BaseException, device: torch.device | str) -> dict[str, Any]:
+    """JSON-serializable record of a Stage-5 OOM for quantization_config.json."""
+    phase, teacher_mode, cause = "train", "unknown", oom
+    if isinstance(oom, PolishOutOfMemoryError):
+        phase, teacher_mode, cause = oom.phase, oom.teacher_mode, oom.cause
+    receipt: dict[str, Any] = {
+        "phase": phase,
+        "teacher_mode": teacher_mode,
+        "exception_type": type(cause).__name__,
+        "exception_message": str(cause),
+    }
+    if torch.cuda.is_available():
+        gib = float(1024**3)
+        free, total = torch.cuda.mem_get_info(device)
+        receipt["cuda_memory_gib"] = {
+            "free": round(free / gib, 2),
+            "total": round(total / gib, 2),
+            "allocated": round(torch.cuda.memory_allocated(device) / gib, 2),
+            "reserved": round(torch.cuda.memory_reserved(device) / gib, 2),
+            "peak_allocated": round(torch.cuda.max_memory_allocated(device) / gib, 2),
+            "peak_reserved": round(torch.cuda.max_memory_reserved(device) / gib, 2),
+        }
+    return receipt
+
+
 def resolve_teacher_cache_path(
     out_dir: Path,
     teacher_cache_path: Path | str | None = None,

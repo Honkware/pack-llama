@@ -699,6 +699,15 @@ def run_verify(
         topo=topo,
         require_provenance=require_provenance,
     )
+    qcfg_path = Path(out_dir) / "quantization_config.json"
+    if qcfg_path.is_file():
+        stage5 = json.loads(qcfg_path.read_text(encoding="utf-8")).get("pack_llama_stage5", {})
+        if stage5.get("requested") and stage5.get("status") not in ("accepted", "rejected"):
+            detail = stage5.get("exception_message") or stage5.get("reason")
+            violations.append(
+                f"stage5 polish was requested but did not complete "
+                f"(status={stage5.get('status')}): {detail}"
+            )
     red_flags = (
         evaluate_red_flags(report, stock_wiki2_med=stock_wiki2_med) if report is not None else []
     )

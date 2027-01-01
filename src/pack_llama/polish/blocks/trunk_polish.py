@@ -37,7 +37,11 @@ from ..loss_stream import (
     resolve_onq_fraction,
     weighted_chunked_skewed_fkl,
 )
-from ..teacher_cache import resolve_teacher_cache_path
+from ..teacher_cache import (
+    PolishOutOfMemoryError,
+    find_out_of_memory,
+    resolve_teacher_cache_path,
+)
 from .hyper_residual import PerLayerEmbeddingBlock, _FallbackCompressedLinear
 from .linear_attn import _HAS_FLA_AUTOGRAD, _build_rope_tables
 from .trunk_builder import (
@@ -167,16 +171,23 @@ def run_trait_trunk_polish(
                     flush=True,
                 )
 
+    teacher_mode = "disk_cache"
     if teacher_train is None or teacher_val is None:
+        teacher_mode = "streamed"
         if collect_teacher_fn is None:
             return {
                 "applied": False,
                 "accepted": False,
                 "reason": "qwen4_teacher_cache_missing: supply teacher_cache_path or collect_teacher_fn",
             }
-        teacher_train, teacher_val, teacher_lm_head, s_mult, s_cap = collect_teacher_fn(
-            ref_path, train_batches, val_batches, dev
-        )
+        try:
+            teacher_train, teacher_val, teacher_lm_head, s_mult, s_cap = collect_teacher_fn(
+                ref_path, train_batches, val_batches, dev
+            )
+        except RuntimeError as exc:
+            if find_out_of_memory(exc) is None:
+                raise
+            raise PolishOutOfMemoryError("teacher_cache", teacher_mode, exc) from exc
         if output_multiplier is None:
             eff_out_mult = s_mult
         if final_logit_softcapping is None:
@@ -634,7 +645,7 @@ def run_trait_trunk_polish(
                     (kl_loss * weight).backward()
                     step_loss += float(kl_loss.detach().item()) * weight
                 break
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as exc:
                 opt.zero_grad(set_to_none=True)
                 gc.collect()
                 if torch.cuda.is_available():
@@ -667,7 +678,7 @@ def run_trait_trunk_polish(
                     oom_ladder.append(f"step={step + 1} row cap 4096 on {n_cap} rows")
                     log_oom_ladder_step(_oom_receipt())
                     continue
-                raise
+                raise PolishOutOfMemoryError("train", teacher_mode, exc) from exc
         cursor += accum
 
         if anchor_wd > 0.0:
@@ -845,6 +856,7 @@ def run_trait_trunk_polish(
         "accepted": accepted,
         "reason": reason,
         "arch": cfg.arch,
+        "teacher_mode": teacher_mode,
         "num_params": len(trainable),
         "used_compressed": used_compressed,
         "steps": len(losses),

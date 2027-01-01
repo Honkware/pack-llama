@@ -14,8 +14,14 @@ from typing import Any
 
 import torch
 
-from ..core.config import EFFORT_PRESETS, normalize_effort, write_run_config
+from ..core.config import (
+    EFFORT_PRESETS,
+    normalize_effort,
+    resolved_job_config,
+    write_run_config,
+)
 from ..core.contract import (
+    _atomic_write_json,
     assert_export_contract,
     inspect_model_topology,
     load_shard_map,
@@ -852,8 +858,10 @@ def run_quant_job(
         "mode": cfg.polish_mode,
         "reason": "disabled",
     }
+    stage5_result: dict[str, Any] | None = None
     if cfg.polish_mode != "off":
         from .. import polish as polish_mod
+        from ..polish.teacher_cache import find_out_of_memory, oom_failure_receipt
 
         def _run_ridge(mode_label: str) -> dict[str, Any]:
             if polish_mod is None or not hasattr(polish_mod, "run_exl3_block_ridge_polish"):
@@ -966,6 +974,21 @@ def run_quant_job(
                 res.setdefault("mode", mode_label)
                 return res
             except Exception as exc:
+                oom = find_out_of_memory(exc)
+                if oom is not None:
+                    failure = oom_failure_receipt(oom, primary_dev)
+                    qcfg_path = cfg.out_dir / "quantization_config.json"
+                    qcfg = (
+                        json.loads(qcfg_path.read_text(encoding="utf-8"))
+                        if qcfg_path.is_file()
+                        else {"quant_method": "exl3"}
+                    )
+                    qcfg["pack_llama_stage5"] = {"requested": True, "status": "failed", **failure}
+                    _atomic_write_json(qcfg_path, qcfg)
+                    raise RuntimeError(
+                        f"stage5 polish ran out of memory in {failure['phase']} "
+                        f"(teacher={failure['teacher_mode']}); recorded in {qcfg_path}"
+                    ) from exc
                 _warn(f"stage5 polish skipped: {exc}")
                 return {
                     "applied": False,
@@ -993,7 +1016,7 @@ def run_quant_job(
                 polish_result = _run_ridge("ridge")
                 polish_applied = bool(polish_result.get("accepted", False))
             else:
-                polish_result = _run_stage5(auto_act, force=False)
+                polish_result = stage5_result = _run_stage5(auto_act, force=False)
                 polish_applied = bool(polish_result.get("accepted", False))
                 if not polish_applied and has_base_weights:
                     ridge_res = _run_ridge("ridge_fallback")
@@ -1006,7 +1029,7 @@ def run_quant_job(
             polish_result = _run_ridge("ridge")
             polish_applied = bool(polish_result.get("accepted", False))
         elif cfg.target_bpw < POLISH_HARD_DISABLE_BPW:
-            polish_result = _run_stage5(
+            polish_result = stage5_result = _run_stage5(
                 cfg.polish_mode,
                 force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
             )
@@ -1052,6 +1075,15 @@ def run_quant_job(
             _warn(f"eptp skipped: {exc}")
             eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
 
+    stage5_receipt: dict[str, Any] = {"requested": False}
+    if stage5_result is not None and has_base_weights:
+        stage5_receipt["requested"] = True
+        # applied marks a run that reached its acceptance test, whatever the verdict.
+        verdict = "accepted" if stage5_result.get("accepted") else "rejected"
+        stage5_receipt["status"] = verdict if stage5_result.get("applied") else "not_completed"
+        stage5_receipt["reason"] = str(stage5_result.get("reason", ""))
+        stage5_receipt["teacher_mode"] = stage5_result.get("teacher_mode")
+
     eh14_calls = int(encode_calls.get("regularize_eh14", 0))
     kron_single = int(encode_calls.get("kron_refit", encode_calls.get("kron_refit_pos", 0)))
     kron_batch = int(encode_calls.get("kron_refit_batch", 0))
@@ -1065,69 +1097,7 @@ def run_quant_job(
 
     run_yaml_path = write_run_config(
         cfg.out_dir,
-        {
-            "effort": effort,
-            "model": cfg.in_dir,
-            "work_dir": cfg.work_dir,
-            "out_dir": cfg.out_dir,
-            "devices": cfg.devices,
-            "bits": cfg.target_bpw,
-            "head_bits": cfg.head_bits,
-            "embed_bits": cfg.embed_bits,
-            "vision_bits": cfg.vision_bits,
-            "mtp_bits": cfg.mtp_bits,
-            "ngram_bits": cfg.ngram_bits,
-            "ngram_file": cfg.ngram_file,
-            "shard_size_mb": cfg.shard_size_mb,
-            "prep_dir": cfg.prep_dir,
-            "cal_rows": cfg.cal_rows,
-            "cal_cols": cfg.cal_cols,
-            "cal_data": cfg.cal_data,
-            "stock_cal": cfg.stock_cal,
-            "feed_cold_experts": cfg.feed_cold_experts,
-            "recipe": cfg.recipe_path,
-            "hessians_dir": eff_hessians_dir or cfg.hessians_dir,
-            "one_sided_hout": cfg.hessians_one_sided,
-            "out_scales": cfg.out_scales,
-            "hessians_reg": cfg.hessians_reg,
-            "auto_hout": cfg.enable_adjoint_alloc,
-            "probe_bpw": cfg.probe_bpw,
-            "alloc_mode": cfg.alloc_mode,
-            "hout_pr_target": cfg.hout_pr_target,
-            "hout_rho_max": cfg.hout_rho_max,
-            "hout_diag_cap": cfg.hout_diag_cap,
-            "salience_suh": cfg.enable_salience_suh,
-            "sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
-            "slab_out_scales": cfg.enable_slab_out_scales,
-            "kron_refit": cfg.enable_two_sided_refit,
-            "kron_refit_rounds": cfg.kron_refit_rounds,
-            "sign_search": cfg.enable_sign_search,
-            "sign_search_trials": cfg.sign_search_trials,
-            "cholesky_cache": cfg.enable_cholesky_cache,
-            "hot_first": cfg.enable_hot_first,
-            "fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
-            "moe_affinity_eps": cfg.moe_affinity_eps,
-            "sigma_reg_out_floor": cfg.sigma_reg_out_floor,
-            "enable_up_down_fold": cfg.enable_up_down_fold,
-            "enable_ssm_norm_fold": cfg.enable_ssm_norm_fold,
-            "enable_rms_norm_fold": cfg.enable_rms_norm_fold,
-            "polish_mode": cfg.polish_mode,
-            "polish_norms": cfg.polish_norms,
-            "polish_ulp_snap": cfg.polish_ulp_snap,
-            "polish_huber_delta": cfg.polish_huber_delta,
-            "polish_conf_gamma": cfg.polish_conf_gamma,
-            "auto_polish_mix": cfg.auto_polish_mix,
-            "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
-            "disable_onq": cfg.disable_onq,
-            "polish_train_data": cfg.polish_train_data,
-            "polish_general_val": cfg.polish_general_val,
-            "polish_max_general_regress": cfg.polish_max_general_regress,
-            "eptp_enabled": cfg.enable_eptp,
-            "eptp_max_tensors": cfg.eptp_max_tensors,
-            "no_swap": cfg.no_swap,
-            "checkpoint_interval": cfg.checkpoint_interval,
-            "resume": cfg.resume,
-        },
+        resolved_job_config(cfg, effort=effort, hessians_dir=eff_hessians_dir),
         receipt={
             "recipe": recipe_source,
             "hout_diag": hout_diag_count,
@@ -1155,6 +1125,7 @@ def run_quant_job(
             "pack_llama_run_config": str(run_yaml_path),
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
+            "pack_llama_stage5": stage5_receipt,
             "pack_llama_stage5_oom": {
                 k: v for k, v in polish_result.get("stage5", polish_result).items()
                 if k.startswith("oom_") or k in ("final_mbs", "final_ckpt_stride", "final_max_row_len", "final_row_len_hist", "lm_head_device")

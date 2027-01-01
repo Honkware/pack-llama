@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 import yaml
 
+from .specs import QuantJobConfig
+
 EffortLevel = Literal["fast", "standard", "max"]
 EFFORT_CHOICES: tuple[str, ...] = ("fast", "standard", "max", "high")
 
@@ -584,6 +586,75 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.append("--adjoint-alloc")
     parts.extend(["-d", str(resolved.get("devices", "0"))])
     return shlex.join(parts)
+
+
+def resolved_job_config(
+    cfg: QuantJobConfig, *, effort: str, hessians_dir: Path | str | None
+) -> dict[str, Any]:
+    """Flat run-config values of a finished quant job, keyed as write_run_config expects."""
+    return {
+        "effort": effort,
+        "model": cfg.in_dir,
+        "work_dir": cfg.work_dir,
+        "out_dir": cfg.out_dir,
+        "devices": cfg.devices,
+        "bits": cfg.target_bpw,
+        "head_bits": cfg.head_bits,
+        "embed_bits": cfg.embed_bits,
+        "vision_bits": cfg.vision_bits,
+        "mtp_bits": cfg.mtp_bits,
+        "ngram_bits": cfg.ngram_bits,
+        "ngram_file": cfg.ngram_file,
+        "shard_size_mb": cfg.shard_size_mb,
+        "prep_dir": cfg.prep_dir,
+        "cal_rows": cfg.cal_rows,
+        "cal_cols": cfg.cal_cols,
+        "cal_data": cfg.cal_data,
+        "stock_cal": cfg.stock_cal,
+        "feed_cold_experts": cfg.feed_cold_experts,
+        "recipe": cfg.recipe_path,
+        "hessians_dir": hessians_dir or cfg.hessians_dir,
+        "one_sided_hout": cfg.hessians_one_sided,
+        "out_scales": cfg.out_scales,
+        "hessians_reg": cfg.hessians_reg,
+        "auto_hout": cfg.enable_adjoint_alloc,
+        "probe_bpw": cfg.probe_bpw,
+        "alloc_mode": cfg.alloc_mode,
+        "hout_pr_target": cfg.hout_pr_target,
+        "hout_rho_max": cfg.hout_rho_max,
+        "hout_diag_cap": cfg.hout_diag_cap,
+        "salience_suh": cfg.enable_salience_suh,
+        "sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
+        "slab_out_scales": cfg.enable_slab_out_scales,
+        "kron_refit": cfg.enable_two_sided_refit,
+        "kron_refit_rounds": cfg.kron_refit_rounds,
+        "sign_search": cfg.enable_sign_search,
+        "sign_search_trials": cfg.sign_search_trials,
+        "cholesky_cache": cfg.enable_cholesky_cache,
+        "hot_first": cfg.enable_hot_first,
+        "fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
+        "moe_affinity_eps": cfg.moe_affinity_eps,
+        "sigma_reg_out_floor": cfg.sigma_reg_out_floor,
+        "enable_up_down_fold": cfg.enable_up_down_fold,
+        "enable_ssm_norm_fold": cfg.enable_ssm_norm_fold,
+        "enable_rms_norm_fold": cfg.enable_rms_norm_fold,
+        "polish_mode": cfg.polish_mode,
+        "polish_norms": cfg.polish_norms,
+        "polish_ulp_snap": cfg.polish_ulp_snap,
+        "polish_huber_delta": cfg.polish_huber_delta,
+        "polish_conf_gamma": cfg.polish_conf_gamma,
+        "auto_polish_mix": cfg.auto_polish_mix,
+        "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
+        "disable_onq": cfg.disable_onq,
+        "polish_train_data": cfg.polish_train_data,
+        "polish_general_val": cfg.polish_general_val,
+        "polish_max_general_regress": cfg.polish_max_general_regress,
+        "eptp_enabled": cfg.enable_eptp,
+        "eptp_max_tensors": cfg.eptp_max_tensors,
+        "no_swap": cfg.no_swap,
+        "checkpoint_interval": cfg.checkpoint_interval,
+        "resume": cfg.resume,
+    }
 
 
 def write_run_config(

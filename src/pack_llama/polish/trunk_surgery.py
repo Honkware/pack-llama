@@ -33,6 +33,7 @@ from .teacher_cache import (
     _read_logit_scaling_from_dir,
     _save_teacher_cache,
     _teacher_cache_fingerprint,
+    find_out_of_memory,
     resolve_teacher_cache_path,
 )
 
@@ -165,6 +166,10 @@ def prepare_teacher_and_cache(
                 flush=True,
             )
 
+    if teacher_train is not None:
+        teacher_mode = "disk_cache"
+    else:
+        teacher_mode = "streamed" if use_stream else "resident"
     if use_stream:
         if teacher_train is None or teacher_val is None or lm_head_w is None:
             try:
@@ -185,7 +190,22 @@ def prepare_teacher_and_cache(
                 if final_logit_softcapping is None:
                     eff_softcap = s_cap
                 _try_save_cache(lm_head_cpu, teacher_train, teacher_val, teacher_general_val)
-            except (ImportError, RuntimeError, ValueError, OSError, KeyError, AttributeError):
+            except (
+                ImportError,
+                RuntimeError,
+                ValueError,
+                OSError,
+                KeyError,
+                AttributeError,
+            ) as exc:
+                if find_out_of_memory(exc) is not None:
+                    raise
+                print(
+                    f"[pack-llama] stage5 streamed teacher failed, using CPU-resident HF teacher: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                teacher_mode = "cpu_offload"
                 teacher_train = None
                 teacher_val = None
                 lm_head_w = None
@@ -248,6 +268,8 @@ def prepare_teacher_and_cache(
                     )
                     t_off.evict_all()
                 except Exception as exc:
+                    if find_out_of_memory(exc) is not None:
+                        raise
                     del t_hf
                     gc.collect()
                     return {"error": f"stream_layers_unsupported: {exc}"}
@@ -337,6 +359,7 @@ def prepare_teacher_and_cache(
         "eff_out_mult": eff_out_mult,
         "eff_softcap": eff_softcap,
         "teacher": teacher,
+        "teacher_mode": teacher_mode,
         "reused_quant_skeleton": reused_quant_skeleton,
         "resolved_cache_path": resolved_cache_path,
     }

@@ -40,6 +40,7 @@ from pack_llama.polish import (
     run_trait_trunk_polish,
 )
 from pack_llama.polish.blocks.linear_attn import _build_rope_tables
+from pack_llama.polish.teacher_cache import PolishOutOfMemoryError
 
 
 def _sequential_gdn_oracle(
@@ -691,6 +692,27 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert dispatched.get("called") is True
     assert dispatched.get("teacher_cache_path") == cache_path
     assert res_disp["reason"] == "spy"
+
+
+def test_trait_teacher_cache_oom_is_tagged_and_raised(tmp_path: Path) -> None:
+    ckpt = tmp_path / "qwen4_ckpt"
+    _write_tiny_qwen4_ckpt(ckpt)
+    rows = [torch.randint(0, 32, (1, 6))]
+
+    def _collect(*_a: Any) -> Any:
+        raise torch.cuda.OutOfMemoryError("simulated")
+
+    with pytest.raises(PolishOutOfMemoryError) as err:
+        run_trait_trunk_polish(
+            ckpt,
+            ckpt,
+            bits=3.5,
+            train_batches=rows,
+            val_batches=rows,
+            device="cpu",
+            collect_teacher_fn=_collect,
+        )
+    assert (err.value.phase, err.value.teacher_mode) == ("teacher_cache", "streamed")
 
 
 def test_trait_oom_ladder_is_logged_and_recorded(

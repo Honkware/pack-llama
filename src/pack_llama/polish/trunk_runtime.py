@@ -11,7 +11,7 @@ import torch
 
 from .loss_stream import align_token_weights_for_batch, build_onq_weights
 from .surgery_hf import _find_decoder_layers
-from .teacher_cache import StreamedBlockOffloader
+from .teacher_cache import StreamedBlockOffloader, find_out_of_memory
 
 
 def load_hf_causal_or_vlm_model(
@@ -111,6 +111,8 @@ def setup_stream_offloader(
         del h0, p_emb
     except Exception as exc:
         stream_offloader.evict_all()
+        if find_out_of_memory(exc) is not None:
+            raise
         return {"error": f"stream_layers_unsupported: {exc}"}
     return {
         "stream_offloader": stream_offloader,
