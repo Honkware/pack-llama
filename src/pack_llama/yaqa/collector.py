@@ -33,8 +33,10 @@ from .dma import (
     _fallback_slice_8k_rows,
     _load_cal_token_weights_and_multimodal,
     _PinnedSlabPool,
-    can_accumulate_on_gpu,
-    plan_yaqa_ram_batches,
+    async_ckpt_snapshots_fit,
+    group_targets_by_device,
+    plan_collection_passes,
+    select_gpu_accum_devs,
 )
 from .flush import flush_all_devices, save_hessian_shards, stage_tensor_d2h
 from .moe_hout import (
@@ -406,21 +408,15 @@ def collect_yaqa_1pass(
         else _detect_available_ram_bytes()
     )
     diag_only_sfx = tuple(str(s) for s in (diag_only_suffixes or ()) if s)
-    plan_dims = [
-        (
-            name,
-            1
-            if (diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx))
-            else int(mod.out_features),
-        )
-        for name, (key, mod) in pending_targets.items()
-    ]
-    pass_batches, eff_flush_rows = plan_yaqa_ram_batches(
-        plan_dims,
+    pass_batches, eff_flush_rows = plan_collection_passes(
+        pending_targets,
+        devices=devices,
+        diag_only_suffixes=diag_only_sfx,
         seq_len=max_seq_len,
         avail_ram_bytes=avail_bytes,
         requested_flush_rows=flush_rows,
         samples=samples,
+        hz_weighted_hin=hz_weighted_hin,
     )
     if not pass_batches and (pending_moe_blocks or pending_lm_head):
         pass_batches = [[]]
@@ -445,16 +441,9 @@ def collect_yaqa_1pass(
     try:
         for pass_idx, batch_names in enumerate(pass_batches, start=1):
             batch_targets = {name: pending_targets[name] for name in batch_names}
-            by_dev: dict[int, list[tuple[str, str, Any]]] = {d: [] for d in devices}
-            for name, (key, mod) in batch_targets.items():
-                if mod.weight.device.type == "cuda":
-                    dev_idx = (
-                        int(mod.weight.device.index) if mod.weight.device.index is not None else 0
-                    )
-                else:
-                    dev_idx = int(devices[0]) if devices else -1
-                by_dev.setdefault(dev_idx, []).append((name, key, mod))
-                if dev_idx >= 0 and dev_idx not in d2h_streams:
+            by_dev = group_targets_by_device(batch_targets, devices)
+            for dev_idx, dev_items in by_dev.items():
+                if dev_items and dev_idx >= 0 and dev_idx not in d2h_streams:
                     d2h_streams[dev_idx] = torch.cuda.Stream(device=torch.device(f"cuda:{dev_idx}"))
 
             cuda_devs = [d for d in by_dev if d >= 0 and torch.cuda.is_available()]
@@ -476,29 +465,9 @@ def collect_yaqa_1pass(
                 for _n, (key, _m) in batch_targets.items()
                 if diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx)
             }
-            gpu_accum_devs: set[int] = set()
-            for d in cuda_devs:
-                dev_dims = [
-                    (key, int(mod.out_features))
-                    for _n, key, mod in by_dev.get(d, [])
-                    if key not in diag_only_keys
-                ]
-                if not dev_dims:
-                    continue
-                try:
-                    free_vram, _tot_vram = torch.cuda.mem_get_info(torch.device(f"cuda:{d}"))
-                except Exception:
-                    free_vram = 0
-                if can_accumulate_on_gpu(
-                    dev_dims, free_vram_bytes=int(free_vram), token_chunk=2048
-                ):
-                    gpu_accum_devs.add(d)
-                else:
-                    print(
-                        f" -- [yaqa_fast] VRAM tight on cuda:{d}; using CPU Hessian accumulation fallback",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+            gpu_accum_devs = select_gpu_accum_devs(
+                by_dev, cuda_devs, diag_only_keys, hz_seq_len=max_seq_len if hz_weighted_hin else 0
+            )
 
             hout_packed: dict[str, torch.Tensor] = {}
             hout_diag: dict[str, torch.Tensor] = {}
@@ -601,9 +570,29 @@ def collect_yaqa_1pass(
             last_ckpt_t = time.monotonic()
             eff_ckpt_every_rows = max(1, int(ckpt_every_rows))
             eff_ckpt_min_interval_s = max(0.0, float(ckpt_min_interval_s))
+            sync_ckpt = _save_partial_ckpt is not _DEFAULT_SAVE_PARTIAL_CKPT
+            if hz_weighted_hin and not async_ckpt_snapshots_fit(
+                [*hout_packed.values(), *hin_hz_packed.values()],
+                staging_bytes=eff_flush_rows
+                * max_seq_len
+                * max(1, int(samples))
+                * sum(
+                    2 * (0 if key in diag_only_keys else int(mod.out_features))
+                    + (2 if mod.weight.is_cuda else 4) * int(mod.in_features)
+                    for key, mod in batch_targets.values()
+                ),
+                avail_ram_bytes=avail_bytes,
+            ):
+                sync_ckpt = True
+                print(
+                    " -- [yaqa_fast] RAM too tight for two HZ checkpoint snapshots; "
+                    "using synchronous partial checkpoints",
+                    file=sys.stderr,
+                    flush=True,
+                )
             ckpt_writer = _AsyncPartialCkptWriter(
                 save_fn=_save_partial_ckpt,
-                force_sync=(_save_partial_ckpt is not _DEFAULT_SAVE_PARTIAL_CKPT),
+                force_sync=sync_ckpt,
             )
 
             cur_step = [0, 0]
@@ -1057,7 +1046,9 @@ def collect_yaqa_1pass(
                 lm_tensors = {
                     "hout_diag": (lm_head_diag / lm_denom).to(torch.float32).cpu().contiguous(),
                 }
-                lm_tmp = out_path / f"{lm_head_key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+                lm_tmp = (
+                    out_path / f"{lm_head_key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+                )
                 lm_dst = out_path / f"{lm_head_key}.safetensors"
                 save_file(lm_tensors, str(lm_tmp))
                 os.replace(lm_tmp, lm_dst)
@@ -1069,8 +1060,12 @@ def collect_yaqa_1pass(
                 for k_down, act_max in sorted(down_act_max.items()):
                     mask = detect_dead_neurons(act_max, threshold=dead_neuron_threshold)
                     dead_tensors[f"{k_down}.dead_mask"] = mask.to(torch.uint8).cpu().contiguous()
-                    dead_tensors[f"{k_down}.act_max_abs"] = act_max.to(torch.float32).cpu().contiguous()
-                dn_tmp = out_path / f"_dead_neurons.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+                    dead_tensors[f"{k_down}.act_max_abs"] = (
+                        act_max.to(torch.float32).cpu().contiguous()
+                    )
+                dn_tmp = (
+                    out_path / f"_dead_neurons.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+                )
                 dn_dst = out_path / "_dead_neurons.safetensors"
                 save_file(dead_tensors, str(dn_tmp))
                 os.replace(dn_tmp, dn_dst)

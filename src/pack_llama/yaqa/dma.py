@@ -12,6 +12,8 @@ from typing import Any
 
 import torch
 
+_MIN_RAM_BUDGET_BYTES = 2 * 1024**3
+
 
 def _detect_available_ram_bytes() -> int:
     """Detect available host RAM in bytes from /proc/meminfo or sysconf."""
@@ -35,6 +37,45 @@ def _detect_available_ram_bytes() -> int:
     return 64 * 1024**3
 
 
+def _packed_accum_bytes(n: int) -> int:
+    """Return FP32 bytes of one packed upper-tri + diag accumulator of width `n`."""
+    return (n * (n + 1) // 2 + n) * 4
+
+
+def _split_ram_batches(
+    costs: list[tuple[str, int, int]],
+    *,
+    budget: int,
+    req_flush: int,
+    lo_flush: int,
+    gpu_accum_bytes: int = 0,
+) -> tuple[list[list[str]], int]:
+    """Split `(name, accum_bytes, staged_bytes_per_row)` into passes that fit `budget`."""
+    host_acc_total = max(0, sum(acc for _, acc, _ in costs) - gpu_accum_bytes)
+    tot_stage = sum(stage for _, _, stage in costs)
+    for f in range(req_flush, lo_flush - 1, -1):
+        if host_acc_total + f * tot_stage <= budget:
+            return [[name for name, _, _ in costs]], f
+
+    batches: list[list[str]] = []
+    cur_names: list[str] = []
+    cur_bytes = 0
+    gpu_credit_left = gpu_accum_bytes
+    for name, acc_cost, stage in costs:
+        saved = min(acc_cost, gpu_credit_left)
+        gpu_credit_left -= saved
+        cost = acc_cost - saved + lo_flush * stage
+        if cur_names and cur_bytes + cost > budget:
+            batches.append(cur_names)
+            cur_names = []
+            cur_bytes = 0
+        cur_names.append(name)
+        cur_bytes += cost
+    if cur_names:
+        batches.append(cur_names)
+    return batches, lo_flush
+
+
 def plan_yaqa_ram_batches(
     target_dims: list[tuple[str, int]],
     *,
@@ -45,63 +86,78 @@ def plan_yaqa_ram_batches(
     ram_utilization: float = 0.65,
     gpu_accum_bytes: int = 0,
     samples: int = 1,
+    hz_dims: dict[str, int] | None = None,
+    hz_elem_bytes: int = 2,
+    hz_accum_on_gpu: bool = False,
 ) -> tuple[list[list[str]], int]:
-    """Plan 1-pass or multi-pass YAQA target batches fitting host RAM."""
+    """Plan 1-pass or multi-pass YAQA target batches fitting host RAM.
+
+    `hz_dims` maps target name to `in_features` when HZ input Hessians are collected.
+    Their accumulators and staged rows (`hz_elem_bytes` per element) then count too, and
+    a tensor that cannot fit the budget alone raises. `hz_accum_on_gpu` states that a
+    single pass over all targets keeps every accumulator in VRAM.
+    """
     req_flush = max(1, int(requested_flush_rows))
     if not target_dims:
         return [], req_flush
 
-    eff_seq = max(1, int(seq_len))
-    eff_samples = max(1, int(samples))
-    budget = max(2 * 1024**3, int(avail_ram_bytes * ram_utilization))
-
-    def _acc_bytes(n: int) -> int:
-        return (n * (n + 1) // 2 + n) * 4
-
-    def _grad_bytes(n: int) -> int:
-        return n * eff_seq * 2 * eff_samples
-
-    tot_acc = sum(_acc_bytes(int(n)) for _, n in target_dims)
-    host_acc_total = max(0, tot_acc - max(0, int(gpu_accum_bytes)))
-    tot_grad = sum(_grad_bytes(int(n)) for _, n in target_dims)
-
+    row_tokens = max(1, int(seq_len)) * max(1, int(samples))
+    budget = max(_MIN_RAM_BUDGET_BYTES, int(avail_ram_bytes * ram_utilization))
     lo_flush = min(max(1, int(min_flush_rows)), req_flush)
-    for f in range(req_flush, lo_flush - 1, -1):
-        if host_acc_total + f * tot_grad <= budget:
-            return [[name for name, _ in target_dims]], f
+    gpu_credit = max(0, int(gpu_accum_bytes))
+    costs = [
+        (name, _packed_accum_bytes(int(n)), int(n) * row_tokens * 2) for name, n in target_dims
+    ]
+    plan, flush = _split_ram_batches(
+        costs, budget=budget, req_flush=req_flush, lo_flush=lo_flush, gpu_accum_bytes=gpu_credit
+    )
+    if not hz_dims:
+        return plan, flush
 
-    eff_flush = lo_flush
-    batches: list[list[str]] = []
-    cur_names: list[str] = []
-    cur_bytes = 0
-    gpu_credit_left = max(0, int(gpu_accum_bytes))
-    for name, n_raw in target_dims:
-        n = int(n_raw)
-        acc_cost = _acc_bytes(n)
-        if gpu_credit_left > 0:
-            saved = min(acc_cost, gpu_credit_left)
-            acc_cost -= saved
-            gpu_credit_left -= saved
-        cost = acc_cost + eff_flush * _grad_bytes(n)
-        if cur_names and cur_bytes + cost > budget:
-            batches.append(cur_names)
-            cur_names = []
-            cur_bytes = 0
-        cur_names.append(name)
-        cur_bytes += cost
-    if cur_names:
-        batches.append(cur_names)
-    return batches, eff_flush
+    hz_costs: list[tuple[str, int, int]] = []
+    for name, acc, stage in costs:
+        k_in = int(hz_dims.get(name, 0))
+        hz_acc = _packed_accum_bytes(k_in)
+        hz_costs.append((name, acc + hz_acc, stage + k_in * row_tokens * int(hz_elem_bytes)))
+
+    # Keep the output-only plan whenever it also holds the HZ bytes: a different flush
+    # window changes FP32 summation order, so a fitting run must not be re-planned.
+    by_name = {name: (acc, stage) for name, acc, stage in hz_costs}
+    acc_in_vram = hz_accum_on_gpu and len(plan) == 1
+    if all(
+        sum((0 if acc_in_vram else by_name[n][0]) + flush * by_name[n][1] for n in batch) <= budget
+        for batch in plan
+    ):
+        return plan, flush
+
+    name, acc, stage = max(hz_costs, key=lambda c: c[1] + c[2])
+    if acc + stage > budget:
+        hz_acc = _packed_accum_bytes(int(hz_dims.get(name, 0)))
+        raise RuntimeError(
+            f"HZ Hessian collection cannot fit tensor {name!r} (in_features={hz_dims.get(name, 0)}) "
+            f"in host RAM: HZ accumulator {hz_acc} bytes, all accumulators {acc} bytes, one staged "
+            f"row {stage} bytes, budget {budget} bytes. Raise max_ram_gb, shorten the calibration "
+            "rows, or disable hz_weighted_hin."
+        )
+    while lo_flush > 1 and any(a + lo_flush * s > budget for _, a, s in hz_costs):
+        lo_flush -= 1
+    hz_plan, hz_flush = _split_ram_batches(
+        hz_costs, budget=budget, req_flush=req_flush, lo_flush=lo_flush, gpu_accum_bytes=gpu_credit
+    )
+    print(
+        f" -- [yaqa_fast] HZ input Hessians need {sum(c[1] for c in hz_costs) / 1024**3:.1f} GiB of "
+        f"accumulators plus {sum(c[2] for c in hz_costs) / 1024**3:.1f} GiB per staged row: "
+        f"re-planned {len(plan)} pass(es) at flush_rows={flush} to {len(hz_plan)} pass(es) "
+        f"at flush_rows={hz_flush}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return hz_plan, hz_flush
 
 
 def estimate_hessian_accum_bytes(target_dims: list[tuple[str, int]]) -> int:
     """Return total FP32 bytes required for packed upper-tri + diag Hessian accumulators."""
-    total = 0
-    for _name, n_raw in target_dims:
-        n = int(n_raw)
-        if n > 0:
-            total += (n * (n + 1) // 2 + n) * 4
-    return total
+    return sum(_packed_accum_bytes(int(n)) for _name, n in target_dims if int(n) > 0)
 
 
 def can_accumulate_on_gpu(
@@ -110,18 +166,137 @@ def can_accumulate_on_gpu(
     free_vram_bytes: int,
     headroom_bytes: int = 4 * 1024**3,
     token_chunk: int = 2048,
+    hz_dims: list[tuple[str, int]] | None = None,
+    hz_snapshot_bytes: int = 0,
 ) -> bool:
-    """Return True when persistent FP32 Hessian accumulators and flush scratch fit VRAM."""
+    """Return True when persistent FP32 Hessian accumulators and flush scratch fit VRAM.
+
+    `hz_dims` lists `(name, in_features)` of HZ input accumulators, and `hz_snapshot_bytes`
+    is the VRAM held by module inputs that the HZ hooks keep until backward reaches them.
+    """
     if not target_dims:
         return False
     if os.environ.get("PACK_LLAMA_YAQA_CPU_ACCUM", "0") == "1":
         return False
-    acc_bytes = estimate_hessian_accum_bytes(target_dims)
-    max_n = max(int(n) for _, n in target_dims)
+    all_dims = [*target_dims, *(hz_dims or [])]
+    acc_bytes = estimate_hessian_accum_bytes(all_dims)
+    max_n = max(int(n) for _, n in all_dims)
     scratch_bytes = max_n * max_n * 4
     stage_bytes = max(0, int(token_chunk)) * max_n * 4
     needed = acc_bytes + scratch_bytes + stage_bytes + max(0, int(headroom_bytes))
-    return int(free_vram_bytes) >= needed
+    return int(free_vram_bytes) >= needed + max(0, int(hz_snapshot_bytes))
+
+
+def group_targets_by_device(
+    targets: dict[str, tuple[str, Any]], devices: list[int]
+) -> dict[int, list[tuple[str, str, Any]]]:
+    """Group `{name: (key, module)}` by the CUDA index holding the weight (-1 when CPU only)."""
+    by_dev: dict[int, list[tuple[str, str, Any]]] = {d: [] for d in devices}
+    for name, (key, mod) in targets.items():
+        w_dev = mod.weight.device
+        if w_dev.type == "cuda":
+            dev_idx = int(w_dev.index) if w_dev.index is not None else 0
+        else:
+            dev_idx = int(devices[0]) if devices else -1
+        by_dev.setdefault(dev_idx, []).append((name, key, mod))
+    return by_dev
+
+
+def select_gpu_accum_devs(
+    by_dev: dict[int, list[tuple[str, str, Any]]],
+    cuda_devs: list[int],
+    diag_only_keys: set[str],
+    *,
+    hz_seq_len: int = 0,
+) -> set[int]:
+    """Return CUDA devices whose free VRAM holds all their accumulators (`hz_seq_len` > 0: HZ on)."""
+    selected: set[int] = set()
+    for d in cuda_devs:
+        items = by_dev.get(d, [])
+        dev_dims = [(key, int(m.out_features)) for _n, key, m in items if key not in diag_only_keys]
+        if not dev_dims:
+            continue
+        hz_dims: list[tuple[str, int]] = []
+        snapshot_bytes = 0
+        if hz_seq_len > 0:
+            hz_dims = [(key, int(m.in_features)) for _n, key, m in items]
+            # Upper bound: modules fed by one tensor (q/k/v) share its storage.
+            snapshot_bytes = sum(
+                int(m.in_features) * hz_seq_len * int(m.weight.element_size())
+                for _n, _k, m in items
+            )
+        try:
+            free_vram, _tot_vram = torch.cuda.mem_get_info(torch.device(f"cuda:{d}"))
+        except Exception as exc:
+            print(f"[yaqa_fast] free VRAM query failed on cuda:{d}: {exc}", file=sys.stderr)
+            free_vram = 0
+        if can_accumulate_on_gpu(
+            dev_dims,
+            free_vram_bytes=int(free_vram),
+            token_chunk=2048,
+            hz_dims=hz_dims,
+            hz_snapshot_bytes=snapshot_bytes,
+        ):
+            selected.add(d)
+        else:
+            print(
+                f" -- [yaqa_fast] VRAM tight on cuda:{d}; using CPU Hessian accumulation fallback",
+                file=sys.stderr,
+                flush=True,
+            )
+    return selected
+
+
+def plan_collection_passes(
+    targets: dict[str, tuple[str, Any]],
+    *,
+    devices: list[int],
+    diag_only_suffixes: tuple[str, ...],
+    seq_len: int,
+    avail_ram_bytes: int,
+    requested_flush_rows: int,
+    samples: int,
+    hz_weighted_hin: bool,
+) -> tuple[list[list[str]], int]:
+    """Plan collector passes for `{name: (key, module)}`, counting HZ bytes when HZ is on."""
+    diag_keys = {key for key, _m in targets.values() if key.endswith(diag_only_suffixes)}
+    dims = [
+        (name, 1 if key in diag_keys else int(mod.out_features))
+        for name, (key, mod) in targets.items()
+    ]
+    hz_dims: dict[str, int] | None = None
+    elem_bytes = 2
+    on_gpu = False
+    if hz_weighted_hin:
+        hz_dims = {name: int(mod.in_features) for name, (_key, mod) in targets.items()}
+        # CUDA rows are staged as BF16; rows from CPU-resident modules stay FP32.
+        if any(mod.weight.device.type != "cuda" for _key, mod in targets.values()):
+            elem_bytes = 4
+        by_dev = {
+            d: items for d, items in group_targets_by_device(targets, devices).items() if items
+        }
+        if by_dev and min(by_dev) >= 0 and torch.cuda.is_available():
+            selected = select_gpu_accum_devs(by_dev, list(by_dev), diag_keys, hz_seq_len=seq_len)
+            on_gpu = selected == set(by_dev)
+    return plan_yaqa_ram_batches(
+        dims,
+        seq_len=seq_len,
+        avail_ram_bytes=avail_ram_bytes,
+        requested_flush_rows=requested_flush_rows,
+        samples=samples,
+        hz_dims=hz_dims,
+        hz_elem_bytes=elem_bytes,
+        hz_accum_on_gpu=on_gpu,
+    )
+
+
+def async_ckpt_snapshots_fit(
+    accumulators: list[torch.Tensor], *, staging_bytes: int, avail_ram_bytes: int
+) -> bool:
+    """Return True when the async checkpoint writer's two CPU snapshots fit beside the live state."""
+    acc_bytes = sum(t.numel() * t.element_size() for t in accumulators)
+    live_bytes = sum(t.numel() * t.element_size() for t in accumulators if t.device.type == "cpu")
+    return live_bytes + 2 * acc_bytes + int(staging_bytes) <= int(avail_ram_bytes)
 
 
 def _align_up(value: int, alignment: int) -> int:
