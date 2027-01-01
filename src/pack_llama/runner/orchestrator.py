@@ -62,6 +62,7 @@ from .prep import (
     _resolve_polish_auto_action_compat,
     _select_hf_device_map,
     _write_hout_meta,
+    describe_polish_rows,
     estimate_model_footprint,
     format_preflight_banner,
     maybe_normalize_consolidated_input,
@@ -859,6 +860,7 @@ def run_quant_job(
         "reason": "disabled",
     }
     stage5_result: dict[str, Any] | None = None
+    polish_max_len = min(max(2048, cfg.cal_cols), 8192)
     if cfg.polish_mode != "off":
         from .. import polish as polish_mod
         from ..polish.teacher_cache import find_out_of_memory, oom_failure_receipt
@@ -915,10 +917,9 @@ def run_quant_job(
                     "reason": "skipped_no_base_weights",
                 }
             try:
-                s5_max_len = min(max(2048, cfg.cal_cols), 8192)
                 tr_b, va_b, tr_w, tr_lbl, gva_b = _load_polish_bundle(
                     cfg,
-                    max_len=s5_max_len,
+                    max_len=polish_max_len,
                     load_auto_fn=getattr(
                         sys.modules.get("pack_llama.runner"),
                         "_load_auto_cal_rows",
@@ -1049,18 +1050,22 @@ def run_quant_job(
     if cfg.enable_eptp:
         from ..allocate import eptp as eptp_mod
 
+        eptp_data: dict[str, Any] = {}
         try:
-            train_batches, val_batches = _load_polish_split()
-            gv_path = Path(cfg.polish_general_val) if cfg.polish_general_val else None
-            eptp_gva = (
-                _load_cal_rows_only(gv_path, max_len=cal_seqlen_eff, max_rows=None, dedup=True)
-                if (gv_path is not None and gv_path.is_file())
-                else None
+            train_batches, val_batches, _, _, eptp_gva = _load_polish_bundle(
+                cfg,
+                max_len=polish_max_len,
+                load_auto_fn=getattr(
+                    sys.modules.get("pack_llama.runner"), "_load_auto_cal_rows", _load_auto_cal_rows
+                ),
             )
+            eptp_data = describe_polish_rows(cfg, train_batches, val_batches, eptp_gva)
             eptp_params = inspect.signature(eptp_mod.run_exl3_eptp_job).parameters
             has_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in eptp_params.values())
             s2_eptp_kw: dict[str, Any] = {
                 "general_val_batches": eptp_gva,
+                "min_kl_share": cfg.eptp_min_kl_share,
+                "zero_step": cfg.eptp_zero_step,
                 "clip_ratio": float(getattr(cfg, "eptp_clip_ratio", 0.75)),
                 "patience": int(getattr(cfg, "eptp_patience", 8)),
                 "use_tile_cd": bool(getattr(cfg, "eptp_use_tile_cd", False)),
@@ -1076,6 +1081,7 @@ def run_quant_job(
         except Exception as exc:
             _warn(f"eptp skipped: {exc}")
             eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
+        eptp_result["data"] = eptp_data
 
     stage5_receipt: dict[str, Any] = {"requested": False}
     if stage5_result is not None and has_base_weights:
@@ -1143,6 +1149,9 @@ def run_quant_job(
             "pack_llama_eptp_accepted": len(eptp_result.get("accepted_keys", [])),
             "pack_llama_eptp_reason": eptp_result.get("reason", ""),
             "pack_llama_eptp_max_tensors": cfg.eptp_max_tensors,
+            "pack_llama_eptp_min_kl_share": cfg.eptp_min_kl_share,
+            "pack_llama_eptp_zero_step": cfg.eptp_zero_step,
+            "pack_llama_eptp_data": eptp_result.get("data", {}),
             "pack_llama_hooks": hook_stats,
             "pack_llama_encode_hooks": encode_hook_status,
         },

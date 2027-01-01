@@ -845,6 +845,41 @@ def _load_cal_tmask_tensors(
     return cal_ids, eff_w, cal_lens
 
 
+def _polish_data_sources(cfg: QuantJobConfig) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve the existing (train, val, general_val) packs; an unset or missing one is None."""
+    train, cal, val, general = (
+        Path(p) if p and Path(p).is_file() else None
+        for p in (cfg.polish_train_data, cfg.cal_data, cfg.polish_val_data, cfg.polish_general_val)
+    )
+    return train or cal, val, general
+
+
+def describe_polish_rows(
+    cfg: QuantJobConfig,
+    train: list[torch.Tensor],
+    val: list[torch.Tensor],
+    general_val: list[torch.Tensor] | None,
+) -> dict[str, dict[str, Any]]:
+    """Source, row count and token count of each set `_load_polish_bundle` returned for `cfg`."""
+    tr_src, va_src, gva_src = _polish_data_sources(cfg)
+    train_from = str(tr_src) if tr_src is not None else "bundled"
+    # Without both packs, val is held out of the train source; general val defaults to val rows.
+    val_from = str(va_src) if tr_src is not None and va_src is not None else train_from
+    general_from = str(gva_src) if gva_src is not None else val_from
+    return {
+        name: {
+            "source": source if rows else None,
+            "rows": len(rows or ()),
+            "tokens": sum(int(r.numel()) for r in rows or ()),
+        }
+        for name, source, rows in (
+            ("train", train_from, train),
+            ("val", val_from, val),
+            ("general_val", general_from, general_val),
+        )
+    }
+
+
 def _load_polish_bundle(
     cfg: QuantJobConfig,
     *,
@@ -858,24 +893,10 @@ def _load_polish_bundle(
     list[str] | None,
     list[torch.Tensor] | None,
 ]:
-    """Load lockstep (train, val, token_weights, row_pool_labels, general_val) for Stage-5."""
+    """Load lockstep (train, val, token_weights, row_pool_labels, general_val) for Stage-5 and EPTP."""
     from ..polish.loss_stream import load_cal_aligned_rows
 
-    tr_src = (
-        Path(cfg.polish_train_data)
-        if cfg.polish_train_data is not None and Path(cfg.polish_train_data).is_file()
-        else (Path(cfg.cal_data) if cfg.cal_data and Path(cfg.cal_data).is_file() else None)
-    )
-    va_src = (
-        Path(cfg.polish_val_data)
-        if cfg.polish_val_data is not None and Path(cfg.polish_val_data).is_file()
-        else None
-    )
-    gva_src = (
-        Path(cfg.polish_general_val)
-        if cfg.polish_general_val is not None and Path(cfg.polish_general_val).is_file()
-        else None
-    )
+    tr_src, va_src, gva_src = _polish_data_sources(cfg)
 
     tr_rows: list[torch.Tensor]
     va_rows: list[torch.Tensor]
@@ -891,7 +912,7 @@ def _load_polish_bundle(
             va_src, max_len=max_len, max_rows=None, dedup=True
         )
         print(
-            f"[pack-llama] stage5 split: train={len(tr_rows)} "
+            f"[pack-llama] polish split: train={len(tr_rows)} "
             f"disjoint_val={len(va_rows)} ({va_src})",
             flush=True,
         )

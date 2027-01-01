@@ -85,6 +85,56 @@ def test_adaptive_clip_ratio_and_backtracking_scales() -> None:
     assert seen_norms[0] > seen_norms[1] > seen_norms[2]
 
 
+@pytest.mark.parametrize(
+    ("scales", "val", "general", "best"),
+    [
+        ((1.0, 0.5, 0.25), (0.09, 0.08, 0.085), (0.2, 0.2, 0.2), 0.5),
+        ((1.0, 0.5, 0.25), (0.08, 0.09, 0.095), (0.2, 0.2, 0.2), 1.0),
+        ((1.0, 0.5, 0.25), (0.08, 0.08, 0.09), (0.2, 0.2, 0.2), 0.5),
+        ((0.25, 0.5, 1.0), (0.08, 0.08, 0.08), (0.2, 0.2, 0.2), 0.25),
+        ((1.0, 0.5, 0.25), (0.07, 0.09, 0.08), (0.3, 0.2, 0.2), 0.25),
+        ((1.0, 0.5, 0.25), (0.11, 0.12, 0.10), (0.2, 0.2, 0.2), None),
+    ],
+    ids=["middle", "first", "tie", "tie_ascending", "guard_blocks_lowest", "none_pass"],
+)
+def test_lowest_kld_passing_scale_is_kept(
+    scales: tuple[float, ...],
+    val: tuple[float, ...],
+    general: tuple[float, ...],
+    best: float | None,
+) -> None:
+    start = (0.10, 0.20, None)
+    applied: list[tuple[float, float, float | None]] = [start]
+    outcomes = iter(zip(val, general, scales, strict=True))
+
+    def _repack(_key: str, _w_star: torch.Tensor) -> Any:
+        prev = applied[0]
+        applied[0] = next(outcomes)
+
+        def _restore() -> None:
+            applied[0] = prev
+
+        return _restore
+
+    res = run_selective_eptp_repack(
+        ["k"],
+        get_state_fn=lambda _k: _make_key_state(scale=1.0),
+        repack_fn=_repack,
+        eval_val_kld_fn=lambda: applied[0][0],
+        eval_general_kld_fn=lambda: applied[0][1],
+        backtrack_scales=scales,
+    )
+    meta = res["meta_by_key"]["k"]
+    assert meta["selected_scale"] == best
+    assert applied[0][2] == best
+    assert [a["scale"] for a in meta["attempts"]] == list(scales)
+    assert res["final_kld"] == applied[0][0]
+    assert res["final_general_kld"] == applied[0][1]
+    if best is not None:
+        chosen = meta["attempts"][scales.index(best)]
+        assert meta["step_scale"] == best and meta["step_norm_h"] == chosen["step_norm_h"]
+
+
 def test_dual_domain_general_val_guard_blocks_ood_regression() -> None:
     state = {"k_ood": _make_key_state(scale=1.0), "k_safe": _make_key_state(scale=1.0)}
     val_kld = [0.10]
@@ -106,8 +156,11 @@ def test_dual_domain_general_val_guard_blocks_ood_regression() -> None:
             if attempt_idx[key] == 1:
                 val_kld[0] = 0.075
                 gen_kld[0] = 0.21
-            else:
+            elif attempt_idx[key] == 2:
                 val_kld[0] = 0.09
+                gen_kld[0] = 0.2001
+            else:
+                val_kld[0] = 0.095
                 gen_kld[0] = 0.2001
 
         def _restore() -> None:

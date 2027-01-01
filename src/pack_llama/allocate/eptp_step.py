@@ -227,17 +227,25 @@ def run_selective_eptp_repack(
     max_general_regress: float = 0.002,
     tile_cd_fn: Callable[[str, torch.Tensor], tuple[Callable[[], None] | None, dict[str, Any]]]
     | None = None,
+    zero_step: bool = False,
 ) -> dict[str, Any]:
     """Selectively re-pack `selected_keys` with adaptive backtracking, dual-domain guard, and patience.
 
     For each key, tries `backtrack_scales` (default `(1.0, 0.5, 0.25)`) under trust-region
-    `clip_ratio` (default `0.75`), accepting the first non-regressing step that strictly improves
-    primary val KLD without violating `general_val_guard` (`cand_gen <= initial_gen * (1 + tol)`).
+    `clip_ratio` (default `0.75`), keeping the scale with the lowest primary val KLD among those that
+    strictly improve it without violating `general_val_guard` (`cand_gen <= initial_gen * (1 + tol)`).
+    Equal KLDs keep the smaller scale. `repack_fn` returns a callable that undoes only its own call.
     Stops early after `patience` consecutive rejections. Optionally runs `tile_cd_fn` on accepted
     keys under strict monotone val + general-val KLD rollback.
+
+    `zero_step` is a diagnostic: each key gets one attempt at scale 0, the re-encode of `w_orig`.
     """
     eff_clip = float(trust_ratio if clip_ratio is None else clip_ratio)
-    scales = tuple(float(s) for s in backtrack_scales if float(s) > 0.0) or (1.0,)
+    scales = (
+        (0.0,)
+        if zero_step
+        else tuple(float(s) for s in backtrack_scales if float(s) > 0.0) or (1.0,)
+    )
     eff_patience = int(patience)
     guard_active = bool(general_val_guard) and (eval_general_kld_fn is not None)
 
@@ -271,9 +279,11 @@ def run_selective_eptp_repack(
 
         w_orig, w_hat, grad_e2e, h_in, h_out = get_state_fn(key)
         attempts: list[dict[str, Any]] = []
-        accepted_this_key = False
         accepted_w_star: torch.Tensor | None = None
-        last_meta: dict[str, Any] = {}
+        accepted_scale: float | None = None
+        accepted_kld = math.inf
+        accepted_general_kld: float | None = None
+        key_step_meta: dict[str, Any] = {}
         general_guard_blocked = False
 
         for scale in scales:
@@ -289,8 +299,9 @@ def run_selective_eptp_repack(
                 clip_ratio=eff_clip,
                 step_scale=scale,
             )
-            last_meta = meta
-            if meta["step_norm_h"] <= 1e-15:
+            if accepted_scale is None:
+                key_step_meta = meta
+            if meta["step_norm_h"] <= 1e-15 and not zero_step:
                 attempts.append(
                     {
                         "scale": scale,
@@ -326,25 +337,34 @@ def run_selective_eptp_repack(
                     "step_norm_h": float(meta["step_norm_h"]),
                 }
             )
-            if val_ok and gen_ok:
-                best_kld = cand_kld
-                if cand_gen is not None:
-                    best_general_kld = cand_gen
-                accepted_this_key = True
+            if (
+                val_ok
+                and gen_ok
+                and (
+                    accepted_scale is None
+                    or (cand_kld, scale) < (accepted_kld, accepted_scale)
+                )
+            ):
+                accepted_kld, accepted_scale = cand_kld, scale
+                accepted_general_kld = cand_gen
                 accepted_w_star = w_star
-                break
-            if callable(backup):
+                key_step_meta = meta
+            elif callable(backup):
+                # Undoing this attempt leaves the best passing one, if any, in place.
                 backup()
 
         key_meta: dict[str, Any] = {
-            **last_meta,
-            "accepted": accepted_this_key,
-            "selected_scale": (attempts[-1]["scale"] if accepted_this_key and attempts else None),
+            **key_step_meta,
+            "accepted": accepted_scale is not None,
+            "selected_scale": accepted_scale,
             "general_guard_blocked": general_guard_blocked,
             "attempts": attempts,
         }
 
-        if accepted_this_key:
+        if accepted_scale is not None:
+            best_kld = accepted_kld
+            if accepted_general_kld is not None:
+                best_general_kld = accepted_general_kld
             accepted_keys.append(key)
             consecutive_rejects = 0
             if tile_cd_fn is not None and accepted_w_star is not None:
@@ -398,6 +418,7 @@ def run_selective_eptp_repack(
         "clip_ratio": eff_clip,
         "backtrack_scales": list(scales),
         "patience": eff_patience,
+        "zero_step": bool(zero_step),
         "general_val_guard": guard_active,
         "meta_by_key": meta_by_key,
     }

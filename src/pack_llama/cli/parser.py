@@ -257,6 +257,26 @@ def _add_shared_quant_args(parser: argparse.ArgumentParser, *, bits_help: str) -
         "--eptp", dest="enable_eptp", action="store_true", help="Enable EPTP refinement"
     )
     parser.add_argument(
+        "--eptp-max-tensors",
+        dest="eptp_max_tensors",
+        type=int,
+        default=None,
+        help="Maximum tensors EPTP re-packs (default 48)",
+    )
+    parser.add_argument(
+        "--eptp-min-kl-share",
+        dest="eptp_min_kl_share",
+        type=float,
+        default=None,
+        help="Share of the summed KL score at which EPTP selection stops (default 0.75, 1.0 disables)",
+    )
+    parser.add_argument(
+        "--eptp-zero-step",
+        dest="eptp_zero_step",
+        action="store_true",
+        help="Diagnostic: EPTP re-encodes the unmodified target weights instead of stepped ones",
+    )
+    parser.add_argument(
         "--eptp-clip-ratio",
         dest="eptp_clip_ratio",
         type=float,

@@ -39,7 +39,12 @@ Stage-5 first caches BF16 teacher hidden states with the whole teacher on the GP
 | `--polish-val-data <path>` | Held-out primary validation safetensors for early stopping and blending |
 | `--polish-general-val <path>` | Held-out general-domain safetensors for dual-domain Pareto alpha-blend guarding |
 | `--polish-max-general-regress <float>` | Maximum relative regression permitted on general-domain validation KLD |
+| `--eptp-max-tensors <int>` | Maximum number of tensors EPTP re-packs (default `48`, YAML `eptp.max_tensors`) |
+| `--eptp-min-kl-share <float>` | Share of the summed KL score at which EPTP selection stops (default `0.75`, YAML `eptp.min_kl_share`). `1.0` disables the stop, leaving `--eptp-max-tensors` as the only limit |
+| `--eptp-zero-step` | Diagnostic, not for production checkpoints: EPTP re-encodes each selected tensor from its unmodified target weights, with the usual acceptance checks (default off, YAML `eptp.zero_step`) |
 | `--checkpoint-interval <sec>` | Layer checkpoint write interval during `exllamav3` conversion |
+
+EPTP (`--eptp`) runs after polish and uses the same training, validation, and general validation rows as Stage-5, including with `--stock-cal`. It scores the checkpoint as written to `<out_dir>`, with polished norms and biases. For each tensor it tries every backtrack scale and keeps the passing one with the lowest validation KLD. `pack_llama_eptp_data` in `<out_dir>/quantization_config.json` records the source, row count, and token count of each set.
 
 ## Evaluation Flags (`bench`)
 

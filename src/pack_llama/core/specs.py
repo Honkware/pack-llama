@@ -327,6 +327,8 @@ class QuantJobConfig:
     enable_cholesky_cache: bool = True
     enable_eptp: bool = False
     eptp_max_tensors: int = 48
+    eptp_min_kl_share: float = 0.75
+    eptp_zero_step: bool = False
     eptp_clip_ratio: float = 0.75
     eptp_patience: int = 8
     eptp_use_tile_cd: bool = False

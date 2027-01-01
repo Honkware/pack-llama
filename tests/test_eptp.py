@@ -18,6 +18,17 @@ def test_select_top_kl_tensors_share_and_cap() -> None:
     assert select_top_kl_tensors({}, max_tensors=10) == []
 
 
+def test_min_kl_share_default_keeps_old_selection_and_one_disables_it() -> None:
+    kl = {f"t{i}": 2.0**-i for i in range(12)}
+    kl["tiny"] = 1e-20
+    kl["zero"] = 0.0
+    assert select_top_kl_tensors(kl) == ["t0", "t1"]
+    assert select_top_kl_tensors(kl, min_kl_share=0.75) == ["t0", "t1"]
+    assert select_top_kl_tensors(kl, max_tensors=5, min_kl_share=1.0) == [f"t{i}" for i in range(5)]
+    # "tiny" is below the rounding of the running sum, so only a disabled stop reaches it.
+    assert select_top_kl_tensors(kl, min_kl_share=1.0) == [*(f"t{i}" for i in range(12)), "tiny"]
+
+
 def test_compute_eptp_target_weight_zero_drift_and_trust_region() -> None:
     torch.manual_seed(13)
     d_in, d_out = 16, 12

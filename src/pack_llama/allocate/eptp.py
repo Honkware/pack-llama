@@ -11,7 +11,7 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,10 @@ def select_top_kl_tensors(
     max_tensors: int = 48,
     min_kl_share: float = 0.75,
 ) -> list[str]:
-    """Select the highest-KL tensors covering at least `min_kl_share` of total KL, capped at `max_tensors`."""
+    """Select the highest-KL tensors covering at least `min_kl_share` of total KL, capped at `max_tensors`.
+
+    A share of 1.0 or more disables the share stop, leaving `max_tensors` as the only limit.
+    """
     if not tensor_kl or max_tensors <= 0:
         return []
     ranked = sorted(
@@ -44,7 +47,8 @@ def select_top_kl_tensors(
 
     selected: list[str] = []
     cum = 0.0
-    target = max(0.0, min(1.0, float(min_kl_share))) * total
+    share = float(min_kl_share)
+    target = max(0.0, share) * total if share < 1.0 else math.inf
     for name, kl in ranked:
         if kl <= 0.0:
             break
@@ -403,6 +407,36 @@ def _load_hf_model_for_eptp(ref_dir: Any, load_dev_map: dict[str, Any]) -> Any:
         raise (last_exc or ValueError(f"Could not load model from {ref_dir}")) from last_exc
 
 
+def _load_dense_tensors(
+    model: torch.nn.Module,
+    linears: dict[str, torch.nn.Linear],
+    load_key: Callable[[str], torch.Tensor | None],
+) -> int:
+    """Copy the checkpoint's unquantized tensors (norms, biases, embeddings) into the student.
+
+    `linears` already hold their decoded EXL3 weights. Returns the number of tensors loaded.
+    """
+    for name, mod in linears.items():
+        bias = load_key(f"{name}.bias")
+        if bias is not None and mod.bias is None:
+            mod.bias = torch.nn.Parameter(
+                bias.to(device=mod.weight.device, dtype=mod.weight.dtype), requires_grad=False
+            )
+    decoded = {f"{name}.weight" for name in linears}
+    loaded = 0
+    for name, param in model.named_parameters():
+        value = load_key(name) if name not in decoded else None
+        if value is None:
+            continue
+        if value.shape != param.shape:
+            raise ValueError(
+                f"{name}: checkpoint shape {tuple(value.shape)} != model {tuple(param.shape)}"
+            )
+        param.data.copy_(value)
+        loaded += 1
+    return loaded
+
+
 def run_exl3_eptp_job(
     out_dir: Any,
     ref_dir: Any,
@@ -427,6 +461,7 @@ def run_exl3_eptp_job(
     headroom_gb: float = 6.0,
     max_full_hin_dim: int = 8192,
     include_lm_head: bool = True,
+    zero_step: bool = False,
 ) -> dict[str, Any]:
     """Run selective Stage-5.5 post-polish EPTP re-packing with adaptive backtracking and dual-domain guard."""
     import gc
@@ -540,6 +575,8 @@ def run_exl3_eptp_job(
     q_meta: dict[str, tuple[float, bool, bool]] = {}
     linears: dict[str, torch.nn.Linear] = {}
     lm_head_key: str | None = None
+    lm_head_untied = False
+    embed_w = model.get_input_embeddings().weight
     for name, mod in model.named_modules():
         is_lm_head = name == "lm_head" or name.endswith(".lm_head")
         if not name or "embed_tokens" in name or (is_lm_head and not include_lm_head):
@@ -559,6 +596,10 @@ def run_exl3_eptp_job(
         linears[name] = mod
         if is_lm_head:
             lm_head_key = name
+            if mod.weight.data_ptr() == embed_w.data_ptr():
+                # The export stores the head and the embedding separately, so only the head is swapped.
+                mod.weight = torch.nn.Parameter(mod.weight.detach().clone())
+                lm_head_untied = True
         with torch.no_grad():
             w_unit = _reconstruct_exl3_unit_weight(
                 trellis.to(dev),
@@ -571,6 +612,7 @@ def run_exl3_eptp_job(
                 mod.weight.dtype
             )
             mod.weight.data.copy_(w_q.to(mod.weight.device))
+    dense_tensors_loaded = _load_dense_tensors(model, linears, _load_key)
 
     if stream_offloader is not None and hf_layers is not None:
         stream_offloader = StreamedBlockOffloader(list(hf_layers), dev)
@@ -777,6 +819,7 @@ def run_exl3_eptp_job(
     def _repack(key: str, w_star: torch.Tensor):
         mod = linears[key]
         prev_w = mod.weight.data.detach().clone()
+        prev_ctx = last_repack_ctx.pop(key, None)
         k_bits, mcg, mul1 = q_meta[key]
         d_in = int(w_star.shape[0])
         h_mat = _resolve_hin_for_repack(
@@ -853,6 +896,8 @@ def run_exl3_eptp_job(
             with torch.no_grad():
                 mod.weight.data.copy_(prev_w)
             _atomic_update_shard(shard_path, backup)
+            if prev_ctx is not None:
+                last_repack_ctx[key] = prev_ctx
 
         return _restore
 
@@ -920,6 +965,7 @@ def run_exl3_eptp_job(
             general_val_guard=general_val_guard,
             max_general_regress=max_general_regress,
             tile_cd_fn=_tile_cd_post_repack if use_tile_cd else None,
+            zero_step=zero_step,
         )
     finally:
         shard_cache.clear()
@@ -935,6 +981,11 @@ def run_exl3_eptp_job(
         "applied": bool(res["accepted_keys"]),
         "reason": "improved" if res["accepted_keys"] else "no_improvement",
         "selected_count": len(selected),
+        "min_kl_share": float(min_kl_share),
+        "tensor_kl": {k: tensor_kl[k] for k in selected},
+        "tensor_kl_total": sum(tensor_kl.values()),
+        "dense_tensors_loaded": dense_tensors_loaded,
+        "lm_head_untied": lm_head_untied,
         "streamed": bool(stream_offloader is not None),
         "use_tile_cd": bool(use_tile_cd),
         **res,
