@@ -20,6 +20,7 @@ from .dma import (
     _detect_total_ram_bytes,
     can_accumulate_on_gpu,
 )
+from .hz_guard import reject_exl3_path
 from .moe_hout import (
     _atomic_save_safetensors,
     _compute_moe_routing,
@@ -51,8 +52,10 @@ def _collect_yaqa_exl3_fallback(
     seed: int = 0,
     save_workers: int = 4,
     exl3_model: Any = None,
+    hz_weighted_hin: bool = False,
 ) -> int:
     """ExLlamaV3-backed YAQA/MoE H_out collector when transformers lacks the model class."""
+    reject_exl3_path(hz_weighted_hin)
     owns_model = False
     model = exl3_model
     if model is None:

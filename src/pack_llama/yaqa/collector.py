@@ -39,6 +39,7 @@ from .dma import (
     select_gpu_accum_devs,
 )
 from .flush import flush_all_devices, save_hessian_shards, stage_tensor_d2h
+from .hz_guard import reject_moe_and_stale_shards, reject_partial_ckpt, reject_stream_path
 from .moe_hout import (
     _compute_moe_routing,
     _discover_hf_moe_blocks,
@@ -115,6 +116,8 @@ def collect_yaqa_1pass(
     """
     from safetensors.torch import save_file
 
+    if hz_weighted_hin and backend != "exl3" and should_stream_yaqa_layers(model_dir):
+        reject_stream_path()
     yh = _import_yaqa_hessians()
 
     out_path = Path(out_dir)
@@ -201,6 +204,7 @@ def collect_yaqa_1pass(
                 temperature=temperature,
                 seed=seed,
                 save_workers=save_workers,
+                hz_weighted_hin=hz_weighted_hin,
             )
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
@@ -273,6 +277,7 @@ def collect_yaqa_1pass(
                 temperature=temperature,
                 seed=seed,
                 save_workers=save_workers,
+                hz_weighted_hin=hz_weighted_hin,
             )
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
@@ -364,6 +369,8 @@ def collect_yaqa_1pass(
 
     if not targets and not moe_blocks:
         raise RuntimeError("No decoder linear targets found")
+    resume_keys = [key for key, _mod in targets.values()] if resume else []
+    reject_moe_and_stale_shards(hz_weighted_hin, moe_blocks, out_path, resume_keys)
 
     pending_lm_head = bool(collect_lm_head_diag and lm_head_key is not None)
     pending_moe_blocks: list[tuple[str, int, Any]] = []
@@ -545,6 +552,7 @@ def collect_yaqa_1pass(
                     start_row = int(loaded_ckpt["completed_rows"])
                     loaded_tws = loaded_ckpt.get("tok_weight_sums") or {}
                     loaded_hhz = loaded_ckpt.get("hin_hz_packed") or {}
+                    reject_partial_ckpt(hz_weighted_hin, out_dims, loaded_hhz, ckpt_path)
                     for key in out_dims:
                         hout_packed[key].copy_(loaded_ckpt["hout_packed"][key])
                         hout_diag[key].copy_(loaded_ckpt["hout_diag"][key])
