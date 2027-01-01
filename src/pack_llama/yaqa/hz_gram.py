@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 
 from .shrinkage import compute_hz_token_weights
@@ -23,10 +25,13 @@ class SharedInputSnapshotCache:
 
     Projections fed by the same RMSNorm output (`q/k/v/attn_gate` or `gate/up`) share
     one detached tensor reference instead of holding 4-6 separate snapshots until backward.
+    Entries are held weakly so snapshots free layer-by-layer as backward hooks finish.
     """
 
     def __init__(self) -> None:
-        self._entries: dict[tuple[int, tuple[int, ...], tuple[int, ...], str, str], torch.Tensor] = {}
+        self._entries: weakref.WeakValueDictionary[
+            tuple[int, tuple[int, ...], tuple[int, ...], str, str], torch.Tensor
+        ] = weakref.WeakValueDictionary()
         self.hits: int = 0
         self.misses: int = 0
 

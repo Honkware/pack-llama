@@ -644,6 +644,8 @@ def collect_yaqa_1pass(
                 _hout_diag=hout_diag,
                 _tok_counts=tok_counts,
                 _tok_w_sums=tok_weight_sums,
+                _gc_active=gc_active,
+                _samples=samples,
             ):
                 is_diag_only = key in _diag_only_keys
                 collect_hz_full = key in _hin_hz_packed
@@ -659,6 +661,8 @@ def collect_yaqa_1pass(
                             x_snap = inp[0].detach()
                         else:
                             x_snap = None
+                        x_box: list[torch.Tensor | None] = [x_snap]
+                        del x_snap
 
                         def _bwd(grad: torch.Tensor):
                             tag = (_cur_step[0], _cur_step[1], key)
@@ -677,12 +681,13 @@ def collect_yaqa_1pass(
                             else:
                                 w_sum = float(n_g)
                             _tok_w_sums[key] += w_sum
-                            if x_snap is not None:
+                            xs = x_box[0]
+                            if xs is not None:
                                 if collect_hz_full:
                                     accumulate_hz_gram_inplace(
                                         _hin_hz_packed[key],
                                         _hin_hz_diag[key],
-                                        x_snap,
+                                        xs,
                                         g2,
                                         gamma=hz_weight_gamma,
                                         token_weights=w_use,
@@ -690,11 +695,14 @@ def collect_yaqa_1pass(
                                 elif collect_hz_diag_only:
                                     accumulate_hz_diag_inplace(
                                         _hin_hz_diag[key],
-                                        x_snap,
+                                        xs,
                                         g2,
                                         gamma=hz_weight_gamma,
                                         token_weights=w_use,
                                     )
+                                if _gc_active or _cur_step[1] >= _samples - 1:
+                                    x_box[0] = None
+                            del xs
                             if is_diag_only:
                                 d_acc = g2.float().square().sum(dim=0)
                                 _hout_diag[key].add_(d_acc.to(_hout_diag[key].device))

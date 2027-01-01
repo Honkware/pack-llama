@@ -84,7 +84,19 @@ def test_shared_input_snapshot_cache_deduplicates_shared_storage() -> None:
     assert cache.misses == 2
     assert cache.size == 2
 
+    import gc
+
     cache.clear()
+    assert cache.size == 0
+
+    # Weak eviction: once all caller refs drop, entries are reclaimed without calling clear().
+    s1 = cache.capture(x_norm)
+    s2 = cache.capture(x_norm)
+    assert s2 is s1 and cache.size == 1
+    del s1
+    assert cache.size == 1
+    del s2
+    gc.collect()
     assert cache.size == 0
 
 
