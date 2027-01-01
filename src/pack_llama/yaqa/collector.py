@@ -611,6 +611,7 @@ def collect_yaqa_1pass(
                 avail_ram_bytes=avail_bytes,
             ):
                 sync_ckpt = True
+                eff_ckpt_min_interval_s = max(eff_ckpt_min_interval_s, 1800.0)
                 print(
                     " -- [yaqa_fast] RAM too tight for two HZ checkpoint snapshots; "
                     "using synchronous partial checkpoints",
@@ -1014,7 +1015,7 @@ def collect_yaqa_1pass(
                                 ckpt_payload["hin_hz_diag"] = hin_hz_diag
                             if ckpt_writer.submit(ckpt_path, ckpt_payload):
                                 last_ckpt_rows = rows_done
-                                last_ckpt_t = now_mono
+                                last_ckpt_t = time.monotonic()
                                 print(
                                     f" -- [yaqa_fast] Queued partial checkpoint "
                                     f"{ckpt_path.name} at row {rows_done}/{total_rows}",
