@@ -12,21 +12,54 @@ from typing import Any
 
 import torch
 
+from .hz_gram import should_collect_hz_for_dim
+
 _MIN_RAM_BUDGET_BYTES = 2 * 1024**3
 
 
-def _detect_available_ram_bytes() -> int:
-    """Detect available host RAM in bytes from /proc/meminfo or sysconf."""
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
+def _read_cgroup_v2_available_ram_bytes(cgroup_dir: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Read available container RAM from cgroup v2 (`memory.max - memory.current`), if bounded."""
+    max_p = cgroup_dir / "memory.max"
+    cur_p = cgroup_dir / "memory.current"
+    if not (max_p.is_file() and cur_p.is_file()):
+        return None
+    try:
+        raw_max = max_p.read_text(encoding="utf-8").strip()
+        if not raw_max or raw_max == "max":
+            return None
+        mem_max = int(raw_max)
+        mem_cur = int(cur_p.read_text(encoding="utf-8").strip())
+        if mem_max <= 0:
+            return None
+        return max(0, mem_max - max(0, mem_cur))
+    except (OSError, ValueError):
+        return None
+
+
+def _detect_available_ram_bytes(
+    *,
+    cgroup_dir: Path = Path("/sys/fs/cgroup"),
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int:
+    """Detect available host/container RAM in bytes via cgroup v2, /proc/meminfo, or sysconf."""
+    cgroup_avail = _read_cgroup_v2_available_ram_bytes(cgroup_dir)
+    meminfo_avail: int | None = None
+    if meminfo_path.is_file():
         try:
-            for line in meminfo.read_text(encoding="utf-8").splitlines():
+            for line in meminfo_path.read_text(encoding="utf-8").splitlines():
                 if line.startswith("MemAvailable:"):
                     parts = line.split()
                     if len(parts) >= 2:
-                        return int(parts[1]) * 1024
+                        meminfo_avail = int(parts[1]) * 1024
+                        break
         except OSError as exc:
             print(f"[yaqa_fast] /proc/meminfo read failed: {exc}", file=sys.stderr)
+    if cgroup_avail is not None and meminfo_avail is not None:
+        return min(cgroup_avail, meminfo_avail)
+    if cgroup_avail is not None:
+        return cgroup_avail
+    if meminfo_avail is not None:
+        return meminfo_avail
     try:
         pages = os.sysconf("SC_AVPHYS_PAGES")
         page_size = os.sysconf("SC_PAGE_SIZE")
@@ -89,13 +122,15 @@ def plan_yaqa_ram_batches(
     hz_dims: dict[str, int] | None = None,
     hz_elem_bytes: int = 2,
     hz_accum_on_gpu: bool = False,
+    hz_max_in_dim: int = 0,
+    hz_immediate_gram: bool = False,
 ) -> tuple[list[list[str]], int]:
     """Plan 1-pass or multi-pass YAQA target batches fitting host RAM.
 
     `hz_dims` maps target name to `in_features` when HZ input Hessians are collected.
-    Their accumulators and staged rows (`hz_elem_bytes` per element) then count too, and
-    a tensor that cannot fit the budget alone raises. `hz_accum_on_gpu` states that a
-    single pass over all targets keeps every accumulator in VRAM.
+    Targets with `in_features > hz_max_in_dim` (when `hz_max_in_dim > 0`) are skipped from
+    HZ accounting. When `hz_immediate_gram=True`, staged HZ row bytes are 0 because Gram
+    accumulation runs immediately during backward.
     """
     req_flush = max(1, int(requested_flush_rows))
     if not target_dims:
@@ -114,11 +149,13 @@ def plan_yaqa_ram_batches(
     if not hz_dims:
         return plan, flush
 
+    eff_hz_elem = 0 if hz_immediate_gram else max(0, int(hz_elem_bytes))
     hz_costs: list[tuple[str, int, int]] = []
     for name, acc, stage in costs:
-        k_in = int(hz_dims.get(name, 0))
-        hz_acc = _packed_accum_bytes(k_in)
-        hz_costs.append((name, acc + hz_acc, stage + k_in * row_tokens * int(hz_elem_bytes)))
+        k_raw = int(hz_dims.get(name, 0))
+        k_in = k_raw if (k_raw > 0 and should_collect_hz_for_dim(k_raw, hz_max_in_dim)) else 0
+        hz_acc = _packed_accum_bytes(k_in) if k_in > 0 else 0
+        hz_costs.append((name, acc + hz_acc, stage + k_in * row_tokens * eff_hz_elem))
 
     # Keep the output-only plan whenever it also holds the HZ bytes: a different flush
     # window changes FP32 summation order, so a fitting run must not be re-planned.
@@ -132,7 +169,12 @@ def plan_yaqa_ram_batches(
 
     name, acc, stage = max(hz_costs, key=lambda c: c[1] + c[2])
     if acc + stage > budget:
-        hz_acc = _packed_accum_bytes(int(hz_dims.get(name, 0)))
+        k_raw = int(hz_dims.get(name, 0))
+        hz_acc = (
+            _packed_accum_bytes(k_raw)
+            if (k_raw > 0 and should_collect_hz_for_dim(k_raw, hz_max_in_dim))
+            else 0
+        )
         raise RuntimeError(
             f"HZ Hessian collection cannot fit tensor {name!r} (in_features={hz_dims.get(name, 0)}) "
             f"in host RAM: HZ accumulator {hz_acc} bytes, all accumulators {acc} bytes, one staged "
@@ -208,6 +250,7 @@ def select_gpu_accum_devs(
     diag_only_keys: set[str],
     *,
     hz_seq_len: int = 0,
+    hz_max_in_dim: int = 8192,
 ) -> set[int]:
     """Return CUDA devices whose free VRAM holds all their accumulators (`hz_seq_len` > 0: HZ on)."""
     selected: set[int] = set()
@@ -219,11 +262,15 @@ def select_gpu_accum_devs(
         hz_dims: list[tuple[str, int]] = []
         snapshot_bytes = 0
         if hz_seq_len > 0:
-            hz_dims = [(key, int(m.in_features)) for _n, key, m in items]
+            hz_items = [
+                (key, int(m.in_features), m)
+                for _n, key, m in items
+                if should_collect_hz_for_dim(int(m.in_features), hz_max_in_dim)
+            ]
+            hz_dims = [(key, k_in) for key, k_in, _m in hz_items]
             # Upper bound: modules fed by one tensor (q/k/v) share its storage.
             snapshot_bytes = sum(
-                int(m.in_features) * hz_seq_len * int(m.weight.element_size())
-                for _n, _k, m in items
+                k_in * hz_seq_len * int(m.weight.element_size()) for _k, k_in, m in hz_items
             )
         try:
             free_vram, _tot_vram = torch.cuda.mem_get_info(torch.device(f"cuda:{d}"))
@@ -257,6 +304,8 @@ def plan_collection_passes(
     requested_flush_rows: int,
     samples: int,
     hz_weighted_hin: bool,
+    hz_max_in_dim: int = 8192,
+    hz_immediate_gram: bool = True,
 ) -> tuple[list[list[str]], int]:
     """Plan collector passes for `{name: (key, module)}`, counting HZ bytes when HZ is on."""
     diag_keys = {key for key, _m in targets.values() if key.endswith(diag_only_suffixes)}
@@ -265,18 +314,29 @@ def plan_collection_passes(
         for name, (key, mod) in targets.items()
     ]
     hz_dims: dict[str, int] | None = None
-    elem_bytes = 2
+    elem_bytes = 0 if hz_immediate_gram else 2
     on_gpu = False
     if hz_weighted_hin:
-        hz_dims = {name: int(mod.in_features) for name, (_key, mod) in targets.items()}
-        # CUDA rows are staged as BF16; rows from CPU-resident modules stay FP32.
-        if any(mod.weight.device.type != "cuda" for _key, mod in targets.values()):
+        hz_dims = {
+            name: int(mod.in_features)
+            for name, (_key, mod) in targets.items()
+            if should_collect_hz_for_dim(int(mod.in_features), hz_max_in_dim)
+        }
+        if not hz_immediate_gram and any(
+            mod.weight.device.type != "cuda" for _key, mod in targets.values()
+        ):
             elem_bytes = 4
         by_dev = {
             d: items for d, items in group_targets_by_device(targets, devices).items() if items
         }
         if by_dev and min(by_dev) >= 0 and torch.cuda.is_available():
-            selected = select_gpu_accum_devs(by_dev, list(by_dev), diag_keys, hz_seq_len=seq_len)
+            selected = select_gpu_accum_devs(
+                by_dev,
+                list(by_dev),
+                diag_keys,
+                hz_seq_len=seq_len,
+                hz_max_in_dim=hz_max_in_dim,
+            )
             on_gpu = selected == set(by_dev)
     return plan_yaqa_ram_batches(
         dims,
@@ -287,6 +347,8 @@ def plan_collection_passes(
         hz_dims=hz_dims,
         hz_elem_bytes=elem_bytes,
         hz_accum_on_gpu=on_gpu,
+        hz_max_in_dim=hz_max_in_dim,
+        hz_immediate_gram=hz_immediate_gram,
     )
 
 

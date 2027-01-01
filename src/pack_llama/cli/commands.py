@@ -101,7 +101,13 @@ def _build_quant_cfg(
         "hz_weighted_hin": True if getattr(args, "hz_weighted_hin", False) else None,
         "hz_weight_gamma": getattr(args, "hz_weight_gamma", None),
         "hz_hin_beta": getattr(args, "hz_hin_beta", None),
+        "hz_max_in_dim": getattr(args, "hz_max_in_dim", None),
         "fastkron": True if getattr(args, "enable_fastkron", False) else None,
+        "stop_after": getattr(args, "stop_after", None),
+        "polish_from": getattr(args, "polish_from", None),
+        "polish_resume": True if getattr(args, "polish_resume", False) else None,
+        "polish_ckpt_every": getattr(args, "polish_ckpt_every", None),
+        "telemetry_jsonl": getattr(args, "telemetry_jsonl", None),
         "eptp_enabled": True if args.enable_eptp else None,
         "eptp_max_tensors": getattr(args, "eptp_max_tensors", None),
         "eptp_min_kl_share": getattr(args, "eptp_min_kl_share", None),
@@ -207,6 +213,7 @@ def _build_quant_cfg(
         hz_weighted_hin=bool(resolved["hz_weighted_hin"]),
         hz_weight_gamma=float(resolved["hz_weight_gamma"]),
         hz_hin_beta=float(resolved["hz_hin_beta"]),
+        hz_max_in_dim=int(resolved["hz_max_in_dim"]),
         enable_fastkron=bool(resolved["fastkron"]),
         polish_onpolicy_frac=resolved_frac,
         disable_onq=bool(resolved["disable_onq"]),
@@ -220,6 +227,13 @@ def _build_quant_cfg(
             float(resolved["polish_max_general_regress"])
             if resolved.get("polish_max_general_regress") is not None
             else None
+        ),
+        polish_from=Path(resolved["polish_from"]) if resolved.get("polish_from") else None,
+        polish_resume=bool(resolved["polish_resume"]),
+        polish_ckpt_every=int(resolved["polish_ckpt_every"]),
+        stop_after=str(resolved["stop_after"]) if resolved.get("stop_after") else None,
+        telemetry_jsonl=(
+            Path(resolved["telemetry_jsonl"]) if resolved.get("telemetry_jsonl") else None
         ),
         hout_pr_target=float(resolved["hout_pr_target"]),
         hout_rho_max=float(resolved["hout_rho_max"]),
@@ -394,6 +408,17 @@ def cmd_yaqa(args: argparse.Namespace) -> int:
         bool(getattr(args, "hz_weighted_hin", False)) or float(args.hz_weight_gamma) != 0.5
     ):
         yaqa_extra["hz_weight_gamma"] = float(args.hz_weight_gamma)
+    yaqa_optional: dict[str, Any] = {}
+    if getattr(args, "max_ram_gb", None) is not None:
+        yaqa_optional["max_ram_gb"] = float(args.max_ram_gb)
+    if getattr(args, "hz_max_in_dim", None) is not None:
+        hz_dim = int(args.hz_max_in_dim)
+        if bool(getattr(args, "hz_weighted_hin", False)) or hz_dim != 8192:
+            yaqa_optional["hz_max_in_dim"] = hz_dim
+    if yaqa_optional:
+        from ..runner.stage_control import filter_callable_kwargs
+
+        yaqa_extra.update(filter_callable_kwargs(run_fast_yaqa_hessians, yaqa_optional))
     res = run_fast_yaqa_hessians(
         args.model_dir,
         args.cal_data,

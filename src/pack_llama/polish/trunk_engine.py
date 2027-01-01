@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,13 @@ from .autograd import (
     clear_autograd_scratch_caches,
     evaluate_polish_rollback,
     should_run_polish,
+)
+from .layer_teacher import (
+    build_polish_checkpoint_state,
+    emit_polish_telemetry,
+    load_polish_checkpoint,
+    restore_polish_checkpoint_state,
+    save_polish_checkpoint,
 )
 from .loss_stream import (
     cap_batches_for_oom,
@@ -127,6 +134,10 @@ def run_exl3_torch_polish(
     max_norm_delta: float | None = None,
     norm_lr_mult: float | None = None,
     prompt_token_weight: float = 0.15,
+    polish_ckpt_path: Path | str | None = None,
+    polish_resume: bool = False,
+    polish_ckpt_every: int = 16,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Differentiable PyTorch-autograd skewed-FKL scale polish for stock EXL3 checkpoints.
 
@@ -158,46 +169,29 @@ def run_exl3_torch_polish(
     ref_path = Path(ref_dir)
     if is_trait_trunk_architecture(root) or is_trait_trunk_architecture(ref_path):
         eff_q4_slice = (
-            int(slice_cols)
-            if slice_cols is not None
-            else int(recommend_stage5_tuning()["slice_cols"])
+            int(slice_cols) if slice_cols is not None else int(recommend_stage5_tuning()["slice_cols"])
         )
         q4_hp = resolve_bitrate_polish_hparams(bits)
         q4_max_steps = 48 if str(mode).lower() == "deep" else 24
         return run_trait_trunk_polish(
-            root,
-            ref_path,
-            bits=bits,
-            train_batches=train_batches,
-            val_batches=val_batches,
-            mode=mode,
-            steps=min(int(q4_hp["steps"] if steps is None else steps), q4_max_steps),
-            warmup_steps=min(
-                int(q4_hp["warmup_steps"] if warmup_steps is None else warmup_steps), 4
-            ),
+            root, ref_path, bits=bits, train_batches=train_batches, val_batches=val_batches,
+            mode=mode, steps=min(int(q4_hp["steps"] if steps is None else steps), q4_max_steps),
+            warmup_steps=min(int(q4_hp["warmup_steps"] if warmup_steps is None else warmup_steps), 4),
             grad_accum=min(int(grad_accum), 4),
             anchor_wd=float(q4_hp["l2_anchor"] if anchor_wd is None else anchor_wd),
             eval_every=min(int(q4_hp["eval_every"] if eval_every is None else eval_every), 8),
-            val_eval_limit=8,
-            alpha=alpha,
-            chunk_size=chunk_size,
-            shuffle_seed=shuffle_seed,
-            force=force,
-            ulp_snap=ulp_snap,
-            slice_cols=eff_q4_slice,
-            teacher_cache_path=teacher_cache_path,
-            device=device,
-            output_multiplier=output_multiplier,
-            final_logit_softcapping=final_logit_softcapping,
+            val_eval_limit=8, alpha=alpha, chunk_size=chunk_size, shuffle_seed=shuffle_seed,
+            force=force, ulp_snap=ulp_snap, slice_cols=eff_q4_slice,
+            teacher_cache_path=teacher_cache_path, device=device,
+            output_multiplier=output_multiplier, final_logit_softcapping=final_logit_softcapping,
             compressed_linear_cls=_CompressedEXL3Linear,
             collect_teacher_fn=_collect_streamed_teacher_pre_head,
             micro_batch_size=int(micro_batch_size) if int(micro_batch_size) > 1 else None,
-            token_weights=token_weights,
-            cal_data_path=cal_data_path,
-            row_pool_labels=row_pool_labels,
-            auto_polish_mix=auto_polish_mix,
-            polish_onpolicy_frac=polish_onpolicy_frac,
-            disable_onq=disable_onq,
+            token_weights=token_weights, cal_data_path=cal_data_path,
+            row_pool_labels=row_pool_labels, auto_polish_mix=auto_polish_mix,
+            polish_onpolicy_frac=polish_onpolicy_frac, disable_onq=disable_onq,
+            polish_ckpt_path=polish_ckpt_path, polish_resume=polish_resume,
+            polish_ckpt_every=polish_ckpt_every, telemetry_cb=telemetry_cb,
         )
 
     dev = (
@@ -717,14 +711,26 @@ def run_exl3_torch_polish(
         def _oom_receipt() -> dict[str, Any]:
             assert lm_head_w is not None
             return oom_ladder_receipt(
-                oom_ladder,
-                ckpt_stride=cur_ckpt_stride,
-                mbs=mbs,
-                lm_head_w=lm_head_w,
-                batches=train_batches,
+                oom_ladder, ckpt_stride=cur_ckpt_stride, mbs=mbs, lm_head_w=lm_head_w, batches=train_batches
             )
 
-        for step in range(total_steps):
+        def _record_oom(step_idx: int, action: str) -> None:
+            oom_ladder.append(f"step={step_idx + 1} {action}")
+            rc = _oom_receipt()
+            log_oom_ladder_step(rc)
+            emit_polish_telemetry(telemetry_cb, "polish_oom_step", {"step": step_idx + 1, "action": action, **rc})
+
+        start_step = 0
+        if polish_resume and polish_ckpt_path is not None:
+            ckpt = load_polish_checkpoint(polish_ckpt_path)
+            if ckpt is not None:
+                start_step, batch_cursor, best_step = restore_polish_checkpoint_state(
+                    ckpt, trainable=trainable, opt=opt, sched=sched, best_kld=best_kld,
+                    best_state=best_state, oom_ladder=oom_ladder, losses=losses,
+                    val_history=val_history, ema_grads=ema_grads, ema_grad_sq=ema_grad_sq,
+                )
+
+        for step in range(start_step, total_steps):
             while True:
                 opt.zero_grad(set_to_none=True)
                 step_loss = 0.0
@@ -826,24 +832,23 @@ def run_exl3_torch_polish(
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     if not use_stream and cur_ckpt_stride > 1:
-                        oom_ladder.append(f"step={step + 1} ckpt_stride {cur_ckpt_stride}->1")
+                        prev_stride = cur_ckpt_stride
                         cur_ckpt_stride = 1
                         set_decoder_ckpt_stride(teacher, 1)
-                        log_oom_ladder_step(_oom_receipt())
+                        _record_oom(step, f"ckpt_stride {prev_stride}->1")
                         batch_cursor = saved_cursor
                         continue
                     if mbs > 1:
-                        oom_ladder.append(f"step={step + 1} mbs {mbs}->{mbs // 2}")
+                        prev_mbs = mbs
                         mbs = max(1, mbs // 2)
-                        log_oom_ladder_step(_oom_receipt())
+                        _record_oom(step, f"mbs {prev_mbs}->{mbs}")
                         batch_cursor = saved_cursor
                         continue
                     if lm_head_w is not None and lm_head_w.is_cuda:
                         lm_head_w = lm_head_w.cpu()
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
-                        oom_ladder.append(f"step={step + 1} lm_head to cpu")
-                        log_oom_ladder_step(_oom_receipt())
+                        _record_oom(step, "lm_head to cpu")
                         batch_cursor = saved_cursor
                         continue
                     cur_max_seq = max((int(b.shape[-1]) for b in train_batches), default=0)
@@ -860,8 +865,7 @@ def run_exl3_torch_polish(
                         if capped_th is not None:
                             teacher_train = capped_th
                         oom_capped_rows += n_cap
-                        oom_ladder.append(f"step={step + 1} row cap {cap_target} on {n_cap} rows")
-                        log_oom_ladder_step(_oom_receipt())
+                        _record_oom(step, f"row cap {cap_target} on {n_cap} rows")
                         batch_cursor = saved_cursor
                         continue
                     raise
@@ -923,6 +927,23 @@ def run_exl3_torch_polish(
                     best_state = {k: p.detach().clone() for k, p, *_ in trainable}
                     best_step = step + 1
                     loop_rate_after = cand_loop
+
+            emit_polish_telemetry(
+                telemetry_cb, "polish_step",
+                {"step": step + 1, "total_steps": total_steps, "loss": step_loss, "best_val_kld": dict(best_kld)},
+            )
+            if polish_ckpt_path is not None and polish_ckpt_every > 0 and (
+                ((step + 1) % int(polish_ckpt_every) == 0) or (step + 1 == total_steps)
+            ):
+                save_polish_checkpoint(
+                    polish_ckpt_path,
+                    build_polish_checkpoint_state(
+                        trainable=trainable, opt=opt, sched=sched, step=step + 1,
+                        batch_cursor=batch_cursor, best_val_kld=best_kld, best_state=best_state,
+                        best_step=best_step, oom_ladder=oom_ladder, losses=losses,
+                        val_history=val_history, ema_grads=ema_grads, ema_grad_sq=ema_grad_sq,
+                    ),
+                )
 
         # Restore best held-out snapshot and run continuous Pareto general-domain alpha-blend guard.
         with torch.no_grad():

@@ -50,6 +50,9 @@ class PolishEngineConfig:
     stream_layers: bool = False
     auto_polish_mix: bool = True
     disable_onq: bool = False
+    polish_ckpt_path: Path | str | None = None
+    polish_resume: bool = False
+    polish_ckpt_every: int = 16
 
 
 class PolishEngine:

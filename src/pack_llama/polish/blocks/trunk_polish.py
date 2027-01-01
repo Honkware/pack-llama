@@ -24,6 +24,13 @@ from ..autograd import (
     chunked_skewed_fkl,
     should_run_polish,
 )
+from ..layer_teacher import (
+    build_polish_checkpoint_state,
+    emit_polish_telemetry,
+    load_polish_checkpoint,
+    restore_polish_checkpoint_state,
+    save_polish_checkpoint,
+)
 from ..loss_stream import (
     align_token_weights_for_batch,
     cap_batches_for_oom,
@@ -114,6 +121,10 @@ def run_trait_trunk_polish(
     auto_polish_mix: bool = True,
     polish_onpolicy_frac: float | None = None,
     disable_onq: bool = False,
+    polish_ckpt_path: Path | str | None = None,
+    polish_resume: bool = False,
+    polish_ckpt_every: int = 16,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Native compressed-EXL3 differentiable polish for Qwen4 / Qwen4Exp checkpoints."""
     if mode == "off" or not should_run_polish(bits, force=force):
@@ -537,7 +548,26 @@ def run_trait_trunk_polish(
             batches=train_batches,
         )
 
-    for step in range(total_steps):
+    start_step = 0
+    best_step = 0
+    val_history_trait: list[dict[str, Any]] = []
+    if polish_resume and polish_ckpt_path is not None:
+        ckpt = load_polish_checkpoint(polish_ckpt_path)
+        if ckpt is not None:
+            start_step, cursor, best_step = restore_polish_checkpoint_state(
+                ckpt,
+                trainable=trainable,
+                opt=opt,
+                sched=sched,
+                best_kld=best_kld,
+                best_state=best_state,
+                oom_ladder=oom_ladder,
+                losses=losses,
+                val_history=val_history_trait,
+                ema_grads=ema_grads,
+            )
+
+    for step in range(start_step, total_steps):
         step_indices = [train_order[(cursor + j) % n_train] for j in range(accum)]
         while True:
             opt.zero_grad(set_to_none=True)
@@ -652,12 +682,18 @@ def run_trait_trunk_polish(
                     torch.cuda.empty_cache()
                 if cur_mbs > 1 or cur_stride > 1:
                     if cur_mbs > 1:
-                        oom_ladder.append(f"step={step + 1} mbs {cur_mbs}->{cur_mbs // 2}")
+                        action = f"mbs {cur_mbs}->{cur_mbs // 2}"
+                        oom_ladder.append(f"step={step + 1} {action}")
                         cur_mbs = max(1, cur_mbs // 2)
                     else:
-                        oom_ladder.append(f"step={step + 1} ckpt_stride {cur_stride}->1")
+                        action = f"ckpt_stride {cur_stride}->1"
+                        oom_ladder.append(f"step={step + 1} {action}")
                         cur_stride = 1
-                    log_oom_ladder_step(_oom_receipt())
+                    rc = _oom_receipt()
+                    log_oom_ladder_step(rc)
+                    emit_polish_telemetry(
+                        telemetry_cb, "polish_oom_step", {"step": step + 1, "action": action, **rc}
+                    )
                     print(
                         f"[qwen4-polish] OOM at step={step + 1}; retrying with "
                         f"mbs={cur_mbs} ckpt_stride={cur_stride}",
@@ -675,8 +711,13 @@ def run_trait_trunk_polish(
                     eff_token_weights = capped_tw
                     if capped_th is not None:
                         teacher_train = capped_th
-                    oom_ladder.append(f"step={step + 1} row cap 4096 on {n_cap} rows")
-                    log_oom_ladder_step(_oom_receipt())
+                    action = f"row cap 4096 on {n_cap} rows"
+                    oom_ladder.append(f"step={step + 1} {action}")
+                    rc = _oom_receipt()
+                    log_oom_ladder_step(rc)
+                    emit_polish_telemetry(
+                        telemetry_cb, "polish_oom_step", {"step": step + 1, "action": action, **rc}
+                    )
                     continue
                 raise PolishOutOfMemoryError("train", teacher_mode, exc) from exc
         cursor += accum
@@ -736,12 +777,46 @@ def run_trait_trunk_polish(
                 if improved:
                     best_kld = dict(cand_kld)
                     best_state = {k: p.detach().clone() for k, p, *_ in trainable}
+                    best_step = step + 1
                 msg += (
                     f" | val_mean={cand_kld['mean']:.5f} val_med={cand_kld['med']:.5f} "
                     f"val_p99={cand_kld['p99']:.5f} best={best_kld['mean']:.5f}"
                     f"{' *' if improved else ''}"
                 )
             print(msg, flush=True)
+
+        emit_polish_telemetry(
+            telemetry_cb,
+            "polish_step",
+            {
+                "step": step + 1,
+                "total_steps": total_steps,
+                "loss": step_loss,
+                "best_val_kld": dict(best_kld),
+            },
+        )
+        if (
+            polish_ckpt_path is not None
+            and polish_ckpt_every > 0
+            and (((step + 1) % int(polish_ckpt_every) == 0) or (step + 1 == total_steps))
+        ):
+            save_polish_checkpoint(
+                polish_ckpt_path,
+                build_polish_checkpoint_state(
+                    trainable=trainable,
+                    opt=opt,
+                    sched=sched,
+                    step=step + 1,
+                    batch_cursor=cursor,
+                    best_val_kld=best_kld,
+                    best_state=best_state,
+                    best_step=best_step,
+                    oom_ladder=oom_ladder,
+                    losses=losses,
+                    val_history=val_history_trait,
+                    ema_grads=ema_grads,
+                ),
+            )
 
     val_ple_cache.clear()
 

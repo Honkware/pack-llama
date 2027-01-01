@@ -10,6 +10,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from pack_llama.bench.release_stats import (
+    compute_conversation_bootstrap_ci as compute_conversation_bootstrap_ci,
+)
+from pack_llama.bench.release_stats import (
+    compute_hm_flip_from_logits as compute_hm_flip_from_logits,
+)
+from pack_llama.bench.release_stats import (
+    evaluate_release_tier as evaluate_release_tier,
+)
+
 from .verify_metrics import compute_ppl_from_nll, detect_reasoning_loop
 
 

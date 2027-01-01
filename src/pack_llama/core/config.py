@@ -85,6 +85,7 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "collect_lm_head_diag",
             "hz_weighted_hin",
             "hz_weight_gamma",
+            "hz_max_in_dim",
         }
     ),
     "alloc": frozenset(
@@ -136,6 +137,9 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "train_data",
             "general_val",
             "max_general_regress",
+            "polish_from",
+            "polish_resume",
+            "polish_ckpt_every",
         }
     ),
     "eptp": frozenset(
@@ -150,7 +154,9 @@ ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "general_val_guard",
         }
     ),
-    "runtime": frozenset({"no_swap", "resume", "checkpoint_interval"}),
+    "runtime": frozenset(
+        {"no_swap", "resume", "checkpoint_interval", "stop_after", "telemetry_jsonl"}
+    ),
 }
 
 BUILT_IN_DEFAULTS: dict[str, Any] = {
@@ -178,6 +184,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "collect_lm_head_diag": True,
     "hz_weighted_hin": False,
     "hz_weight_gamma": 0.5,
+    "hz_max_in_dim": 8192,
     "recipe": None,
     "hessians_dir": None,
     "one_sided_hout": False,
@@ -217,6 +224,9 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "polish_train_data": None,
     "polish_general_val": None,
     "polish_max_general_regress": None,
+    "polish_from": None,
+    "polish_resume": False,
+    "polish_ckpt_every": 16,
     "eptp_enabled": False,
     "eptp_max_tensors": 48,
     "eptp_min_kl_share": 0.75,
@@ -228,6 +238,8 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "no_swap": False,
     "checkpoint_interval": None,
     "resume": False,
+    "stop_after": None,
+    "telemetry_jsonl": None,
 }
 
 # Map (section, key) -> flat internal key.
@@ -242,6 +254,7 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("cal", "collect_lm_head_diag"): "collect_lm_head_diag",
     ("cal", "hz_weighted_hin"): "hz_weighted_hin",
     ("cal", "hz_weight_gamma"): "hz_weight_gamma",
+    ("cal", "hz_max_in_dim"): "hz_max_in_dim",
     ("alloc", "recipe"): "recipe",
     ("alloc", "hessians_dir"): "hessians_dir",
     ("alloc", "one_sided_hout"): "one_sided_hout",
@@ -281,6 +294,9 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("polish", "train_data"): "polish_train_data",
     ("polish", "general_val"): "polish_general_val",
     ("polish", "max_general_regress"): "polish_max_general_regress",
+    ("polish", "polish_from"): "polish_from",
+    ("polish", "polish_resume"): "polish_resume",
+    ("polish", "polish_ckpt_every"): "polish_ckpt_every",
     ("eptp", "enabled"): "eptp_enabled",
     ("eptp", "max_tensors"): "eptp_max_tensors",
     ("eptp", "min_kl_share"): "eptp_min_kl_share",
@@ -292,6 +308,8 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("runtime", "no_swap"): "no_swap",
     ("runtime", "checkpoint_interval"): "checkpoint_interval",
     ("runtime", "resume"): "resume",
+    ("runtime", "stop_after"): "stop_after",
+    ("runtime", "telemetry_jsonl"): "telemetry_jsonl",
 }
 
 
@@ -449,6 +467,7 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "collect_lm_head_diag": bool(resolved.get("collect_lm_head_diag", True)),
             "hz_weighted_hin": bool(resolved.get("hz_weighted_hin", False)),
             "hz_weight_gamma": float(resolved.get("hz_weight_gamma", 0.5)),
+            "hz_max_in_dim": int(resolved.get("hz_max_in_dim", 8192)),
         },
         "alloc": {
             "recipe": str(resolved["recipe"]) if resolved.get("recipe") is not None else None,
@@ -516,6 +535,13 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
                 if resolved.get("polish_max_general_regress") is not None
                 else {}
             ),
+            **(
+                {"polish_from": str(resolved["polish_from"])}
+                if resolved.get("polish_from") is not None
+                else {}
+            ),
+            "polish_resume": bool(resolved.get("polish_resume", False)),
+            "polish_ckpt_every": int(resolved.get("polish_ckpt_every", 16)),
         },
         "eptp": {
             "enabled": bool(resolved.get("eptp_enabled", False)),
@@ -533,6 +559,16 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             **(
                 {"checkpoint_interval": int(resolved["checkpoint_interval"])}
                 if resolved.get("checkpoint_interval") is not None
+                else {}
+            ),
+            **(
+                {"stop_after": str(resolved["stop_after"])}
+                if resolved.get("stop_after") is not None
+                else {}
+            ),
+            **(
+                {"telemetry_jsonl": str(resolved["telemetry_jsonl"])}
+                if resolved.get("telemetry_jsonl") is not None
                 else {}
             ),
         },
@@ -657,13 +693,19 @@ def resolved_job_config(
         "polish_train_data": cfg.polish_train_data,
         "polish_general_val": cfg.polish_general_val,
         "polish_max_general_regress": cfg.polish_max_general_regress,
+        "polish_from": cfg.polish_from,
+        "polish_resume": cfg.polish_resume,
+        "polish_ckpt_every": cfg.polish_ckpt_every,
         "eptp_enabled": cfg.enable_eptp,
         "eptp_max_tensors": cfg.eptp_max_tensors,
         "eptp_min_kl_share": cfg.eptp_min_kl_share,
         "eptp_zero_step": cfg.eptp_zero_step,
+        "hz_max_in_dim": cfg.hz_max_in_dim,
         "no_swap": cfg.no_swap,
         "checkpoint_interval": cfg.checkpoint_interval,
         "resume": cfg.resume,
+        "stop_after": cfg.stop_after,
+        "telemetry_jsonl": cfg.telemetry_jsonl,
     }
 
 

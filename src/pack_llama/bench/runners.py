@@ -393,3 +393,57 @@ def evaluate_vlm_batches(
     summary["n_tokens"] = float(sum(b["n_tokens"] for b in per_batch))
     summary["n_vis_dep_tokens"] = float(sum(b["n_vis_dep_tokens"] for b in per_batch))
     return summary
+
+
+def write_release_summary(
+    out_path: Path | str,
+    scores: dict[str, Any],
+    targets: dict[str, Any],
+    *,
+    wiki_slack: float = 0.02,
+    selfgen_slack: float = 0.03,
+    selfgen_ci: dict[str, Any] | None = None,
+    hm_flip: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate release tier verdict and atomically write a structured JSON release summary."""
+    from .stats import evaluate_release_tier
+
+    eff_scores = dict(scores)
+    if (
+        selfgen_ci is not None
+        and "selfgen_ci_low" not in eff_scores
+        and selfgen_ci.get("ci_low") is not None
+    ):
+        eff_scores["selfgen_ci_low"] = float(selfgen_ci["ci_low"])
+    if (
+        hm_flip is not None
+        and "hm_flip" not in eff_scores
+        and hm_flip.get("high_margin_flip_rate") is not None
+    ):
+        eff_scores["hm_flip"] = float(hm_flip["high_margin_flip_rate"])
+
+    verdict = evaluate_release_tier(
+        eff_scores,
+        targets,
+        wiki_slack=wiki_slack,
+        selfgen_slack=selfgen_slack,
+    )
+    payload: dict[str, Any] = {
+        "verdict": verdict,
+        "scores": eff_scores,
+        "targets": dict(targets),
+    }
+    if selfgen_ci is not None:
+        payload["selfgen_ci"] = selfgen_ci
+    if hm_flip is not None:
+        payload["hm_flip"] = hm_flip
+    if metadata is not None:
+        payload["metadata"] = dict(metadata)
+
+    dest = Path(out_path).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, dest)
+    return payload

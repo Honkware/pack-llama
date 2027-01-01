@@ -50,6 +50,7 @@ class Exl3HookConfig:
     enable_hz_weighted_hin: bool = False
     hz_hin_beta: float = 0.5
     hz_hessians_dir: Path | None = None
+    hz_max_in_dim: int = 8192
 
 
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
@@ -258,13 +259,15 @@ def check_hz_blend_used(
     if not cfg.enable_hz_weighted_hin:
         return None
     blended = int(calls.get("hz_hin_blend", 0))
-    line = (
-        f"[pack-llama] HZ input Hessian: blended {blended} of "
-        f"{int(calls.get('hz_hin_tensors', 0))} quantized tensors"
-    )
+    total = int(calls.get("hz_hin_tensors", 0))
+    skipped_max_dim = int(calls.get("hz_hin_skipped_max_dim", 0))
+    line = f"[pack-llama] HZ input Hessian: blended {blended} of {total} quantized tensors"
+    if skipped_max_dim > 0:
+        line += f", skipped {skipped_max_dim} with in_features > {cfg.hz_max_in_dim}"
     if resumed:
         line += " (since resume)"
-    unused = blended == 0 and cfg.hz_hin_beta > 0.0
+    all_skipped = total > 0 and skipped_max_dim >= total
+    unused = blended == 0 and cfg.hz_hin_beta > 0.0 and not all_skipped
     if unused and not (resumed and _any_hin_hz_shard(cfg.hz_hessians_dir)):
         raise RuntimeError(
             "HZ-weighted input Hessians were requested but no tensor used one "

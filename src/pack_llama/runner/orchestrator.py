@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import sys
@@ -71,6 +70,14 @@ from .prep import (
     parse_primary_device,
     plan_preflight,
     stamp_provenance,
+)
+from .stage_control import (
+    JsonlTelemetrySink,
+    build_dataclass_with_extra,
+    filter_callable_kwargs,
+    finish_stop_after_stage,
+    prepare_polish_from_snapshot,
+    write_stage_receipt,
 )
 
 
@@ -656,166 +663,156 @@ def run_quant_job(
 
     hout_diag_count = (
         sum(1 for _ in eff_hessians_dir.glob("*.safetensors"))
-        if eff_hessians_dir is not None and eff_hessians_dir.is_dir()
-        else 0
+        if eff_hessians_dir is not None and eff_hessians_dir.is_dir() else 0
     )
+    telemetry = JsonlTelemetrySink(cfg.telemetry_jsonl)
+    if cfg.stop_after == "allocate":
+        return finish_stop_after_stage(
+            cfg.out_dir, "allocate", telemetry,
+            {"out_dir": str(cfg.out_dir), "topology": topo.arch, "recipe_path": str(recipe_path), "recipe_source": recipe_source, "hout_diag_count": hout_diag_count},
+        )
 
-    eff_ngram_file = cfg.ngram_file
-    if eff_ngram_file is None:
-        eff_ngram_file = _resolve_cached_ngram_file(cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
-        if eff_ngram_file is not None:
-            print(f"[pack-llama] reusing cached Engram table: {eff_ngram_file}", file=sys.stderr)
+    eff_ngram_file = cfg.ngram_file or _resolve_cached_ngram_file(cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
+    if cfg.ngram_file is None and eff_ngram_file is not None:
+        print(f"[pack-llama] reusing cached Engram table: {eff_ngram_file}", file=sys.stderr)
 
     cal_mode = "stock" if cfg.stock_cal else "zero_gen_80_20_cold_supplement"
-    eff_cfg = replace(
-        cfg,
-        work_dir=convert_work_dir,
-        ngram_file=eff_ngram_file,
-        hessians_dir=eff_hessians_dir,
-        recipe_path=recipe_path,
-        effort=effort,
-        dry_run=False,
-    )
-    has_existing_ckpt = _detect_existing_convert_ckpt(convert_work_dir)
-    auto_resume = has_existing_ckpt and os.environ.get("PACK_LLAMA_NO_AUTO_RESUME") != "1"
-    if eff_cfg.resume and has_existing_ckpt:
-        argv = _build_resume_convert_argv(eff_cfg)
-    elif auto_resume:
-        print(
-            f"[pack-llama] resuming convert.py from existing checkpoint in {convert_work_dir}",
-            file=sys.stderr,
-        )
-        argv = _build_resume_convert_argv(eff_cfg)
-    else:
-        argv = build_convert_argv(eff_cfg, topo)
-
-    if convert_mod is None:
-        from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
-
-    prev_side_cache_env = os.environ.get("EXL3_SIDE_QTENSORS_CACHE")
     encode_hook_status: dict[str, bool] = {}
     encode_calls: dict[str, Any] = {}
     cholesky_cache_stats: dict[str, Any] = {}
-    vo_applied = 0
-    fold_ud = 0
-    fold_ssm = 0
-    convert_ok = False
+    vo_applied, fold_ud, fold_ssm, convert_ok = 0, 0, 0, False
     hook_stats: dict[str, Any] = {}
-    resolved_quant_mod = exl3_quant_mod
-    if resolved_quant_mod is None and str(getattr(convert_mod, "__name__", "")).startswith(
-        "exllamav3"
-    ):
-        resolved_quant_mod = resolve_exl3_convert_module(None)
+    argv: list[str] = []
 
-    with Exl3HookStack() as hook_stack:
-        if prev_side_cache_env is None and cfg.prep_dir is not None:
-            os.environ["EXL3_SIDE_QTENSORS_CACHE"] = str(Path(cfg.prep_dir) / "side_qtensors_cache")
-            hook_stack.push(
-                "side_qtensors_env", lambda: os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None)
-            )
-        if resolved_quant_mod is not None:
-            lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or (
-                str(Path(prep_root) / "lout_cache") if prep_root is not None else None
-            )
-            vision_cache_env = os.environ.get("PACK_LLAMA_VISION_CACHE") or (
-                str(Path(prep_root) / "vision_head_cache") if prep_root is not None else None
-            )
-            cal_ids, cal_tw, cal_lens = _load_cal_tmask_tensors(cfg.cal_data)
-            enc_cfg = Exl3HookConfig(
-                enable_eh14=cfg.enable_salience_suh, enable_overflow_guard=True,
-                enable_kron_refit=cfg.enable_two_sided_refit, enable_gdn_out=topo.has_gdn_or_mamba,
-                enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher, enforce_gate_up_lockstep=True,
-                enable_sign_search=cfg.enable_sign_search, sign_search_trials=cfg.sign_search_trials,
-                enable_cholesky_cache=cfg.enable_cholesky_cache, cache_scaled_ldl=False,
-                refit_rounds=cfg.kron_refit_rounds, traits=topo.traits,
-                hout_pr_target=cfg.hout_pr_target, hout_rho_max=cfg.hout_rho_max,
-                hout_diag_cap=cfg.hout_diag_cap,
-                enable_hz_weighted_hin=cfg.hz_weighted_hin, hz_hin_beta=cfg.hz_hin_beta,
-                hz_hessians_dir=cfg.hessians_dir or eff_hessians_dir,
-            )
-            eff_sigma_reg_out_floor = (
-                min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
-                if cfg.hessians_reg is not None else float(cfg.sigma_reg_out_floor)
-            )
-            strict_hooks = str(getattr(convert_mod, "__name__", "")).startswith("exllamav3")
-            adapter_res = attach_exl3_adapter(
-                hook_stack,
-                exl3_quant_mod=resolved_quant_mod,
-                convert_mod=convert_mod,
-                exl3_linear_mod=exl3_linear_mod,
-                exl3_moe_aff_mod=exl3_moe_aff_mod,
-                encode_config=enc_cfg,
-                traits=topo.traits,
-                ribbon_width=int(os.environ.get("PACK_LLAMA_RIBBON_M", "16")),
-                lout_cache_dir=lout_cache_env,
-                vision_cache_dir=vision_cache_env,
-                hout_pr_target=cfg.hout_pr_target,
-                hout_rho_max=cfg.hout_rho_max,
-                hout_diag_cap=cfg.hout_diag_cap,
-                enable_block_vo=True,
-                enable_up_down_fold=cfg.enable_up_down_fold,
-                enable_ssm_norm_fold=cfg.enable_ssm_norm_fold,
-                enable_rms_norm_fold=cfg.enable_rms_norm_fold,
-                enable_moe_batch=True,
-                enable_ptq_hooks=True,
-                ptq_kwargs={
-                    "enable_salience_suh": False,
-                    "enable_slab_out_scales": cfg.enable_slab_out_scales,
-                    "enable_quadratic_moe_h": cfg.enable_quadratic_moe_h,
-                    "enable_hot_first": cfg.enable_hot_first,
-                    "enable_two_sided_refit": False,
-                    "enable_fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
-                    "enable_viterbi_v2": cfg.enable_viterbi_v2,
-                    "enable_ungated_moe_affinity": cfg.enable_ungated_moe_affinity,
-                    "sigma_reg_out_floor": eff_sigma_reg_out_floor,
-                    "cal_input_ids": cal_ids,
-                    "cal_token_weights": cal_tw,
-                    "cal_lengths": cal_lens,
-                    "hout_diag_cap": cfg.hout_diag_cap,
-                },
-                strict=strict_hooks,
-            )
-            encode_hook_status = dict(adapter_res.get("encode") or {})
-        else:
-            adapter_res = {}
-
-        assert convert_mod is not None
-        parsed = convert_mod.parser.parse_args(argv)
-        in_args, job_state, ok, err = convert_mod.prepare(parsed)
-        if not ok:
-            raise RuntimeError(f"exllamav3 prepare failed: {err}")
-        try:
-            convert_mod.main(in_args, job_state)
-            convert_ok = True
-        finally:
-            if resolved_quant_mod is not None:
-                entry = _ACTIVE_HOOKS.get(id(resolved_quant_mod))
-                if isinstance(entry, dict):
-                    encode_calls = dict(entry.get("calls") or {})
-                    ccache = entry.get("cholesky_cache")
-                    if ccache is not None and hasattr(ccache, "stats"):
-                        cholesky_cache_stats = dict(ccache.stats())
-            hook_stats = dict(adapter_res.get("ptq") or {})
-            bvo_h = adapter_res.get("block_vo")
-            if isinstance(bvo_h, dict):
-                vo_applied = int(bvo_h.get("stats", {}).get("vo_applied", 0))
-            fold_h = adapter_res.get("algebraic_fold")
-            if isinstance(fold_h, dict):
-                f_st = fold_h.get("stats", {})
-                fold_ud = int(f_st.get("up_down_applied", 0))
-                fold_ssm = int(f_st.get("ssm_norm_applied", 0))
-
-    if convert_ok:
-        hz_cfg = Exl3HookConfig(
-            enable_hz_weighted_hin=cfg.hz_weighted_hin, hz_hin_beta=cfg.hz_hin_beta,
-            hz_hessians_dir=cfg.hessians_dir or eff_hessians_dir,
+    if cfg.polish_from is not None:
+        prepare_polish_from_snapshot(cfg.polish_from, cfg.out_dir)
+        convert_ok = True
+    else:
+        eff_cfg = replace(
+            cfg, work_dir=convert_work_dir, ngram_file=eff_ngram_file,
+            hessians_dir=eff_hessians_dir, recipe_path=recipe_path, effort=effort, dry_run=False,
         )
-        hz_line = check_hz_blend_used(encode_calls, hz_cfg, resumed="-r" in argv)
-        if hz_line is not None:
-            print(hz_line, file=sys.stderr)
-        _store_cached_ngram_file(cfg.out_dir, cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
-        if os.environ.get("PACK_LLAMA_KEEP_WORK") != "1":
-            _cleanup_convert_work_scratch(convert_work_dir, cfg.out_dir)
+        has_existing_ckpt = _detect_existing_convert_ckpt(convert_work_dir)
+        auto_resume = has_existing_ckpt and os.environ.get("PACK_LLAMA_NO_AUTO_RESUME") != "1"
+        if eff_cfg.resume and has_existing_ckpt:
+            argv = _build_resume_convert_argv(eff_cfg)
+        elif auto_resume:
+            print(f"[pack-llama] resuming convert.py from existing checkpoint in {convert_work_dir}", file=sys.stderr)
+            argv = _build_resume_convert_argv(eff_cfg)
+        else:
+            argv = build_convert_argv(eff_cfg, topo)
+
+        if convert_mod is None:
+            from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
+        prev_side_cache_env = os.environ.get("EXL3_SIDE_QTENSORS_CACHE")
+        resolved_quant_mod = exl3_quant_mod
+        if resolved_quant_mod is None and str(getattr(convert_mod, "__name__", "")).startswith("exllamav3"):
+            resolved_quant_mod = resolve_exl3_convert_module(None)
+
+        telemetry.emit("encode_start", target_bpw=cfg.target_bpw, out_dir=str(cfg.out_dir))
+        with Exl3HookStack() as hook_stack:
+            if prev_side_cache_env is None and cfg.prep_dir is not None:
+                os.environ["EXL3_SIDE_QTENSORS_CACHE"] = str(Path(cfg.prep_dir) / "side_qtensors_cache")
+                hook_stack.push("side_qtensors_env", lambda: os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None))
+            if resolved_quant_mod is not None:
+                lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or (
+                    str(Path(prep_root) / "lout_cache") if prep_root is not None else None
+                )
+                vision_cache_env = os.environ.get("PACK_LLAMA_VISION_CACHE") or (
+                    str(Path(prep_root) / "vision_head_cache") if prep_root is not None else None
+                )
+                cal_ids, cal_tw, cal_lens = _load_cal_tmask_tensors(cfg.cal_data)
+                enc_cfg = build_dataclass_with_extra(
+                    Exl3HookConfig,
+                    {
+                        "enable_eh14": cfg.enable_salience_suh, "enable_overflow_guard": True,
+                        "enable_kron_refit": cfg.enable_two_sided_refit, "enable_gdn_out": topo.has_gdn_or_mamba,
+                        "enable_sinkhorn_fisher": cfg.enable_sinkhorn_fisher, "enforce_gate_up_lockstep": True,
+                        "enable_sign_search": cfg.enable_sign_search, "sign_search_trials": cfg.sign_search_trials,
+                        "enable_cholesky_cache": cfg.enable_cholesky_cache, "cache_scaled_ldl": False,
+                        "refit_rounds": cfg.kron_refit_rounds, "traits": topo.traits,
+                        "hout_pr_target": cfg.hout_pr_target, "hout_rho_max": cfg.hout_rho_max,
+                        "hout_diag_cap": cfg.hout_diag_cap, "enable_hz_weighted_hin": cfg.hz_weighted_hin,
+                        "hz_hin_beta": cfg.hz_hin_beta, "hz_hessians_dir": cfg.hessians_dir or eff_hessians_dir,
+                    },
+                    {"hz_max_in_dim": cfg.hz_max_in_dim},
+                )
+                eff_sigma_reg_out_floor = (
+                    min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
+                    if cfg.hessians_reg is not None else float(cfg.sigma_reg_out_floor)
+                )
+                strict_hooks = str(getattr(convert_mod, "__name__", "")).startswith("exllamav3")
+                adapter_res = attach_exl3_adapter(
+                    hook_stack, exl3_quant_mod=resolved_quant_mod, convert_mod=convert_mod,
+                    exl3_linear_mod=exl3_linear_mod, exl3_moe_aff_mod=exl3_moe_aff_mod,
+                    encode_config=enc_cfg, traits=topo.traits,
+                    ribbon_width=int(os.environ.get("PACK_LLAMA_RIBBON_M", "16")),
+                    lout_cache_dir=lout_cache_env, vision_cache_dir=vision_cache_env,
+                    hout_pr_target=cfg.hout_pr_target, hout_rho_max=cfg.hout_rho_max,
+                    hout_diag_cap=cfg.hout_diag_cap, enable_block_vo=True,
+                    enable_up_down_fold=cfg.enable_up_down_fold, enable_ssm_norm_fold=cfg.enable_ssm_norm_fold,
+                    enable_rms_norm_fold=cfg.enable_rms_norm_fold, enable_moe_batch=True, enable_ptq_hooks=True,
+                    ptq_kwargs={
+                        "enable_salience_suh": False, "enable_slab_out_scales": cfg.enable_slab_out_scales,
+                        "enable_quadratic_moe_h": cfg.enable_quadratic_moe_h, "enable_hot_first": cfg.enable_hot_first,
+                        "enable_two_sided_refit": False, "enable_fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
+                        "enable_viterbi_v2": cfg.enable_viterbi_v2, "enable_ungated_moe_affinity": cfg.enable_ungated_moe_affinity,
+                        "sigma_reg_out_floor": eff_sigma_reg_out_floor, "cal_input_ids": cal_ids,
+                        "cal_token_weights": cal_tw, "cal_lengths": cal_lens, "hout_diag_cap": cfg.hout_diag_cap,
+                    },
+                    strict=strict_hooks,
+                )
+                encode_hook_status = dict(adapter_res.get("encode") or {})
+            else:
+                adapter_res = {}
+
+            assert convert_mod is not None
+            parsed = convert_mod.parser.parse_args(argv)
+            in_args, job_state, ok, err = convert_mod.prepare(parsed)
+            if not ok:
+                raise RuntimeError(f"exllamav3 prepare failed: {err}")
+            try:
+                convert_mod.main(in_args, job_state)
+                convert_ok = True
+            finally:
+                if resolved_quant_mod is not None:
+                    entry = _ACTIVE_HOOKS.get(id(resolved_quant_mod))
+                    if isinstance(entry, dict):
+                        encode_calls = dict(entry.get("calls") or {})
+                        ccache = entry.get("cholesky_cache")
+                        if ccache is not None and hasattr(ccache, "stats"):
+                            cholesky_cache_stats = dict(ccache.stats())
+                hook_stats = dict(adapter_res.get("ptq") or {})
+                bvo_h = adapter_res.get("block_vo")
+                if isinstance(bvo_h, dict):
+                    vo_applied = int(bvo_h.get("stats", {}).get("vo_applied", 0))
+                fold_h = adapter_res.get("algebraic_fold")
+                if isinstance(fold_h, dict):
+                    f_st = fold_h.get("stats", {})
+                    fold_ud = int(f_st.get("up_down_applied", 0))
+                    fold_ssm = int(f_st.get("ssm_norm_applied", 0))
+
+        if convert_ok:
+            hz_cfg = build_dataclass_with_extra(
+                Exl3HookConfig,
+                {
+                    "enable_hz_weighted_hin": cfg.hz_weighted_hin, "hz_hin_beta": cfg.hz_hin_beta,
+                    "hz_hessians_dir": cfg.hessians_dir or eff_hessians_dir,
+                },
+                {"hz_max_in_dim": cfg.hz_max_in_dim},
+            )
+            hz_line = check_hz_blend_used(encode_calls, hz_cfg, resumed="-r" in argv)
+            if hz_line is not None:
+                print(hz_line, file=sys.stderr)
+            _store_cached_ngram_file(cfg.out_dir, cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
+            if os.environ.get("PACK_LLAMA_KEEP_WORK") != "1":
+                _cleanup_convert_work_scratch(convert_work_dir, cfg.out_dir)
+        telemetry.emit("encode_done", ok=convert_ok, out_dir=str(cfg.out_dir), target_bpw=cfg.target_bpw)
+        if cfg.stop_after == "encode":
+            return finish_stop_after_stage(
+                cfg.out_dir, "encode", telemetry,
+                {"out_dir": str(cfg.out_dir), "topology": topo.arch, "recipe_path": str(recipe_path), "recipe_source": recipe_source, "hout_diag_count": hout_diag_count, "encode_calls": encode_calls, "argv": argv, "hook_stats": hook_stats},
+            )
 
     def _load_polish_split(
         *, max_rows: int | None = None
@@ -965,28 +962,29 @@ def run_quant_job(
                     "auto_polish_mix": bool(cfg.auto_polish_mix),
                     "polish_onpolicy_frac": cfg.polish_onpolicy_frac,
                     "disable_onq": bool(cfg.disable_onq),
+                    "polish_ckpt_path": cfg.work_dir / "polish_ckpt.pt",
+                    "polish_resume": bool(cfg.polish_resume),
+                    "polish_ckpt_every": int(cfg.polish_ckpt_every),
+                    "telemetry_cb": telemetry,
                 }
-                try:
-                    sig = inspect.signature(polish_mod.run_exl3_torch_polish)
-                    has_var_kw = any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                    for k, v in phase4_kwargs.items():
-                        if has_var_kw or k in sig.parameters:
-                            polish_kwargs[k] = v
-                except (TypeError, ValueError):
-                    polish_kwargs.update(phase4_kwargs)
-                res = polish_mod.run_polish(
-                    cfg.out_dir,
-                    cfg.in_dir,
-                    **polish_kwargs,
+                polish_kwargs.update(
+                    filter_callable_kwargs(polish_mod.run_exl3_torch_polish, phase4_kwargs)
                 )
+                res = polish_mod.run_polish(cfg.out_dir, cfg.in_dir, **polish_kwargs)
                 res.setdefault("mode", mode_label)
+                telemetry.emit(
+                    "polish_done",
+                    mode=mode_label,
+                    applied=bool(res.get("applied", False)),
+                    accepted=bool(res.get("accepted", False)),
+                    reason=str(res.get("reason", "")),
+                )
                 return res
             except Exception as exc:
                 oom = find_out_of_memory(exc)
                 if oom is not None:
                     failure = oom_failure_receipt(oom, primary_dev)
+                    telemetry.emit("polish_oom_step", mode=mode_label, **failure)
                     qcfg_path = cfg.out_dir / "quantization_config.json"
                     qcfg = (
                         json.loads(qcfg_path.read_text(encoding="utf-8"))
@@ -1052,44 +1050,48 @@ def run_quant_job(
                 "mode": cfg.polish_mode,
                 "reason": f"skipped_ge_{POLISH_HARD_DISABLE_BPW:g}_bpw",
             }
+    if cfg.stop_after == "polish":
+        write_stage_receipt(
+            cfg.out_dir,
+            {"stage": "polish", "status": "completed", "stopped_after": "polish", "polish_applied": polish_applied, "polish_result": polish_result},
+        )
 
     # Stage-5.5: Post-polish selective EPTP re-packing (lm_head + top-K sensitivity projections).
     eptp_result: dict[str, Any] = {"applied": False, "accepted_keys": [], "reason": "disabled"}
     if cfg.enable_eptp:
-        from ..allocate import eptp as eptp_mod
+        if cfg.stop_after == "polish":
+            eptp_result["reason"] = "stopped_after_polish"
+        else:
+            from ..allocate import eptp as eptp_mod
 
-        eptp_data: dict[str, Any] = {}
-        try:
-            train_batches, val_batches, _, _, eptp_gva = _load_polish_bundle(
-                cfg,
-                max_len=polish_max_len,
-                load_auto_fn=getattr(
-                    sys.modules.get("pack_llama.runner"), "_load_auto_cal_rows", _load_auto_cal_rows
-                ),
-            )
-            eptp_data = describe_polish_rows(cfg, train_batches, val_batches, eptp_gva)
-            eptp_params = inspect.signature(eptp_mod.run_exl3_eptp_job).parameters
-            has_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in eptp_params.values())
-            s2_eptp_kw: dict[str, Any] = {
-                "general_val_batches": eptp_gva,
-                "min_kl_share": cfg.eptp_min_kl_share,
-                "zero_step": cfg.eptp_zero_step,
-                "clip_ratio": float(getattr(cfg, "eptp_clip_ratio", 0.75)),
-                "patience": int(getattr(cfg, "eptp_patience", 8)),
-                "use_tile_cd": bool(getattr(cfg, "eptp_use_tile_cd", False)),
-                "general_val_guard": bool(getattr(cfg, "eptp_general_val_guard", True)),
-            }
-            eptp_extra: dict[str, Any] = {
-                k: v for k, v in s2_eptp_kw.items() if has_kw or k in eptp_params
-            }
-            eptp_result = eptp_mod.run_exl3_eptp_job(
-                cfg.out_dir, cfg.in_dir, train_batches=train_batches, val_batches=val_batches,
-                hessians_dir=eff_hessians_dir, max_tensors=cfg.eptp_max_tensors, **eptp_extra,
-            )
-        except Exception as exc:
-            _warn(f"eptp skipped: {exc}")
-            eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
-        eptp_result["data"] = eptp_data
+            eptp_data: dict[str, Any] = {}
+            try:
+                train_batches, val_batches, _, _, eptp_gva = _load_polish_bundle(
+                    cfg,
+                    max_len=polish_max_len,
+                    load_auto_fn=getattr(
+                        sys.modules.get("pack_llama.runner"), "_load_auto_cal_rows", _load_auto_cal_rows
+                    ),
+                )
+                eptp_data = describe_polish_rows(cfg, train_batches, val_batches, eptp_gva)
+                s2_eptp_kw: dict[str, Any] = {
+                    "general_val_batches": eptp_gva,
+                    "min_kl_share": cfg.eptp_min_kl_share,
+                    "zero_step": cfg.eptp_zero_step,
+                    "clip_ratio": float(getattr(cfg, "eptp_clip_ratio", 0.75)),
+                    "patience": int(getattr(cfg, "eptp_patience", 8)),
+                    "use_tile_cd": bool(getattr(cfg, "eptp_use_tile_cd", False)),
+                    "general_val_guard": bool(getattr(cfg, "eptp_general_val_guard", True)),
+                }
+                eptp_extra = filter_callable_kwargs(eptp_mod.run_exl3_eptp_job, s2_eptp_kw)
+                eptp_result = eptp_mod.run_exl3_eptp_job(
+                    cfg.out_dir, cfg.in_dir, train_batches=train_batches, val_batches=val_batches,
+                    hessians_dir=eff_hessians_dir, max_tensors=cfg.eptp_max_tensors, **eptp_extra,
+                )
+            except Exception as exc:
+                _warn(f"eptp skipped: {exc}")
+                eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
+            eptp_result["data"] = eptp_data
 
     stage5_receipt: dict[str, Any] = {"requested": False}
     if stage5_result is not None and has_base_weights:

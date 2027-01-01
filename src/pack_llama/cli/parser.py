@@ -323,10 +323,49 @@ def _add_shared_quant_args(parser: argparse.ArgumentParser, *, bits_help: str) -
         help="Blend weight beta for trace-matched H_in_hz",
     )
     parser.add_argument(
+        "--hz-max-in-dim",
+        dest="hz_max_in_dim",
+        type=int,
+        default=None,
+        help="Max in_features for full 2D HZ-PTQ H_in accumulation (default 8192)",
+    )
+    parser.add_argument(
         "--fastkron",
         dest="enable_fastkron",
         action="store_true",
         help="Enable FastKron cubic two-sided Kronecker LDLQ",
+    )
+    parser.add_argument(
+        "--stop-after",
+        dest="stop_after",
+        choices=("allocate", "encode", "polish"),
+        default=None,
+        help="Stop cleanly after the given stage boundary and emit stage_receipt.json",
+    )
+    parser.add_argument(
+        "--polish-from",
+        dest="polish_from",
+        default=None,
+        help="Immutable encode snapshot directory to stage into --out-dir and polish directly",
+    )
+    parser.add_argument(
+        "--polish-resume",
+        dest="polish_resume",
+        action="store_true",
+        help="Resume Stage-5 polish from an existing step checkpoint",
+    )
+    parser.add_argument(
+        "--polish-ckpt-every",
+        dest="polish_ckpt_every",
+        type=int,
+        default=None,
+        help="Save atomic Stage-5 polish step checkpoint every N steps (default 16)",
+    )
+    parser.add_argument(
+        "--telemetry-jsonl",
+        dest="telemetry_jsonl",
+        default=None,
+        help="Append structured JSONL telemetry events to this file",
     )
     parser.add_argument(
         "--no-swap", dest="no_swap", action="store_true", help="Disable Hessian CPU swap"
@@ -492,6 +531,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Exponent gamma for HZ-PTQ token gradient weighting",
+    )
+    yqa.add_argument(
+        "--max-ram-gb",
+        dest="max_ram_gb",
+        type=float,
+        default=None,
+        help="Explicit host RAM budget in GiB for YAQA Hessian collection",
+    )
+    yqa.add_argument(
+        "--hz-max-in-dim",
+        dest="hz_max_in_dim",
+        type=int,
+        default=8192,
+        help="Max in_features for full 2D HZ-PTQ H_in accumulation (default 8192)",
     )
     yqa.set_defaults(fn=cmd_yaqa)
 

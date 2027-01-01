@@ -323,3 +323,99 @@ def save_hessian_shards(
 
     with ThreadPoolExecutor(max_workers=max(1, save_workers)) as pool:
         return list(pool.map(_save_one, list(hout_packed.keys())))
+
+
+def save_lm_head_and_dead_neurons(
+    out_path: Path,
+    *,
+    lm_head_key: str | None,
+    lm_head_diag: torch.Tensor | None,
+    lm_head_w_sum: float,
+    harvest_dead_neurons: bool,
+    down_act_max: dict[str, torch.Tensor],
+    dead_neuron_threshold: float,
+) -> int:
+    """Atomically save optional `lm_head` diagonal shard and `_dead_neurons.safetensors`."""
+    from safetensors.torch import save_file
+
+    from .shrinkage import detect_dead_neurons
+
+    saved_extra = 0
+    if lm_head_diag is not None and lm_head_key is not None:
+        lm_denom = max(1e-12, float(lm_head_w_sum))
+        lm_tensors = {
+            "hout_diag": (lm_head_diag / lm_denom).to(torch.float32).cpu().contiguous(),
+        }
+        lm_tmp = out_path / f"{lm_head_key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+        save_file(lm_tensors, str(lm_tmp))
+        os.replace(lm_tmp, out_path / f"{lm_head_key}.safetensors")
+        saved_extra += 1
+    if harvest_dead_neurons and down_act_max:
+        dead_tensors: dict[str, torch.Tensor] = {}
+        for k_down, act_max in sorted(down_act_max.items()):
+            mask = detect_dead_neurons(act_max, threshold=dead_neuron_threshold)
+            dead_tensors[f"{k_down}.dead_mask"] = mask.to(torch.uint8).cpu().contiguous()
+            dead_tensors[f"{k_down}.act_max_abs"] = act_max.to(torch.float32).cpu().contiguous()
+        dn_tmp = out_path / f"_dead_neurons.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
+        save_file(dead_tensors, str(dn_tmp))
+        os.replace(dn_tmp, out_path / "_dead_neurons.safetensors")
+    return saved_extra
+
+
+def finalize_moe_pass(
+    out_path: Path,
+    *,
+    moe_accum: dict[int, tuple[str, dict[str, Any]]],
+    moe_block_map: dict[int, Any],
+    model: Any,
+    expert_shrink_tau: float,
+    save_workers: int,
+    feed_cold_experts: bool,
+    cold_tau: int,
+) -> int:
+    """Finalize and save routed MoE H_out accumulators for a completed pass."""
+    from .moe_hout import (
+        _extract_hf_moe_expert_tensors,
+        _extract_moe_router_and_norm,
+        _finalize_moe_accum_state,
+    )
+
+    if not moe_accum:
+        return 0
+    t_moe = time.time()
+    moe_saved = 0
+    for l_idx, (pref, st) in sorted(moe_accum.items()):
+        feed_router_w: torch.Tensor | None = None
+        feed_rms_g: torch.Tensor | None = None
+        feed_gw: Any = None
+        feed_uw: Any = None
+        feed_layout = "out_in"
+        if feed_cold_experts and int(l_idx) in moe_block_map:
+            mlp_mod = moe_block_map[int(l_idx)]
+            feed_router_w, feed_rms_g = _extract_moe_router_and_norm(mlp_mod, root_mod=model)
+            _ne, _im, feed_layout, _dw, feed_gw, feed_uw = _extract_hf_moe_expert_tensors(
+                mlp_mod, root_mod=model
+            )
+        _finalize_moe_accum_state(
+            out_path,
+            l_idx,
+            pref,
+            st,
+            shrink_tau=expert_shrink_tau,
+            save_workers=save_workers,
+            feed_cold_experts=feed_cold_experts,
+            cold_tau=cold_tau,
+            router_weight=feed_router_w,
+            rms_gamma=feed_rms_g,
+            gate_weights=feed_gw,
+            up_weights=feed_uw,
+            weight_layout=feed_layout,
+        )
+        moe_saved += 1 + 2 * int(st["num_experts"])
+    print(
+        f" -- [yaqa_fast] Finalized {len(moe_accum)} MoE layers "
+        f"({moe_saved} files+symlinks) in {time.time() - t_moe:.1f}s",
+        file=sys.stderr,
+        flush=True,
+    )
+    return moe_saved

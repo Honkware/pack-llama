@@ -16,6 +16,11 @@ from .dma import (
     estimate_hessian_accum_bytes,
     plan_yaqa_ram_batches,
 )
+from .hz_gram import (
+    SharedInputSnapshotCache,
+    accumulate_hz_gram_inplace,
+    should_collect_hz_for_dim,
+)
 from .moe_hout import collect_routed_moe_hout, is_gdn_recurrent_in_key
 from .shrinkage import (
     accumulate_lm_head_exact_diag,
@@ -41,6 +46,7 @@ from .syrk import (
 )
 
 __all__ = [
+    "SharedInputSnapshotCache",
     "_AsyncPartialCkptWriter",
     "_PinnedSlabPool",
     "_load_partial_ckpt",
@@ -48,6 +54,7 @@ __all__ = [
     "_save_partial_ckpt_raw",
     "_syrk_upper_bf16_to_f32_add_",
     "accumulate_hessian_from_buffers",
+    "accumulate_hz_gram_inplace",
     "accumulate_lm_head_exact_diag",
     "blend_yaqa_hessian_dirs",
     "can_accumulate_on_gpu",
@@ -68,6 +75,7 @@ __all__ = [
     "plan_yaqa_ram_batches",
     "register_bf16_syrk_kernel",
     "run_fast_yaqa_hessians",
+    "should_collect_hz_for_dim",
     "should_stream_yaqa_layers",
     "syrk_upper_cublas_add_",
 ]

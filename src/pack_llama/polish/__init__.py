@@ -50,6 +50,12 @@ from .engine import (
     resolve_polish_backend,
     run_polish,
 )
+from .layer_teacher import (
+    collect_teacher_pre_head_layer_major,
+    detect_container_ram_bytes,
+    load_polish_checkpoint,
+    save_polish_checkpoint,
+)
 from .loss_stream import (
     align_token_weights_for_batch,
     cap_batches_for_oom,
@@ -176,10 +182,12 @@ __all__ = [
     "check_onq_rollback_gate",
     "chunk_gated_delta_rule_differentiable",
     "chunked_skewed_fkl",
+    "collect_teacher_pre_head_layer_major",
     "compute_loop_rate_16gram",
     "compute_onq_dynamic_kl",
     "compute_token_tile_size",
     "coupled_su_ulp_cd",
+    "detect_container_ram_bytes",
     "eval_student_head_kl_per_token",
     "evaluate_engine_gate",
     "evaluate_polish_rollback",
@@ -192,6 +200,7 @@ __all__ = [
     "has_16gram_loop",
     "is_trait_trunk_architecture",
     "load_cal_token_weights",
+    "load_polish_checkpoint",
     "load_shard_map",
     "onq_loss_from_hidden",
     "parse_trait_trunk_config",
@@ -207,6 +216,7 @@ __all__ = [
     "run_polish",
     "run_token_tiled_skewed_fkl",
     "run_trait_trunk_polish",
+    "save_polish_checkpoint",
     "should_run_polish",
     "snap_fp16_with_grad",
     "solve_diagonal_ridge_fp16",

@@ -6,7 +6,6 @@ import gc
 import os
 import sys
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +13,7 @@ import torch
 from safetensors import safe_open
 
 from .autograd import _HAS_EXLLAMAV3_EXT, compute_l2_slice_cols
+from .layer_teacher import collect_teacher_pre_head_layer_major
 from .loss_stream import _can_use_hgemm
 from .surgery_hf import (
     _build_skeleton_from_quant_dir,
@@ -37,7 +37,6 @@ from .teacher_cache import (
     _save_teacher_cache,
     _teacher_cache_fingerprint,
     find_out_of_memory,
-    layer_offloaded_forward,
     require_host_ram_for_teacher,
     resolve_teacher_cache_path,
 )
@@ -56,24 +55,25 @@ def _collect_hf_teacher(
     """Return lm_head, pre-head hiddens per batch group and logit scaling of the HF teacher.
 
     The teacher lives only in this frame, so returning or raising drops it. With offload it
-    stays in host RAM and its decoder layers visit dev one at a time.
+    stays in host RAM and sweeps each decoder layer once per super-chunk (layer-major).
     """
     if offload:
         require_host_ram_for_teacher(ref_path, [b for group in batch_groups for b in group])
     model = load_hf_model(on_cpu=offload)
     model.eval()
-    lm_head_dt = torch.float16 if _can_use_hgemm(dev) else load_dt
-    # Cast on dev in both modes; a combined device and dtype move would cast on the CPU.
-    lm_head_w = model.get_output_embeddings().weight.detach().to(dev).to(dtype=lm_head_dt).cpu()
-    forward_ctx: Any = nullcontext()
     if offload:
-        layers = _find_decoder_layers(model)
-        if layers is None:
-            raise RuntimeError("could not locate decoder layers for the layer_offload teacher")
-        base = getattr(model, "model", getattr(model, "transformer", None))
-        trunk = model if base is None else getattr(base, "language_model", base)
-        forward_ctx = layer_offloaded_forward(trunk, layers, dev)
-    with torch.no_grad(), forward_ctx:
+        return collect_teacher_pre_head_layer_major(
+            model,
+            batch_groups,
+            dev,
+            get_pre_head=get_pre_head,
+            offloader_cls=StreamedBlockOffloader,
+            load_dt=load_dt,
+        )
+    lm_head_dt = torch.float16 if _can_use_hgemm(dev) else load_dt
+    # Cast on dev; a combined device and dtype move would cast on the CPU.
+    lm_head_w = model.get_output_embeddings().weight.detach().to(dev).to(dtype=lm_head_dt).cpu()
+    with torch.no_grad():
         hiddens = [
             _collect_pre_head_batched(
                 model, group, get_pre_head_fn=get_pre_head, max_mbs_short=8, max_mbs_mid=4

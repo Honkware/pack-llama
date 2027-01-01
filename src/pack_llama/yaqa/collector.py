@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import argparse
 import gc
-import os
 import sys
 import threading
 import time
-import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -38,26 +36,31 @@ from .dma import (
     plan_collection_passes,
     select_gpu_accum_devs,
 )
-from .flush import flush_all_devices, save_hessian_shards, stage_tensor_d2h
+from .flush import (
+    finalize_moe_pass,
+    flush_all_devices,
+    save_hessian_shards,
+    save_lm_head_and_dead_neurons,
+    stage_tensor_d2h,
+)
+from .hz_gram import (
+    SharedInputSnapshotCache,
+    accumulate_hz_gram_inplace,
+    should_collect_hz_for_dim,
+)
 from .hz_guard import reject_moe_and_stale_shards, reject_partial_ckpt, reject_stream_path
 from .moe_hout import (
     _compute_moe_routing,
     _discover_hf_moe_blocks,
     _extract_hf_moe_expert_tensors,
     _extract_layer_idx_and_prefix,
-    _extract_moe_router_and_norm,
-    _finalize_moe_accum_state,
     _import_yaqa_hessians,
     _init_moe_accum_state,
     _is_routed_moe_expert_key,
     collect_routed_moe_hout,
     is_gdn_recurrent_in_key,
 )
-from .shrinkage import (
-    accumulate_lm_head_exact_diag,
-    compute_hz_token_weights,
-    detect_dead_neurons,
-)
+from .shrinkage import accumulate_lm_head_exact_diag
 from .stream_layers import (
     _collect_yaqa_exl3_fallback,
     _collect_yaqa_stream_hf_model,
@@ -105,16 +108,9 @@ def collect_yaqa_1pass(
     dead_neuron_threshold: float = 1e-6,
     hz_weighted_hin: bool = False,
     hz_weight_gamma: float = 0.5,
+    hz_max_in_dim: int = 8192,
 ) -> int:
-    """Collect full FP32 `Hout` (or diag-only for `diag_only_suffixes`) for decoder layers, auto-batching by host RAM.
-
-    Streams BF16 backward gradients `d` asynchronously to pinned host RAM for
-    `flush_rows` rows, then runs Triton BF16 upper-triangular packed SYRK on all GPUs
-    in parallel and accumulates into packed upper-tri FP32 host arrays. Automatically
-    shrinks `flush_rows` or splits into multiple target passes when RAM is tight, and
-    skips already-saved `.safetensors` files when `resume=True`.
-    """
-    from safetensors.torch import save_file
+    """Collect full FP32 `Hout` (or diag-only for `diag_only_suffixes`) for decoder layers, auto-batching by host RAM."""
 
     if hz_weighted_hin and backend != "exl3" and should_stream_yaqa_layers(model_dir):
         reject_stream_path()
@@ -369,8 +365,16 @@ def collect_yaqa_1pass(
 
     if not targets and not moe_blocks:
         raise RuntimeError("No decoder linear targets found")
-    resume_keys = [key for key, _mod in targets.values()] if resume else []
-    reject_moe_and_stale_shards(hz_weighted_hin, moe_blocks, out_path, resume_keys)
+    target_in_dims = {key: int(mod.in_features) for key, mod in targets.values()}
+    resume_keys = list(target_in_dims) if resume else []
+    reject_moe_and_stale_shards(
+        hz_weighted_hin,
+        moe_blocks,
+        out_path,
+        resume_keys,
+        in_dims=target_in_dims,
+        hz_max_in_dim=hz_max_in_dim,
+    )
 
     pending_lm_head = bool(collect_lm_head_diag and lm_head_key is not None)
     pending_moe_blocks: list[tuple[str, int, Any]] = []
@@ -424,6 +428,8 @@ def collect_yaqa_1pass(
         requested_flush_rows=flush_rows,
         samples=samples,
         hz_weighted_hin=hz_weighted_hin,
+        hz_max_in_dim=hz_max_in_dim,
+        hz_immediate_gram=True,
     )
     if not pass_batches and (pending_moe_blocks or pending_lm_head):
         pass_batches = [[]]
@@ -473,7 +479,11 @@ def collect_yaqa_1pass(
                 if diag_only_sfx and any(key.endswith(s) for s in diag_only_sfx)
             }
             gpu_accum_devs = select_gpu_accum_devs(
-                by_dev, cuda_devs, diag_only_keys, hz_seq_len=max_seq_len if hz_weighted_hin else 0
+                by_dev,
+                cuda_devs,
+                diag_only_keys,
+                hz_seq_len=max_seq_len if hz_weighted_hin else 0,
+                hz_max_in_dim=hz_max_in_dim,
             )
 
             hout_packed: dict[str, torch.Tensor] = {}
@@ -483,7 +493,6 @@ def collect_yaqa_1pass(
             tok_counts: dict[str, int] = {}
             tok_weight_sums: dict[str, float] = {}
             d_buffers: dict[str, list[torch.Tensor]] = {}
-            x_hz_buffers: dict[str, list[torch.Tensor]] = {}
             out_dims: dict[str, int] = {}
             in_dims: dict[str, int] = {}
             key_dev: dict[str, int] = {}
@@ -507,14 +516,13 @@ def collect_yaqa_1pass(
                             (n * (n + 1) // 2,), dtype=torch.float32, device=acc_device
                         )
                     hout_diag[key] = torch.zeros((n,), dtype=torch.float32, device=acc_device)
-                    if hz_weighted_hin:
+                    if hz_weighted_hin and should_collect_hz_for_dim(k_in, hz_max_in_dim):
                         hin_hz_packed[key] = torch.zeros(
                             (k_in * (k_in + 1) // 2,), dtype=torch.float32, device=acc_device
                         )
                         hin_hz_diag[key] = torch.zeros(
                             (k_in,), dtype=torch.float32, device=acc_device
                         )
-                        x_hz_buffers[key] = []
                     tok_counts[key] = 0
                     tok_weight_sums[key] = 0.0
                     d_buffers[key] = []
@@ -552,7 +560,14 @@ def collect_yaqa_1pass(
                     start_row = int(loaded_ckpt["completed_rows"])
                     loaded_tws = loaded_ckpt.get("tok_weight_sums") or {}
                     loaded_hhz = loaded_ckpt.get("hin_hz_packed") or {}
-                    reject_partial_ckpt(hz_weighted_hin, out_dims, loaded_hhz, ckpt_path)
+                    reject_partial_ckpt(
+                        hz_weighted_hin,
+                        out_dims,
+                        loaded_hhz,
+                        ckpt_path,
+                        in_dims=in_dims,
+                        hz_max_in_dim=hz_max_in_dim,
+                    )
                     for key in out_dims:
                         hout_packed[key].copy_(loaded_ckpt["hout_packed"][key])
                         hout_diag[key].copy_(loaded_ckpt["hout_diag"][key])
@@ -586,7 +601,6 @@ def collect_yaqa_1pass(
                 * max(1, int(samples))
                 * sum(
                     2 * (0 if key in diag_only_keys else int(mod.out_features))
-                    + (2 if mod.weight.is_cuda else 4) * int(mod.in_features)
                     for key, mod in batch_targets.values()
                 ),
                 avail_ram_bytes=avail_bytes,
@@ -608,6 +622,7 @@ def collect_yaqa_1pass(
             seen_lock = threading.Lock()
             seen_bwd: set[tuple[int, int, str]] = set()
             down_act_max: dict[str, torch.Tensor] = {}
+            hz_snap_cache = SharedInputSnapshotCache()
 
             def _make_fwd_hook(
                 key: str,
@@ -616,7 +631,9 @@ def collect_yaqa_1pass(
                 _seen_bwd=seen_bwd,
                 _seen_lock=seen_lock,
                 _d_buffers=d_buffers,
-                _x_hz_buffers=x_hz_buffers,
+                _hin_hz_packed=hin_hz_packed,
+                _hin_hz_diag=hin_hz_diag,
+                _hz_snap_cache=hz_snap_cache,
                 _slab_pools=slab_pools,
                 _diag_only_keys=diag_only_keys,
                 _hout_diag=hout_diag,
@@ -624,13 +641,14 @@ def collect_yaqa_1pass(
                 _tok_w_sums=tok_weight_sums,
             ):
                 is_diag_only = key in _diag_only_keys
+                collect_hz = key in _hin_hz_packed
 
                 def _fwd(_mod, inp, mod_out):
                     if mod_out.requires_grad:
                         rw_snap = _cur_row_w[0]
                         x_snap = (
-                            inp[0].detach()
-                            if (hz_weighted_hin and inp and isinstance(inp[0], torch.Tensor))
+                            _hz_snap_cache.capture(inp[0])
+                            if (collect_hz and inp and isinstance(inp[0], torch.Tensor))
                             else None
                         )
 
@@ -651,19 +669,15 @@ def collect_yaqa_1pass(
                             else:
                                 w_sum = float(n_g)
                             _tok_w_sums[key] += w_sum
-                            if x_snap is not None and key in _x_hz_buffers:
-                                x2 = x_snap.reshape(-1, int(x_snap.shape[-1]))
-                                if int(x2.shape[0]) == n_g:
-                                    w_hz = compute_hz_token_weights(
-                                        g2, gamma=hz_weight_gamma, token_weights=w_use
-                                    )
-                                    x_sc = x2.to(torch.float32) * torch.sqrt(w_hz).unsqueeze(-1)
-                                    stage_tensor_d2h(
-                                        x_sc,
-                                        _x_hz_buffers[key],
-                                        d2h_streams=d2h_streams,
-                                        slab_pools=_slab_pools,
-                                    )
+                            if x_snap is not None:
+                                accumulate_hz_gram_inplace(
+                                    _hin_hz_packed[key],
+                                    _hin_hz_diag[key],
+                                    x_snap,
+                                    g2,
+                                    gamma=hz_weight_gamma,
+                                    token_weights=w_use,
+                                )
                             if is_diag_only:
                                 d_acc = g2.float().square().sum(dim=0)
                                 _hout_diag[key].add_(d_acc.to(_hout_diag[key].device))
@@ -921,6 +935,7 @@ def collect_yaqa_1pass(
                                 continue
                         raise
                     moe_x_cache.clear()
+                    hz_snap_cache.clear()
                     del out, logits, logits_flat
 
                     if (r + 1) % eff_flush_rows == 0 or (r + 1) == len(cal_rows):
@@ -944,10 +959,6 @@ def collect_yaqa_1pass(
                             gpu_accum_devs=gpu_accum_devs,
                             slab_pools=slab_pools,
                             d2h_streams=d2h_streams,
-                            x_hz_buffers=x_hz_buffers if hz_weighted_hin else None,
-                            hin_hz_packed=hin_hz_packed if hz_weighted_hin else None,
-                            hin_hz_diag=hin_hz_diag if hz_weighted_hin else None,
-                            in_dims=in_dims if hz_weighted_hin else None,
                         )
                         rows_done = r + 1
                         total_rows = len(cal_rows)
@@ -986,6 +997,7 @@ def collect_yaqa_1pass(
                     r += 1
             finally:
                 cur_row_w[0] = None
+                hz_snap_cache.clear()
                 for h in hooks:
                     h.remove()
                 ckpt_writer.close()
@@ -993,44 +1005,15 @@ def collect_yaqa_1pass(
                     s_pool.close()
 
             if moe_accum:
-                t_moe = time.time()
-                moe_saved = 0
-                for l_idx, (pref, st) in sorted(moe_accum.items()):
-                    feed_router_w: torch.Tensor | None = None
-                    feed_rms_g: torch.Tensor | None = None
-                    feed_gw: Any = None
-                    feed_uw: Any = None
-                    feed_layout = "out_in"
-                    if feed_cold_experts and int(l_idx) in moe_block_map:
-                        mlp_mod = moe_block_map[int(l_idx)]
-                        feed_router_w, feed_rms_g = _extract_moe_router_and_norm(
-                            mlp_mod, root_mod=model
-                        )
-                        _ne, _im, feed_layout, _dw, feed_gw, feed_uw = (
-                            _extract_hf_moe_expert_tensors(mlp_mod, root_mod=model)
-                        )
-                    _finalize_moe_accum_state(
-                        out_path,
-                        l_idx,
-                        pref,
-                        st,
-                        shrink_tau=expert_shrink_tau,
-                        save_workers=save_workers,
-                        feed_cold_experts=feed_cold_experts,
-                        cold_tau=cold_tau,
-                        router_weight=feed_router_w,
-                        rms_gamma=feed_rms_g,
-                        gate_weights=feed_gw,
-                        up_weights=feed_uw,
-                        weight_layout=feed_layout,
-                    )
-                    moe_saved += 1 + 2 * int(st["num_experts"])
-                saved_total += moe_saved
-                print(
-                    f" -- [yaqa_fast] Finalized {len(moe_accum)} MoE layers "
-                    f"({moe_saved} files+symlinks) in {time.time() - t_moe:.1f}s",
-                    file=sys.stderr,
-                    flush=True,
+                saved_total += finalize_moe_pass(
+                    out_path,
+                    moe_accum=moe_accum,
+                    moe_block_map=moe_block_map,
+                    model=model,
+                    expert_shrink_tau=expert_shrink_tau,
+                    save_workers=save_workers,
+                    feed_cold_experts=feed_cold_experts,
+                    cold_tau=cold_tau,
                 )
                 moe_accum.clear()
                 moe_x_cache.clear()
@@ -1048,35 +1031,18 @@ def collect_yaqa_1pass(
                 hin_hz_packed=hin_hz_packed if hz_weighted_hin else None,
             )
             saved_total += len(saved)
-
-            if collect_lm_head_this_pass and lm_head_diag is not None and lm_head_key is not None:
-                lm_denom = max(1e-12, float(lm_head_w_sum))
-                lm_tensors = {
-                    "hout_diag": (lm_head_diag / lm_denom).to(torch.float32).cpu().contiguous(),
-                }
-                lm_tmp = (
-                    out_path / f"{lm_head_key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
-                )
-                lm_dst = out_path / f"{lm_head_key}.safetensors"
-                save_file(lm_tensors, str(lm_tmp))
-                os.replace(lm_tmp, lm_dst)
-                saved_total += 1
+            extra_saved = save_lm_head_and_dead_neurons(
+                out_path,
+                lm_head_key=lm_head_key if collect_lm_head_this_pass else None,
+                lm_head_diag=lm_head_diag if collect_lm_head_this_pass else None,
+                lm_head_w_sum=lm_head_w_sum,
+                harvest_dead_neurons=harvest_dead_neurons,
+                down_act_max=down_act_max,
+                dead_neuron_threshold=dead_neuron_threshold,
+            )
+            if extra_saved > 0:
+                saved_total += extra_saved
                 pending_lm_head = False
-
-            if harvest_dead_neurons and down_act_max:
-                dead_tensors: dict[str, torch.Tensor] = {}
-                for k_down, act_max in sorted(down_act_max.items()):
-                    mask = detect_dead_neurons(act_max, threshold=dead_neuron_threshold)
-                    dead_tensors[f"{k_down}.dead_mask"] = mask.to(torch.uint8).cpu().contiguous()
-                    dead_tensors[f"{k_down}.act_max_abs"] = (
-                        act_max.to(torch.float32).cpu().contiguous()
-                    )
-                dn_tmp = (
-                    out_path / f"_dead_neurons.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
-                )
-                dn_dst = out_path / "_dead_neurons.safetensors"
-                save_file(dead_tensors, str(dn_tmp))
-                os.replace(dn_tmp, dn_dst)
 
             _cleanup_partial_ckpt(ckpt_path)
             print(
@@ -1091,7 +1057,6 @@ def collect_yaqa_1pass(
                 hin_hz_packed,
                 hin_hz_diag,
                 d_buffers,
-                x_hz_buffers,
                 tok_counts,
                 tok_weight_sums,
                 out_dims,
@@ -1155,6 +1120,7 @@ def run_fast_yaqa_hessians(
     dead_neuron_threshold: float = 1e-6,
     hz_weighted_hin: bool = False,
     hz_weight_gamma: float = 0.5,
+    hz_max_in_dim: int = 8192,
 ) -> int:
     """High-level entry point for fast YAQA H_out collection with GDN guard and routed MoE support."""
     return collect_yaqa_1pass(
@@ -1196,4 +1162,5 @@ def run_fast_yaqa_hessians(
         dead_neuron_threshold=dead_neuron_threshold,
         hz_weighted_hin=hz_weighted_hin,
         hz_weight_gamma=hz_weight_gamma,
+        hz_max_in_dim=hz_max_in_dim,
     )

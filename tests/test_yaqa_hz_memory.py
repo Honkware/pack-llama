@@ -216,8 +216,8 @@ def tiny_collection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dma, "_MIN_RAM_BUDGET_BYTES", 1)
 
 
-def _row_bytes(n: int, k: int) -> int:
-    return 12 * (2 * n + 4 * k)
+def _row_bytes(n: int) -> int:
+    return 12 * 2 * n
 
 
 def test_multi_pass_hz_collection_is_bit_identical_at_same_flush_window(
@@ -225,8 +225,8 @@ def test_multi_pass_hz_collection_is_bit_identical_at_same_flush_window(
 ) -> None:
     single = _collect(tmp_path / "single")
     assert "(1 pass(es)), flush_rows=2" in capsys.readouterr().err
-    # Room for the widest tensor at two rows per flush, but not for all three at once.
-    worst = _tri(40) + _tri(24) + 2 * _row_bytes(24, 40)
+    # Room for the widest tensor ('a': out=40, in=24) at two rows per flush, not for two tensors.
+    worst = _tri(40) + _tri(24) + 2 * _row_bytes(40)
     multi = _collect(tmp_path / "multi", max_ram_gb=(worst + 64) / 0.65 / GIB)
     err = capsys.readouterr().err
     assert "(3 pass(es)), flush_rows=2" in err
@@ -244,7 +244,7 @@ def test_smaller_flush_window_matches_to_rounding(
     tmp_path: Path, tiny_collection: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     single = _collect(tmp_path / "single", flush_rows=6)
-    worst = _tri(40) + _tri(24) + _row_bytes(24, 40)
+    worst = _tri(40) + _tri(24) + _row_bytes(40)
     multi = _collect(tmp_path / "multi", flush_rows=6, max_ram_gb=(worst + 64) / 0.65 / GIB)
     assert "flush_rows=1" in capsys.readouterr().err
     for name, tensors in single.items():
@@ -254,5 +254,5 @@ def test_smaller_flush_window_matches_to_rounding(
 
 
 def test_hz_collection_names_tensor_that_cannot_fit(tmp_path: Path, tiny_collection: None) -> None:
-    with pytest.raises(RuntimeError, match=r"model\.layers\.0\.b|'b'"):
+    with pytest.raises(RuntimeError, match=r"model\.layers\.0\.a|'a'"):
         _collect(tmp_path / "out", max_ram_gb=_tri(40) / GIB)

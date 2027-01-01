@@ -336,16 +336,16 @@ def layer_offloaded_forward(
 def require_host_ram_for_teacher(
     ref_dir: Path, batches: Sequence[torch.Tensor], *, margin_bytes: int = 4 * 1024**3
 ) -> None:
-    """Raise MemoryError unless host RAM holds the teacher, its FP16 pre-head cache and a margin."""
+    """Raise MemoryError unless host/container RAM holds the teacher, FP16 cache, and margin."""
     from ..core.contract import inspect_model_topology
-    from ..yaqa.dma import _detect_available_ram_bytes
     from ..yaqa.stream_layers import estimate_model_safetensors_bytes
+    from .layer_teacher import detect_container_ram_bytes
 
     gib = float(1024**3)
     teacher = estimate_model_safetensors_bytes(ref_dir)
     cache = 2 * inspect_model_topology(ref_dir).hidden_size * sum(b.numel() for b in batches)
     required = teacher + cache + margin_bytes
-    available = _detect_available_ram_bytes()
+    available = detect_container_ram_bytes()
     if available < required:
         raise MemoryError(
             f"layer_offload teacher needs {required / gib:.1f} GiB of host RAM "
