@@ -34,6 +34,7 @@ from ..core.specs import (
     QuantJobConfig,
 )
 from ..encode import _ACTIVE_HOOKS, Exl3HookConfig
+from ..encode.scale_meta import check_hz_blend_used
 from ..exl3_adapter import (
     Exl3HookStack,
     attach_exl3_adapter,
@@ -805,6 +806,13 @@ def run_quant_job(
                 fold_ssm = int(f_st.get("ssm_norm_applied", 0))
 
     if convert_ok:
+        hz_cfg = Exl3HookConfig(
+            enable_hz_weighted_hin=cfg.hz_weighted_hin, hz_hin_beta=cfg.hz_hin_beta,
+            hz_hessians_dir=cfg.hessians_dir or eff_hessians_dir,
+        )
+        hz_line = check_hz_blend_used(encode_calls, hz_cfg, resumed="-r" in argv)
+        if hz_line is not None:
+            print(hz_line, file=sys.stderr)
         _store_cached_ngram_file(cfg.out_dir, cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
         if os.environ.get("PACK_LLAMA_KEEP_WORK") != "1":
             _cleanup_convert_work_scratch(convert_work_dir, cfg.out_dir)

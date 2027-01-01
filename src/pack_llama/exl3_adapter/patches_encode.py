@@ -179,6 +179,10 @@ def install_exl3_hooks(
                         _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
                         _TLS.H_out = quant_args.get("H_out")
                         _TLS.x_max_abs = quant_args.get("x_max_abs")
+                    if active_cfg.enable_hz_weighted_hin:
+                        entry["calls"]["hz_hin_tensors"] = (
+                            entry["calls"].get("hz_hin_tensors", 0) + 1
+                        )
                     _TLS.H_in_hz = (
                         _load_hin_hz_for_quant_args(
                             quant_args,

@@ -193,23 +193,32 @@ def _load_hin_hz_for_quant_args(
     """Resolve `hin_hz` from `quant_args` directly or from `{hessians_dir}/{key}.safetensors`.
 
     Stock exllamav3 quant_args carry `key` only, so `default_dir` names the shard directory.
+    Returns None when the shard or its `hin_hz` entry is missing (lm_head, GDN inputs and MoE
+    experts have none). Raises RuntimeError when the data is there but cannot be used.
     """
     if not isinstance(quant_args, dict):
         return None
+    key = quant_args.get("key") or quant_args.get("name") or quant_args.get("layer_name")
+
+    def _checked(t: torch.Tensor, source: str) -> torch.Tensor:
+        if (t.ndim == 2 and t.shape == (k_dim, k_dim)) or (
+            t.ndim == 1 and t.numel() == k_dim * (k_dim + 1) // 2
+        ):
+            return t.detach().to(device=device)
+        raise RuntimeError(
+            f"hin_hz for {key or 'unnamed tensor'} in {source} has shape {tuple(t.shape)}, "
+            f"expected ({k_dim}, {k_dim}) or packed ({k_dim * (k_dim + 1) // 2},)"
+        )
+
     direct = quant_args.get("H_in_hz")
     if direct is None:
         direct = quant_args.get("hin_hz")
     if isinstance(direct, torch.Tensor):
-        if (direct.ndim == 2 and direct.shape == (k_dim, k_dim)) or (
-            direct.ndim == 1 and direct.numel() == k_dim * (k_dim + 1) // 2
-        ):
-            return direct.detach().to(device=device)
-        return None
+        return _checked(direct, "quant_args")
     hess_dir = quant_args.get("hessians_dir") or quant_args.get("hessians") or default_dir
-    key = quant_args.get("key") or quant_args.get("name") or quant_args.get("layer_name")
     if not hess_dir or not key:
         return None
-    from safetensors import safe_open
+    from safetensors import SafetensorError, safe_open
 
     cand = Path(str(hess_dir)) / f"{key}.safetensors"
     if not cand.is_file():
@@ -219,13 +228,51 @@ def _load_hin_hz_for_quant_args(
             if "hin_hz" not in set(f.keys()):
                 return None
             t = f.get_tensor("hin_hz")
-            if (t.ndim == 2 and t.shape == (k_dim, k_dim)) or (
-                t.ndim == 1 and t.numel() == k_dim * (k_dim + 1) // 2
-            ):
-                return t.to(device=device)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, SafetensorError) as exc:
+        raise RuntimeError(f"cannot read hin_hz for {key} from {cand}: {exc}") from exc
+    return _checked(t, str(cand))
+
+
+def _any_hin_hz_shard(hessians_dir: Path | None) -> bool:
+    """Return True if any shard in `hessians_dir` holds a `hin_hz` entry."""
+    if hessians_dir is None:
+        return False
+    from safetensors import safe_open
+
+    for shard in sorted(Path(hessians_dir).glob("*.safetensors")):
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            if "hin_hz" in set(f.keys()):
+                return True
+    return False
+
+
+def check_hz_blend_used(
+    calls: dict[str, Any], cfg: Exl3HookConfig, *, resumed: bool = False
+) -> str | None:
+    """Return the HZ blend count line for a finished encode, or None when HZ is off.
+
+    Raises RuntimeError when HZ was requested and no tensor used it. `beta <= 0` asks for the plain
+    Hessian, so it never raises. The counters of a resumed job miss the tensors done before the
+    restart, so there zero blends only raise when no shard holds `hin_hz`.
+    """
+    if not cfg.enable_hz_weighted_hin:
         return None
-    return None
+    blended = int(calls.get("hz_hin_blend", 0))
+    line = (
+        f"[pack-llama] HZ input Hessian: blended {blended} of "
+        f"{int(calls.get('hz_hin_tensors', 0))} quantized tensors"
+    )
+    if resumed:
+        line += " (since resume)"
+    unused = blended == 0 and cfg.hz_hin_beta > 0.0
+    if unused and not (resumed and _any_hin_hz_shard(cfg.hz_hessians_dir)):
+        raise RuntimeError(
+            "HZ-weighted input Hessians were requested but no tensor used one "
+            f"(hessians dir: {cfg.hz_hessians_dir}). The Hessians were likely collected "
+            "without hz_weighted_hin. Collect them again with it and encode in a new "
+            "work dir, or disable hz_weighted_hin."
+        )
+    return line
 
 
 def _is_gdn_in_role(role_or_name: str) -> bool:
