@@ -11,6 +11,7 @@ import pytest
 
 from pack_llama.calibration.pools import (
     CORE_POOL_NAMES,
+    CORE_POOL_SPECS,
     DEFAULT_STAGE1_LENGTHS,
     DEFAULT_STAGE5_LENGTHS,
     VLM_POOL_NAMES,
@@ -168,8 +169,15 @@ def test_load_core_cal_pools_cache_filters_and_fail_loud(tmp_path: Path) -> None
     )
     assert len(pools["web_prose"]) == 2
     assert all("W" * 50 not in t for t in pools["web_prose"])
-    assert len(pools["multilingual"]) == 1
-    assert non_latin_alpha_fraction(pools["multilingual"][0]) >= 0.55
+    assert 1 <= len(pools["multilingual"]) <= 2
+    assert all(non_latin_alpha_fraction(t) >= 0.55 for t in pools["multilingual"])
+    assert all(s.config is not None for s in CORE_POOL_SPECS["multilingual"])
+    assert all(
+        s.config is not None
+        for s in CORE_POOL_SPECS["agent_tool"]
+        if "hermes-function-calling-v1" in s.dataset_id
+    )
+    assert all("stack-edu" not in s.dataset_id for s in CORE_POOL_SPECS["code"])
 
     # Cache hit skips dataset_loader completely.
     calls_before = len(calls)

@@ -82,9 +82,16 @@ CORE_POOL_SPECS: dict[str, tuple[PoolSourceSpec, ...]] = {
     "code": (
         PoolSourceSpec(
             pool_name="code",
-            dataset_id="HuggingFaceTB/stack-edu",
+            dataset_id="codeparrot/codeparrot-clean-valid",
             config=None,
-            text_field="text",
+            text_field="content",
+            min_chars=120,
+        ),
+        PoolSourceSpec(
+            pool_name="code",
+            dataset_id="ise-uiuc/Magicoder-OSS-Instruct-75K",
+            config=None,
+            text_field="solution",
             min_chars=120,
         ),
     ),
@@ -108,7 +115,7 @@ CORE_POOL_SPECS: dict[str, tuple[PoolSourceSpec, ...]] = {
         PoolSourceSpec(
             pool_name="agent_tool",
             dataset_id="NousResearch/hermes-function-calling-v1",
-            config=None,
+            config="func_calling",
             text_field="conversations",
             min_chars=80,
         ),
@@ -124,20 +131,37 @@ CORE_POOL_SPECS: dict[str, tuple[PoolSourceSpec, ...]] = {
         PoolSourceSpec(
             pool_name="multilingual",
             dataset_id="HuggingFaceFW/fineweb-2",
-            config=None,
+            config="cmn_Hani",
+            text_field="text",
+            require_non_latin_frac=0.55,
+            min_chars=120,
+        ),
+        PoolSourceSpec(
+            pool_name="multilingual",
+            dataset_id="HuggingFaceFW/fineweb-2",
+            config="jpn_Jpan",
+            text_field="text",
+            require_non_latin_frac=0.55,
+            min_chars=120,
+        ),
+        PoolSourceSpec(
+            pool_name="multilingual",
+            dataset_id="HuggingFaceFW/fineweb-2",
+            config="rus_Cyrl",
+            text_field="text",
+            require_non_latin_frac=0.55,
+            min_chars=120,
+        ),
+        PoolSourceSpec(
+            pool_name="multilingual",
+            dataset_id="HuggingFaceFW/fineweb-2",
+            config="arb_Arab",
             text_field="text",
             require_non_latin_frac=0.55,
             min_chars=120,
         ),
     ),
     "long_ctx": (
-        PoolSourceSpec(
-            pool_name="long_ctx",
-            dataset_id="allenai/peS2o",
-            config=None,
-            text_field="text",
-            min_chars=1200,
-        ),
         PoolSourceSpec(
             pool_name="long_ctx",
             dataset_id="zai-org/LongAlign-10k",
