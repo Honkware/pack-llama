@@ -987,7 +987,8 @@ def run_quant_job(
                     _atomic_write_json(qcfg_path, qcfg)
                     raise RuntimeError(
                         f"stage5 polish ran out of memory in {failure['phase']} "
-                        f"(teacher={failure['teacher_mode']}); recorded in {qcfg_path}"
+                        f"(teacher={failure['teacher_mode']}); recorded in {qcfg_path}: "
+                        f"{failure['exception_message']}"
                     ) from exc
                 _warn(f"stage5 polish skipped: {exc}")
                 return {
@@ -1083,6 +1084,7 @@ def run_quant_job(
         stage5_receipt["status"] = verdict if stage5_result.get("applied") else "not_completed"
         stage5_receipt["reason"] = str(stage5_result.get("reason", ""))
         stage5_receipt["teacher_mode"] = stage5_result.get("teacher_mode")
+        stage5_receipt["teacher_oom_retry"] = bool(stage5_result.get("teacher_oom_retry"))
 
     eh14_calls = int(encode_calls.get("regularize_eh14", 0))
     kron_single = int(encode_calls.get("kron_refit", encode_calls.get("kron_refit_pos", 0)))

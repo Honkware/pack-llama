@@ -22,6 +22,8 @@ Run `pack-llama <command> --help` for full flags on any subcommand. Preset YAML 
 
 If Stage-5 polish runs out of GPU memory, `quant` exits non-zero without trying `ridge`. The failure is recorded under `pack_llama_stage5` in `<out_dir>/quantization_config.json`, and `bench --gate` rejects the checkpoint. A Stage-5 result rejected by its own validation check still falls back to `ridge` in `auto` mode.
 
+Stage-5 first caches BF16 teacher hidden states with the whole teacher on the GPU (`resident`). If that runs out of GPU memory, it retries once with the same teacher in host RAM and one decoder layer at a time on the GPU (`layer_offload`). The retry needs free host RAM for the BF16 weights, the hidden-state cache, and 4 GiB. Set `PACK_LLAMA_STAGE5_TEACHER=resident` or `layer_offload` to force one mode: it disables the retry, skips any existing teacher cache file, and overrides the layer-streamed teacher used when the BF16 model does not fit in VRAM. Models polished by the trait trunk runner (Qwen4) ignore it. `teacher_mode` and `teacher_oom_retry` under `pack_llama_stage5` record what ran.
+
 ## Key Quantization Flags (`quant`, `ladder`)
 
 | Flag | Purpose |

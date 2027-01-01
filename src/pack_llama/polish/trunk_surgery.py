@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gc
+import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ from .surgery_hf import (
     _ScaledFrozenLinear,
 )
 from .teacher_cache import (
+    PolishOutOfMemoryError,
     StreamedBlockOffloader,
     _collect_pre_head_batched,
     _collect_streamed_teacher_pre_head,
@@ -34,8 +37,50 @@ from .teacher_cache import (
     _save_teacher_cache,
     _teacher_cache_fingerprint,
     find_out_of_memory,
+    layer_offloaded_forward,
+    require_host_ram_for_teacher,
     resolve_teacher_cache_path,
 )
+
+
+def _collect_hf_teacher(
+    *,
+    offload: bool,
+    ref_path: Path,
+    batch_groups: Sequence[list[torch.Tensor]],
+    dev: torch.device,
+    load_dt: torch.dtype,
+    load_hf_model: Callable[..., Any],
+    get_pre_head: Callable[..., torch.Tensor],
+) -> tuple[torch.Tensor, list[list[torch.Tensor]], tuple[float, float]]:
+    """Return lm_head, pre-head hiddens per batch group and logit scaling of the HF teacher.
+
+    The teacher lives only in this frame, so returning or raising drops it. With offload it
+    stays in host RAM and its decoder layers visit dev one at a time.
+    """
+    if offload:
+        require_host_ram_for_teacher(ref_path, [b for group in batch_groups for b in group])
+    model = load_hf_model(on_cpu=offload)
+    model.eval()
+    lm_head_dt = torch.float16 if _can_use_hgemm(dev) else load_dt
+    # Cast on dev in both modes; a combined device and dtype move would cast on the CPU.
+    lm_head_w = model.get_output_embeddings().weight.detach().to(dev).to(dtype=lm_head_dt).cpu()
+    forward_ctx: Any = nullcontext()
+    if offload:
+        layers = _find_decoder_layers(model)
+        if layers is None:
+            raise RuntimeError("could not locate decoder layers for the layer_offload teacher")
+        base = getattr(model, "model", getattr(model, "transformer", None))
+        trunk = model if base is None else getattr(base, "language_model", base)
+        forward_ctx = layer_offloaded_forward(trunk, layers, dev)
+    with torch.no_grad(), forward_ctx:
+        hiddens = [
+            _collect_pre_head_batched(
+                model, group, get_pre_head_fn=get_pre_head, max_mbs_short=8, max_mbs_mid=4
+            )
+            for group in batch_groups
+        ]
+    return lm_head_w, hiddens, _extract_logit_scaling(getattr(model, "config", None))
 
 
 def prepare_teacher_and_cache(
@@ -82,6 +127,11 @@ def prepare_teacher_and_cache(
     eff_out_mult = 1.0 if output_multiplier is None else float(output_multiplier)
     eff_softcap = 0.0 if final_logit_softcapping is None else float(final_logit_softcapping)
     teacher: Any = None
+    forced_mode = os.environ.get("PACK_LLAMA_STAGE5_TEACHER", "").strip()
+    if forced_mode not in ("", "resident", "layer_offload"):
+        raise ValueError(
+            f"PACK_LLAMA_STAGE5_TEACHER must be resident or layer_offload, got {forced_mode!r}"
+        )
 
     reused_quant_skeleton = False
     resolved_cache_path = resolve_teacher_cache_path(root, teacher_cache_path)
@@ -133,7 +183,7 @@ def prepare_teacher_and_cache(
                 flush=True,
             )
 
-    if resolved_cache_path is not None:
+    if resolved_cache_path is not None and not forced_mode:
         cached = _load_teacher_cache_with_general(
             resolved_cache_path,
             len(train_batches),
@@ -170,6 +220,48 @@ def prepare_teacher_and_cache(
         teacher_mode = "disk_cache"
     else:
         teacher_mode = "streamed" if use_stream else "resident"
+    teacher_oom_retry = False
+    if teacher_train is None and (forced_mode or not use_stream):
+        modes = (forced_mode,) if forced_mode else ("resident", "layer_offload")
+        collected = None
+        for teacher_mode in modes:
+            try:
+                collected = _collect_hf_teacher(
+                    offload=teacher_mode == "layer_offload",
+                    ref_path=ref_path,
+                    batch_groups=(train_batches, val_batches, gv_batches),
+                    dev=dev,
+                    load_dt=load_dt,
+                    load_hf_model=load_hf_model,
+                    get_pre_head=get_pre_head,
+                )
+            except (RuntimeError, MemoryError) as exc:
+                if not isinstance(exc, MemoryError) and find_out_of_memory(exc) is None:
+                    raise
+                if teacher_mode == modes[-1]:
+                    raise PolishOutOfMemoryError(
+                        "teacher_cache", teacher_mode, exc, oom_retry=teacher_oom_retry
+                    ) from exc
+                teacher_oom_retry = True
+                print(
+                    f"[pack-llama] stage5 teacher cache: {teacher_mode} OOM, retrying with {modes[-1]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            # Outside the handler: the exception's traceback keeps the failed teacher alive.
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if collected is not None:
+                break
+        assert collected is not None
+        lm_head_w, (teacher_train, teacher_val, gv_hiddens), (cfg_mult, cfg_cap) = collected
+        teacher_general_val = gv_hiddens or None
+        if output_multiplier is None:
+            eff_out_mult = cfg_mult
+        if final_logit_softcapping is None:
+            eff_softcap = cfg_cap
+        _try_save_cache(lm_head_w, teacher_train, teacher_val, teacher_general_val)
     if use_stream:
         if teacher_train is None or teacher_val is None or lm_head_w is None:
             try:
@@ -285,49 +377,6 @@ def prepare_teacher_and_cache(
                 teacher = load_hf_model(on_cpu=True)
                 teacher.eval()
     else:
-        if teacher_train is None or teacher_val is None or lm_head_w is None:
-            t_ref = load_hf_model(on_cpu=False)
-            t_ref.eval()
-            cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(t_ref, "config", None))
-            eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
-            eff_softcap = (
-                cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
-            )
-            lm_head_dt = torch.float16 if _can_use_hgemm(dev) else load_dt
-            lm_head_w = t_ref.get_output_embeddings().weight.detach().to(dtype=lm_head_dt).cpu()
-            with torch.no_grad():
-                teacher_train = _collect_pre_head_batched(
-                    t_ref,
-                    train_batches,
-                    get_pre_head_fn=get_pre_head,
-                    max_mbs_short=8,
-                    max_mbs_mid=4,
-                )
-                teacher_val = _collect_pre_head_batched(
-                    t_ref,
-                    val_batches,
-                    get_pre_head_fn=get_pre_head,
-                    max_mbs_short=8,
-                    max_mbs_mid=4,
-                )
-                teacher_general_val = (
-                    _collect_pre_head_batched(
-                        t_ref,
-                        gv_batches,
-                        get_pre_head_fn=get_pre_head,
-                        max_mbs_short=8,
-                        max_mbs_mid=4,
-                    )
-                    if gv_batches
-                    else None
-                )
-            _try_save_cache(lm_head_w, teacher_train, teacher_val, teacher_general_val)
-            # Free the full BF16 teacher from GPU before Pass 2 starts at 0 GiB VRAM.
-            del t_ref
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
         skel = _build_skeleton_from_quant_dir(ref_path, root, shard_map, load_dt)
         if skel is not None:
             teacher = skel
@@ -360,6 +409,7 @@ def prepare_teacher_and_cache(
         "eff_softcap": eff_softcap,
         "teacher": teacher,
         "teacher_mode": teacher_mode,
+        "teacher_oom_retry": teacher_oom_retry,
         "reused_quant_skeleton": reused_quant_skeleton,
         "resolved_cache_path": resolved_cache_path,
     }

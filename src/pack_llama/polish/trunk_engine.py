@@ -277,7 +277,7 @@ def run_exl3_torch_polish(
             general_val_batches=general_val_batches,
         )
     except RuntimeError as exc:
-        if find_out_of_memory(exc) is None:
+        if isinstance(exc, PolishOutOfMemoryError) or find_out_of_memory(exc) is None:
             raise
         mode_tag = "streamed" if use_stream else "resident"
         raise PolishOutOfMemoryError("teacher_cache", mode_tag, exc) from exc
@@ -294,6 +294,7 @@ def run_exl3_torch_polish(
     eff_softcap = _prep["eff_softcap"]
     teacher = _prep["teacher"]
     teacher_mode = str(_prep.get("teacher_mode", "unknown"))
+    teacher_oom_retry = bool(_prep.get("teacher_oom_retry", False))
     reused_quant_skeleton = _prep["reused_quant_skeleton"]
 
     trainable, used_compressed = apply_exl3_decoder_surgery(
@@ -1106,7 +1107,9 @@ def run_exl3_torch_polish(
     except RuntimeError as exc:
         if find_out_of_memory(exc) is None:
             raise
-        raise PolishOutOfMemoryError("train", teacher_mode, exc) from exc
+        raise PolishOutOfMemoryError(
+            "train", teacher_mode, exc, oom_retry=teacher_oom_retry
+        ) from exc
     finally:
         if teacher is not None and orig_teacher_training is not None:
             teacher.train(orig_teacher_training)
@@ -1130,6 +1133,7 @@ def run_exl3_torch_polish(
         "used_compressed": used_compressed,
         "stream_layers": use_stream,
         "teacher_mode": teacher_mode,
+        "teacher_oom_retry": teacher_oom_retry,
         "reused_quant_skeleton": reused_quant_skeleton,
         "gdn_dense": is_gdn_dense,
         "steps": len(losses),

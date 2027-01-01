@@ -21,11 +21,14 @@ except ImportError:
 class PolishOutOfMemoryError(torch.cuda.OutOfMemoryError):
     """Unrecovered Stage-5 OOM tagged with the phase and teacher mode it happened in."""
 
-    def __init__(self, phase: str, teacher_mode: str, cause: BaseException) -> None:
+    def __init__(
+        self, phase: str, teacher_mode: str, cause: BaseException, *, oom_retry: bool = False
+    ) -> None:
         super().__init__(f"stage5 out of memory in {phase} (teacher={teacher_mode}): {cause}")
         self.phase = phase
         self.teacher_mode = teacher_mode
         self.cause = cause
+        self.oom_retry = oom_retry
 
 
 def find_out_of_memory(exc: BaseException) -> BaseException | None:
@@ -44,12 +47,14 @@ def find_out_of_memory(exc: BaseException) -> BaseException | None:
 
 def oom_failure_receipt(oom: BaseException, device: torch.device | str) -> dict[str, Any]:
     """JSON-serializable record of a Stage-5 OOM for quantization_config.json."""
-    phase, teacher_mode, cause = "train", "unknown", oom
+    phase, teacher_mode, cause, oom_retry = "train", "unknown", oom, False
     if isinstance(oom, PolishOutOfMemoryError):
         phase, teacher_mode, cause = oom.phase, oom.teacher_mode, oom.cause
+        oom_retry = oom.oom_retry
     receipt: dict[str, Any] = {
         "phase": phase,
         "teacher_mode": teacher_mode,
+        "teacher_oom_retry": oom_retry,
         "exception_type": type(cause).__name__,
         "exception_message": str(cause),
     }
@@ -290,6 +295,63 @@ class StreamedBlockOffloader:
     def evict_all(self) -> None:
         for idx in list(self._resident | set(self._prefetched.keys())):
             self.evict(idx)
+
+
+@contextmanager
+def layer_offloaded_forward(
+    trunk: torch.nn.Module, layers: Sequence[torch.nn.Module], device: torch.device
+):
+    """Run trunk.forward on device while only the executing decoder layer is resident there.
+
+    All trunk tensors outside layers stay on device, so every op sees the operands it would see
+    in a fully resident trunk. The trunk is frozen in place; layers end on the CPU.
+    """
+    in_layers = {id(mod) for layer in layers for mod in layer.modules()}
+    trunk.requires_grad_(False)
+    for mod in trunk.modules():
+        if id(mod) not in in_layers:
+            mod._apply(lambda t: t.to(device), recurse=False)
+    # Torch caches freed pinned pages, which would keep a whole pinned teacher in host RAM.
+    offloader = StreamedBlockOffloader(layers, device, min_offload_bytes=0, pin_memory=False)
+
+    def _evict(idx: int) -> None:
+        if offloader.use_cuda:
+            # Evicted tensors are reusable only after their kernels finish; without the wait
+            # several layers pile up in VRAM.
+            torch.cuda.current_stream(device).synchronize()
+        offloader.evict(idx)
+
+    hooks = []
+    for i, layer in enumerate(layers):
+        hooks.append(layer.register_forward_pre_hook(lambda *_a, i=i: offloader.activate(i)))
+        hooks.append(layer.register_forward_hook(lambda *_a, i=i: _evict(i)))
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+        offloader.evict_all()
+
+
+def require_host_ram_for_teacher(
+    ref_dir: Path, batches: Sequence[torch.Tensor], *, margin_bytes: int = 4 * 1024**3
+) -> None:
+    """Raise MemoryError unless host RAM holds the teacher, its FP16 pre-head cache and a margin."""
+    from ..core.contract import inspect_model_topology
+    from ..yaqa.dma import _detect_available_ram_bytes
+    from ..yaqa.stream_layers import estimate_model_safetensors_bytes
+
+    gib = float(1024**3)
+    teacher = estimate_model_safetensors_bytes(ref_dir)
+    cache = 2 * inspect_model_topology(ref_dir).hidden_size * sum(b.numel() for b in batches)
+    required = teacher + cache + margin_bytes
+    available = _detect_available_ram_bytes()
+    if available < required:
+        raise MemoryError(
+            f"layer_offload teacher needs {required / gib:.1f} GiB of host RAM "
+            f"(weights {teacher / gib:.1f}, hidden cache {cache / gib:.1f}, "
+            f"margin {margin_bytes / gib:.1f}) but only {available / gib:.1f} GiB is available"
+        )
 
 
 @contextmanager

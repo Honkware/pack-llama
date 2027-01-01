@@ -141,7 +141,7 @@ def test_teacher_cache_oom_fails_quant_and_gate(
         quant.run(polish_mode)
 
     assert quant.ridge_calls == 0
-    assert hf_loads == ([False] if teacher_mode == "resident" else [])
+    assert hf_loads == ([False, True] if teacher_mode == "resident" else [])
     qcfg = quant.qcfg()
     receipt = qcfg["pack_llama_stage5"]
     receipt.pop("cuda_memory_gib", None)
@@ -149,7 +149,8 @@ def test_teacher_cache_oom_fails_quant_and_gate(
         "requested": True,
         "status": "failed",
         "phase": "teacher_cache",
-        "teacher_mode": teacher_mode,
+        "teacher_mode": "layer_offload" if teacher_mode == "resident" else "streamed",
+        "teacher_oom_retry": teacher_mode == "resident",
         "exception_type": "OutOfMemoryError" if teacher_mode == "resident" else "RuntimeError",
         "exception_message": "CUDA out of memory: simulated",
     }
@@ -188,7 +189,49 @@ def test_acceptance_rejection_still_uses_ridge_and_passes_gate(
         "status": "rejected",
         "reason": "rejected: no held-out mean improvement",
         "teacher_mode": "resident",
+        "teacher_oom_retry": False,
     }
+    assert run_verify(quant.out_dir)["passed"] is True
+
+
+def test_short_host_ram_after_resident_oom_fails_quant_and_gate(
+    quant: _Quant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hf_loads: list[bool] = []
+
+    def _load_hf(*_a: Any, on_cpu: bool, **_kw: Any) -> Any:
+        hf_loads.append(on_cpu)
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory: simulated")
+
+    monkeypatch.setattr(engine_mod, "load_hf_causal_or_vlm_model", _load_hf)
+    monkeypatch.setattr("pack_llama.yaqa.dma._detect_available_ram_bytes", lambda: 2 * 1024**3)
+    with pytest.raises(RuntimeError, match=r"needs 4\.0 GiB of host RAM .* 2\.0 GiB is available"):
+        quant.run("auto")
+    assert quant.ridge_calls == 0
+    assert hf_loads == [False]
+    receipt = quant.qcfg()["pack_llama_stage5"]
+    assert receipt["status"] == "failed"
+    assert (receipt["teacher_mode"], receipt["teacher_oom_retry"]) == ("layer_offload", True)
+    assert receipt["exception_type"] == "MemoryError"
+    assert run_verify(quant.out_dir)["passed"] is False
+
+
+def test_resident_oom_retry_is_recorded_in_the_receipt(
+    quant: _Quant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "pack_llama.polish.engine.run_exl3_torch_polish",
+        lambda *_a, **_kw: {
+            "applied": True,
+            "accepted": True,
+            "reason": "accepted",
+            "teacher_mode": "layer_offload",
+            "teacher_oom_retry": True,
+        },
+    )
+    quant.run("auto")
+    receipt = quant.qcfg()["pack_llama_stage5"]
+    assert (receipt["teacher_mode"], receipt["teacher_oom_retry"]) == ("layer_offload", True)
     assert run_verify(quant.out_dir)["passed"] is True
 
 
