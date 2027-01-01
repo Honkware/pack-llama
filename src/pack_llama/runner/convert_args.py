@@ -748,6 +748,14 @@ def _build_resume_convert_argv(cfg: QuantJobConfig) -> list[str]:
         argv.append("--no_swap")
     if cfg.checkpoint_interval is not None and int(cfg.checkpoint_interval) > 0:
         argv.extend(["-cpi", str(int(cfg.checkpoint_interval))])
+    args_path = cfg.work_dir / "args.json"
+    saved = json.loads(args_path.read_text(encoding="utf-8")) if args_path.is_file() else {}
+    # convert.py re-derives these two from --out_scales on every run and ignores the saved values.
+    if saved.get("out_scales_hessian"):
+        argv.extend(["--out_scales", "yaqa"])
+    elif "apply_out_scales" in saved:
+        mode = {True: "always", False: "never", None: "auto"}[saved["apply_out_scales"]]
+        argv.extend(["--out_scales", mode])
     return argv
 
 

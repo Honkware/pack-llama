@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from pack_llama.polish import topk_cakld_loss
@@ -178,3 +180,62 @@ def test_checkpoint_interval_passthrough(tmp_path: Path) -> None:
         ]
     )
     assert ns.checkpoint_interval == 1800
+
+
+def _stock_out_scales_state(argv: list[str]) -> dict[str, bool | None]:
+    """What exllamav3 v1.7.6 prepare() derives from --out_scales on every run, resumed or not."""
+    parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
+    parser.add_argument("--out_scales", default="auto", choices=["auto", "always", "never", "yaqa"])
+    mode = parser.parse_known_args(argv)[0].out_scales
+    return {
+        "apply_out_scales": {"always": True, "never": False, "auto": None, "yaqa": None}[mode],
+        "out_scales_hessian": mode == "yaqa",
+    }
+
+
+@pytest.mark.parametrize("hessians_on_resume", [True, False])
+@pytest.mark.parametrize(
+    ("out_scales", "with_hessians", "expected"),
+    [
+        ("auto", True, "yaqa"),
+        ("yaqa", True, "yaqa"),
+        ("never", True, "never"),
+        ("always", True, "always"),
+        ("auto", False, "auto"),
+        ("never", False, "never"),
+        ("always", False, "always"),
+    ],
+)
+def test_resume_argv_keeps_out_scales_of_the_started_job(
+    tmp_path: Path, out_scales: str, with_hessians: bool, expected: str, hessians_on_resume: bool
+) -> None:
+    from dataclasses import replace
+
+    from pack_llama.core.specs import ModelTopology
+    from pack_llama.runner import build_convert_argv
+
+    topo = ModelTopology(
+        arch="TestCausalLM",
+        num_layers=2,
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=256,
+        head_dim=16,
+        num_q_heads=4,
+        num_kv_heads=2,
+    )
+    cfg = QuantJobConfig(
+        in_dir=tmp_path / "in",
+        work_dir=tmp_path,
+        out_dir=tmp_path / "out",
+        target_bpw=3.5,
+        out_scales=out_scales,
+        hessians_dir=tmp_path / "hess" if with_hessians else None,
+    )
+    fresh = _stock_out_scales_state(build_convert_argv(cfg, topo))
+    assert fresh == _stock_out_scales_state(["--out_scales", expected])
+    (tmp_path / "args.json").write_text(json.dumps(fresh), encoding="utf-8")
+
+    # The prep stage can resolve a different Hessian dir on resume; the started job's setting stands.
+    resume_cfg = replace(cfg, hessians_dir=tmp_path / "hess" if hessians_on_resume else None)
+    assert _stock_out_scales_state(_build_resume_convert_argv(resume_cfg)) == fresh
