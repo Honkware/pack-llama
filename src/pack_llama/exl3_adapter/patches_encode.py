@@ -1088,6 +1088,14 @@ def install_exl3_hooks(
                                     entry["calls"]["hz_hin_blend"] = (
                                         entry["calls"].get("hz_hin_blend", 0) + 1
                                     )
+                                    if (
+                                        h_hz.ndim == 1
+                                        and h_hz.numel() == int(h_arg.shape[0])
+                                        and int(h_arg.shape[0]) > 1
+                                    ):
+                                        entry["calls"]["hz_hin_diag_blend"] = (
+                                            entry["calls"].get("hz_hin_diag_blend", 0) + 1
+                                        )
                         if (
                             active_cfg.enable_cholesky_cache
                             and (fn_name != "scaled_ldl" or active_cfg.cache_scaled_ldl)

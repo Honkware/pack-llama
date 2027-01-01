@@ -45,6 +45,7 @@ from .flush import (
 )
 from .hz_gram import (
     SharedInputSnapshotCache,
+    accumulate_hz_diag_inplace,
     accumulate_hz_gram_inplace,
     should_collect_hz_for_dim,
 )
@@ -516,10 +517,11 @@ def collect_yaqa_1pass(
                             (n * (n + 1) // 2,), dtype=torch.float32, device=acc_device
                         )
                     hout_diag[key] = torch.zeros((n,), dtype=torch.float32, device=acc_device)
-                    if hz_weighted_hin and should_collect_hz_for_dim(k_in, hz_max_in_dim):
-                        hin_hz_packed[key] = torch.zeros(
-                            (k_in * (k_in + 1) // 2,), dtype=torch.float32, device=acc_device
-                        )
+                    if hz_weighted_hin:
+                        if should_collect_hz_for_dim(k_in, hz_max_in_dim):
+                            hin_hz_packed[key] = torch.zeros(
+                                (k_in * (k_in + 1) // 2,), dtype=torch.float32, device=acc_device
+                            )
                         hin_hz_diag[key] = torch.zeros(
                             (k_in,), dtype=torch.float32, device=acc_device
                         )
@@ -560,6 +562,7 @@ def collect_yaqa_1pass(
                     start_row = int(loaded_ckpt["completed_rows"])
                     loaded_tws = loaded_ckpt.get("tok_weight_sums") or {}
                     loaded_hhz = loaded_ckpt.get("hin_hz_packed") or {}
+                    loaded_hhzd = loaded_ckpt.get("hin_hz_diag") or {}
                     reject_partial_ckpt(
                         hz_weighted_hin,
                         out_dims,
@@ -575,6 +578,8 @@ def collect_yaqa_1pass(
                         tok_weight_sums[key] = float(loaded_tws.get(key, tok_counts[key]))
                         if hz_weighted_hin and key in hin_hz_packed and key in loaded_hhz:
                             hin_hz_packed[key].copy_(loaded_hhz[key])
+                        if hz_weighted_hin and key in hin_hz_diag and key in loaded_hhzd:
+                            hin_hz_diag[key].copy_(loaded_hhzd[key])
                     if active_moe_blocks and loaded_ckpt.get("moe_accum") is not None:
                         moe_accum_init = loaded_ckpt["moe_accum"]
                     if collect_lm_head_this_pass and isinstance(
@@ -641,16 +646,19 @@ def collect_yaqa_1pass(
                 _tok_w_sums=tok_weight_sums,
             ):
                 is_diag_only = key in _diag_only_keys
-                collect_hz = key in _hin_hz_packed
+                collect_hz_full = key in _hin_hz_packed
+                collect_hz_diag_only = (not collect_hz_full) and (key in _hin_hz_diag)
 
                 def _fwd(_mod, inp, mod_out):
                     if mod_out.requires_grad:
                         rw_snap = _cur_row_w[0]
-                        x_snap = (
-                            _hz_snap_cache.capture(inp[0])
-                            if (collect_hz and inp and isinstance(inp[0], torch.Tensor))
-                            else None
-                        )
+                        if collect_hz_full and inp and isinstance(inp[0], torch.Tensor):
+                            x_snap: torch.Tensor | None = _hz_snap_cache.capture(inp[0])
+                        elif collect_hz_diag_only and inp and isinstance(inp[0], torch.Tensor):
+                            # Never pin 52 layers of wide down_proj inputs in _hz_snap_cache.
+                            x_snap = inp[0].detach()
+                        else:
+                            x_snap = None
 
                         def _bwd(grad: torch.Tensor):
                             tag = (_cur_step[0], _cur_step[1], key)
@@ -670,14 +678,23 @@ def collect_yaqa_1pass(
                                 w_sum = float(n_g)
                             _tok_w_sums[key] += w_sum
                             if x_snap is not None:
-                                accumulate_hz_gram_inplace(
-                                    _hin_hz_packed[key],
-                                    _hin_hz_diag[key],
-                                    x_snap,
-                                    g2,
-                                    gamma=hz_weight_gamma,
-                                    token_weights=w_use,
-                                )
+                                if collect_hz_full:
+                                    accumulate_hz_gram_inplace(
+                                        _hin_hz_packed[key],
+                                        _hin_hz_diag[key],
+                                        x_snap,
+                                        g2,
+                                        gamma=hz_weight_gamma,
+                                        token_weights=w_use,
+                                    )
+                                elif collect_hz_diag_only:
+                                    accumulate_hz_diag_inplace(
+                                        _hin_hz_diag[key],
+                                        x_snap,
+                                        g2,
+                                        gamma=hz_weight_gamma,
+                                        token_weights=w_use,
+                                    )
                             if is_diag_only:
                                 d_acc = g2.float().square().sum(dim=0)
                                 _hout_diag[key].add_(d_acc.to(_hout_diag[key].device))
@@ -985,6 +1002,8 @@ def collect_yaqa_1pass(
                                 ckpt_payload["lm_head_w_sum"] = lm_head_w_sum
                             if hz_weighted_hin and hin_hz_packed:
                                 ckpt_payload["hin_hz_packed"] = hin_hz_packed
+                            if hz_weighted_hin and hin_hz_diag:
+                                ckpt_payload["hin_hz_diag"] = hin_hz_diag
                             if ckpt_writer.submit(ckpt_path, ckpt_payload):
                                 last_ckpt_rows = rows_done
                                 last_ckpt_t = now_mono
@@ -1029,6 +1048,7 @@ def collect_yaqa_1pass(
                 save_workers=save_workers,
                 ledoit_wolf_shrink=ledoit_wolf_shrink,
                 hin_hz_packed=hin_hz_packed if hz_weighted_hin else None,
+                hin_hz_diag=hin_hz_diag if hz_weighted_hin else None,
             )
             saved_total += len(saved)
             extra_saved = save_lm_head_and_dead_neurons(

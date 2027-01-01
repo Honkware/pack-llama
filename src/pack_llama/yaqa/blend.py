@@ -94,9 +94,9 @@ def blend_yaqa_hessian_dirs(
 ) -> dict[str, Any]:
     """Convex-blend multiple domain YAQA Hessian directories into `out_dir`.
 
-    Supports `hout`, `hout_diag`, `hin_hz`, and `lm_head` diagonal shards, applies conservative
-    `dead_mask` intersection (and `act_max_abs` elementwise max) across active sources when
-    `_dead_neurons.safetensors` is present, writes shards atomically, and persists a JSON
+    Supports `hout`, `hout_diag`, `hin_hz`, `hin_hz_diag`, and `lm_head` diagonal shards, applies
+    conservative `dead_mask` intersection (and `act_max_abs` elementwise max) across active sources
+    when `_dead_neurons.safetensors` is present, writes shards atomically, and persists a JSON
     provenance manifest (`_blend_manifest.json`) containing source SHA-256 digests.
     """
     if not sources:
@@ -170,7 +170,11 @@ def blend_yaqa_hessian_dirs(
                 if tk not in td:
                     continue
                 t_val = td[tk]
-                diag_hint = td.get("hout_diag") if tk == "hout" else None
+                diag_hint = (
+                    t_val
+                    if tk.endswith("_diag")
+                    else (td.get("hout_diag") if tk == "hout" else None)
+                )
                 tr = _tensor_trace(t_val, diag_hint=diag_hint)
                 group.append((t_val, w, tr))
             if group:

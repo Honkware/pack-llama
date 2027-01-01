@@ -18,6 +18,7 @@ from .dma import (
 )
 from .hz_gram import (
     SharedInputSnapshotCache,
+    accumulate_hz_diag_inplace,
     accumulate_hz_gram_inplace,
     should_collect_hz_for_dim,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "_save_partial_ckpt_raw",
     "_syrk_upper_bf16_to_f32_add_",
     "accumulate_hessian_from_buffers",
+    "accumulate_hz_diag_inplace",
     "accumulate_hz_gram_inplace",
     "accumulate_lm_head_exact_diag",
     "blend_yaqa_hessian_dirs",

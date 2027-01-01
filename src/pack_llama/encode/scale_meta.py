@@ -149,8 +149,10 @@ def blend_hin_trace_matched(
 ) -> torch.Tensor:
     """Trace-matched convex blend `(1 - beta) * H_in_std + beta * (tr(H_std)/tr(H_hz)) * H_in_hz`.
 
-    Accepts 2D `(K, K)` `h_std` and either 2D `(K, K)` or 1D packed upper-tri `K*(K+1)//2` `h_hz`.
-    Preserves exact trace and PSD property, and gracefully returns `h_std` when `h_hz` is absent or zero.
+    Accepts 2D `(K, K)` `h_std` and either 2D `(K, K)` `h_hz`, 1D packed upper-tri `K*(K+1)//2`
+    `h_hz`, or 1D diagonal `(K,)` `hin_hz_diag` (applied via in-place symmetric PSD congruence
+    scaling `D^{1/2} H_std D^{1/2}` preserving correlations and trace with zero extra `(K, K)`
+    allocation). Gracefully returns `h_std` when `h_hz` is absent or zero.
     """
     b = max(0.0, min(1.0, float(beta)))
     if h_hz is None or b <= 0.0 or h_std.ndim != 2 or h_std.shape[0] != h_std.shape[1]:
@@ -158,6 +160,28 @@ def blend_hin_trace_matched(
     k_dim = int(h_std.shape[0])
     if k_dim <= 0:
         return h_std
+
+    work_dt = torch.float32 if h_std.is_cuda else torch.float64
+    if h_hz.ndim == 1 and h_hz.numel() == k_dim:
+        s_std = h_std.detach().to(dtype=work_dt)
+        s_std = 0.5 * (s_std + s_std.T)
+        d_std = torch.diagonal(s_std)
+        d_hz = h_hz.detach().to(device=h_std.device, dtype=work_dt).clamp(min=0.0)
+        tr_std = float(d_std.sum().item())
+        tr_hz = float(d_hz.sum().item())
+        if tr_hz <= 1e-30 or tr_std <= 0.0:
+            return h_std
+        d_tgt = (1.0 - b) * d_std + b * (tr_std / tr_hz) * d_hz
+        eps = max(1e-30, 1e-12 * (tr_std / max(1, k_dim)))
+        ratio = torch.where(
+            d_std > eps, d_tgt / d_std.clamp(min=eps), torch.ones_like(d_std)
+        ).clamp(min=0.0, max=64.0)
+        scale = torch.sqrt(ratio)
+        s_std.mul_(scale[:, None]).mul_(scale[None, :])
+        tr_after = float(torch.diagonal(s_std).sum().item())
+        if tr_after > 1e-30 and abs(tr_after - tr_std) > 1e-6 * tr_std:
+            s_std.mul_(tr_std / tr_after)
+        return s_std.to(dtype=h_std.dtype).contiguous()
 
     if h_hz.ndim == 1:
         if h_hz.numel() != k_dim * (k_dim + 1) // 2:
@@ -170,7 +194,6 @@ def blend_hin_trace_matched(
     else:
         return h_std
 
-    work_dt = torch.float32 if h_std.is_cuda else torch.float64
     s_std = h_std.detach().to(dtype=work_dt)
     s_std = 0.5 * (s_std + s_std.T)
     s_hz = hz_2d.detach().to(device=h_std.device, dtype=work_dt)
@@ -191,31 +214,43 @@ def _load_hin_hz_for_quant_args(
     device: torch.device,
     default_dir: Path | None = None,
 ) -> torch.Tensor | None:
-    """Resolve `hin_hz` from `quant_args` directly or from `{hessians_dir}/{key}.safetensors`.
+    """Resolve `hin_hz` (or 1D `hin_hz_diag`) from `quant_args` or `{hessians_dir}/{key}.safetensors`.
 
     Stock exllamav3 quant_args carry `key` only, so `default_dir` names the shard directory.
-    Returns None when the shard or its `hin_hz` entry is missing (lm_head, GDN inputs and MoE
-    experts have none). Raises RuntimeError when the data is there but cannot be used.
+    Returns None when the shard or its `hin_hz`/`hin_hz_diag` entry is missing (lm_head, GDN
+    inputs and MoE experts have none). Raises RuntimeError when the data is there but cannot be used.
     """
     if not isinstance(quant_args, dict):
         return None
     key = quant_args.get("key") or quant_args.get("name") or quant_args.get("layer_name")
 
-    def _checked(t: torch.Tensor, source: str) -> torch.Tensor:
-        if (t.ndim == 2 and t.shape == (k_dim, k_dim)) or (
-            t.ndim == 1 and t.numel() == k_dim * (k_dim + 1) // 2
-        ):
+    def _checked(t: torch.Tensor, source: str, *, allow_1d_diag: bool = False) -> torch.Tensor:
+        is_full_2d = t.ndim == 2 and t.shape == (k_dim, k_dim)
+        is_packed = t.ndim == 1 and t.numel() == k_dim * (k_dim + 1) // 2
+        is_diag = allow_1d_diag and t.ndim == 1 and t.numel() == k_dim
+        if is_full_2d or is_packed or is_diag:
             return t.detach().to(device=device)
+        exp = (
+            f"({k_dim},)"
+            if allow_1d_diag
+            else f"({k_dim}, {k_dim}) or packed ({k_dim * (k_dim + 1) // 2},)"
+        )
         raise RuntimeError(
             f"hin_hz for {key or 'unnamed tensor'} in {source} has shape {tuple(t.shape)}, "
-            f"expected ({k_dim}, {k_dim}) or packed ({k_dim * (k_dim + 1) // 2},)"
+            f"expected {exp}"
         )
 
     direct = quant_args.get("H_in_hz")
     if direct is None:
         direct = quant_args.get("hin_hz")
     if isinstance(direct, torch.Tensor):
-        return _checked(direct, "quant_args")
+        return _checked(direct, "quant_args", allow_1d_diag=False)
+    direct_diag = quant_args.get("H_in_hz_diag")
+    if direct_diag is None:
+        direct_diag = quant_args.get("hin_hz_diag")
+    if isinstance(direct_diag, torch.Tensor):
+        return _checked(direct_diag, "quant_args", allow_1d_diag=True)
+
     hess_dir = quant_args.get("hessians_dir") or quant_args.get("hessians") or default_dir
     if not hess_dir or not key:
         return None
@@ -224,25 +259,32 @@ def _load_hin_hz_for_quant_args(
     cand = Path(str(hess_dir)) / f"{key}.safetensors"
     if not cand.is_file():
         return None
+    is_diag_entry = False
     try:
         with safe_open(str(cand), framework="pt", device="cpu") as f:
-            if "hin_hz" not in set(f.keys()):
+            fkeys = set(f.keys())
+            if "hin_hz" in fkeys:
+                t = f.get_tensor("hin_hz")
+            elif "hin_hz_diag" in fkeys:
+                t = f.get_tensor("hin_hz_diag")
+                is_diag_entry = True
+            else:
                 return None
-            t = f.get_tensor("hin_hz")
     except (OSError, RuntimeError, ValueError, SafetensorError) as exc:
         raise RuntimeError(f"cannot read hin_hz for {key} from {cand}: {exc}") from exc
-    return _checked(t, str(cand))
+    return _checked(t, str(cand), allow_1d_diag=is_diag_entry)
 
 
 def _any_hin_hz_shard(hessians_dir: Path | None) -> bool:
-    """Return True if any shard in `hessians_dir` holds a `hin_hz` entry."""
+    """Return True if any shard in `hessians_dir` holds a `hin_hz` or `hin_hz_diag` entry."""
     if hessians_dir is None:
         return False
     from safetensors import safe_open
 
     for shard in sorted(Path(hessians_dir).glob("*.safetensors")):
         with safe_open(str(shard), framework="pt", device="cpu") as f:
-            if "hin_hz" in set(f.keys()):
+            fkeys = set(f.keys())
+            if "hin_hz" in fkeys or "hin_hz_diag" in fkeys:
                 return True
     return False
 
@@ -254,14 +296,17 @@ def check_hz_blend_used(
 
     Raises RuntimeError when HZ was requested and no tensor used it. `beta <= 0` asks for the plain
     Hessian, so it never raises. The counters of a resumed job miss the tensors done before the
-    restart, so there zero blends only raise when no shard holds `hin_hz`.
+    restart, so there zero blends only raise when no shard holds `hin_hz` or `hin_hz_diag`.
     """
     if not cfg.enable_hz_weighted_hin:
         return None
     blended = int(calls.get("hz_hin_blend", 0))
+    diag_blended = int(calls.get("hz_hin_diag_blend", 0))
     total = int(calls.get("hz_hin_tensors", 0))
     skipped_max_dim = int(calls.get("hz_hin_skipped_max_dim", 0))
     line = f"[pack-llama] HZ input Hessian: blended {blended} of {total} quantized tensors"
+    if diag_blended > 0:
+        line += f" ({diag_blended} diag-scaled)"
     if skipped_max_dim > 0:
         line += f", skipped {skipped_max_dim} with in_features > {cfg.hz_max_in_dim}"
     if resumed:

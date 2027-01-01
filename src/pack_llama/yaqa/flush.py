@@ -291,6 +291,7 @@ def save_hessian_shards(
     save_workers: int = 8,
     ledoit_wolf_shrink: bool = False,
     hin_hz_packed: dict[str, torch.Tensor] | None = None,
+    hin_hz_diag: dict[str, torch.Tensor] | None = None,
 ) -> list[str]:
     """Normalize, optionally Ledoit-Wolf shrink, and atomically save Hessian safetensors shards."""
     from safetensors.torch import save_file
@@ -315,6 +316,8 @@ def save_hessian_shards(
             }
         if hin_hz_packed is not None and key in hin_hz_packed and hin_hz_packed[key].numel() > 0:
             tensors["hin_hz"] = (hin_hz_packed[key] / denom).detach().cpu().contiguous()
+        elif hin_hz_diag is not None and key in hin_hz_diag and hin_hz_diag[key].numel() > 0:
+            tensors["hin_hz_diag"] = (hin_hz_diag[key] / denom).detach().cpu().contiguous()
         tmp = out_path / f"{key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.safetensors.tmp"
         dst = out_path / f"{key}.safetensors"
         save_file(tensors, str(tmp))

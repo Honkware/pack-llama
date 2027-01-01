@@ -286,6 +286,18 @@ def _save_partial_ckpt_raw(ckpt_path: Path, payload: dict[str, Any]) -> bool:
                     digests[hhz_name] = _tensor_blake2b_hex(t_cpu)
                     hhz_index[str(key)] = hhz_name
 
+        hhzd_raw = payload.get("hin_hz_diag") or {}
+        hhzd_index: dict[str, str] = {}
+        if isinstance(hhzd_raw, dict):
+            for idx, key in enumerate(sorted(hhzd_raw.keys())):
+                t_val = hhzd_raw[key]
+                if isinstance(t_val, torch.Tensor) and t_val.numel() > 0:
+                    hhzd_name = f"hhzd.{idx}"
+                    t_cpu = t_val.detach().cpu().contiguous()
+                    tensors[hhzd_name] = t_cpu
+                    digests[hhzd_name] = _tensor_blake2b_hex(t_cpu)
+                    hhzd_index[str(key)] = hhzd_name
+
         # Ensure safetensors always has a valid metadata manifest even when target dict is empty.
         manifest: dict[str, Any] = {
             "version": _PARTIAL_CKPT_RAW_VERSION,
@@ -293,6 +305,7 @@ def _save_partial_ckpt_raw(ckpt_path: Path, payload: dict[str, Any]) -> bool:
             "key_index": key_index,
             "extra_hd_keys": extra_hd_keys,
             "hhz_index": hhz_index,
+            "hhzd_index": hhzd_index,
             "tok_counts": {str(k): tc[k] for k in sorted(tc.keys())},
             "tok_weight_sums": {str(k): float(tws[k]) for k in sorted(tws.keys())},
             "moe_accum": moe_manifest,
@@ -425,6 +438,13 @@ class _AsyncPartialCkptWriter:
             snap["hin_hz_packed"] = {
                 k: self._copy_tensor_into(hp_cache, f"__hhz__.{k}", v)
                 for k, v in hhz_raw.items()
+                if isinstance(v, torch.Tensor) and v.numel() > 0
+            }
+        hhzd_raw = payload.get("hin_hz_diag")
+        if isinstance(hhzd_raw, dict) and hhzd_raw:
+            snap["hin_hz_diag"] = {
+                k: self._copy_tensor_into(hd_cache, f"__hhzd__.{k}", v)
+                for k, v in hhzd_raw.items()
                 if isinstance(v, torch.Tensor) and v.numel() > 0
             }
         return snap
@@ -643,6 +663,13 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
                 if hhz_name in loaded_tensors:
                     hhz[orig_key] = loaded_tensors[hhz_name]
 
+        hhzd_index = manifest.get("hhzd_index") or {}
+        hhzd: dict[str, torch.Tensor] = {}
+        if isinstance(hhzd_index, dict):
+            for orig_key, hhzd_name in hhzd_index.items():
+                if hhzd_name in loaded_tensors:
+                    hhzd[orig_key] = loaded_tensors[hhzd_name]
+
         payload: dict[str, Any] = {
             "meta": meta,
             "hout_packed": hp,
@@ -653,6 +680,7 @@ def _load_partial_ckpt_raw(ckpt_path: Path) -> tuple[dict[str, Any] | None, str 
             "lm_head_diag": loaded_tensors.get("lm_head_diag"),
             "lm_head_w_sum": manifest.get("lm_head_w_sum"),
             "hin_hz_packed": hhz,
+            "hin_hz_diag": hhzd,
         }
         moe_manifest = manifest.get("moe_accum")
         if moe_manifest is not None:
@@ -789,6 +817,7 @@ def _load_partial_ckpt(
         "lm_head_diag": payload.get("lm_head_diag"),
         "lm_head_w_sum": payload.get("lm_head_w_sum"),
         "hin_hz_packed": payload.get("hin_hz_packed") or {},
+        "hin_hz_diag": payload.get("hin_hz_diag") or {},
     }
     if expected_moe_layers:
         if payload.get("moe_accum") is None:

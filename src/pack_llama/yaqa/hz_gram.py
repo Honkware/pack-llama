@@ -107,8 +107,47 @@ def accumulate_hz_gram_inplace(
     return n_tok
 
 
+def accumulate_hz_diag_inplace(
+    diag_acc: torch.Tensor,
+    x2: torch.Tensor,
+    g2: torch.Tensor,
+    *,
+    gamma: float = 0.5,
+    token_weights: torch.Tensor | None = None,
+    token_chunk: int = 2048,
+) -> int:
+    """Accumulate 1D diagonal of HZ-weighted `X_hz^T X_hz` immediately into `diag_acc`.
+
+    Used as a compact O(K) fallback for wide projections (`in_features > hz_max_in_dim`),
+    requiring ~4.1 MB total across 52 layers of 19,968-wide `down_proj`.
+    Returns the number of tokens accumulated.
+    """
+    x_flat = x2.detach().reshape(-1, int(x2.shape[-1]))
+    g_flat = g2.detach().reshape(-1, int(g2.shape[-1]))
+    n_tok = int(x_flat.shape[0])
+    k_in = int(x_flat.shape[1])
+    if n_tok == 0 or k_in == 0 or int(g_flat.shape[0]) != n_tok:
+        return 0
+
+    w_hz = compute_hz_token_weights(g_flat, gamma=gamma, token_weights=token_weights).to(
+        device=x_flat.device, dtype=torch.float32
+    )
+    diag_delta = torch.zeros((k_in,), dtype=torch.float32, device=x_flat.device)
+    chunk = max(1, int(token_chunk))
+    for t0 in range(0, n_tok, chunk):
+        t1 = min(n_tok, t0 + chunk)
+        diag_delta.add_(
+            (w_hz[t0:t1].unsqueeze(-1) * x_flat[t0:t1].to(torch.float32).square()).sum(dim=0)
+        )
+    if diag_delta.device != diag_acc.device:
+        diag_delta = diag_delta.to(device=diag_acc.device)
+    diag_acc.add_(diag_delta)
+    return n_tok
+
+
 __all__ = [
     "SharedInputSnapshotCache",
+    "accumulate_hz_diag_inplace",
     "accumulate_hz_gram_inplace",
     "should_collect_hz_for_dim",
 ]
