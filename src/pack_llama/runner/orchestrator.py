@@ -1000,7 +1000,7 @@ def run_quant_job(
                     if ridge_res.get("accepted") or not str(
                         polish_result.get("reason", "")
                     ).startswith("error:"):
-                        polish_result = ridge_res
+                        polish_result = {**ridge_res, "stage5": polish_result}
                         polish_applied = bool(polish_result.get("accepted", False))
         elif cfg.polish_mode == "ridge":
             polish_result = _run_ridge("ridge")
@@ -1155,6 +1155,10 @@ def run_quant_job(
             "pack_llama_run_config": str(run_yaml_path),
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
+            "pack_llama_stage5_oom": {
+                k: v for k, v in polish_result.get("stage5", polish_result).items()
+                if k.startswith("oom_") or k in ("final_mbs", "final_ckpt_stride", "final_max_row_len", "final_row_len_hist", "lm_head_device")
+            },
             "pack_llama_auto_polish_mix": bool(cfg.auto_polish_mix),
             "pack_llama_feed_cold_experts": bool(cfg.feed_cold_experts),
             "pack_llama_polish_onpolicy_frac": cfg.polish_onpolicy_frac,

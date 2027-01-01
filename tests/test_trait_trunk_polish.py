@@ -693,6 +693,72 @@ def test_qwen4_dual_safety_gates_accept_abort_and_rollback(tmp_path: Path) -> No
     assert res_disp["reason"] == "spy"
 
 
+def test_trait_oom_ladder_is_logged_and_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import pack_llama.polish.blocks.trunk_polish as tp_mod
+
+    ckpt = tmp_path / "qwen4_ckpt"
+    _write_tiny_qwen4_ckpt(ckpt)
+    cache_path = tmp_path / "teacher.safetensors"
+    train_b = [torch.randint(0, 32, (1, 6)) for _ in range(2)]
+    val_b = [torch.randint(0, 32, (1, 6))]
+    h_val = torch.randn((1, 6, 16))
+    _save_teacher_cache(
+        cache_path,
+        torch.randn((32, 16), dtype=torch.float16),
+        [torch.randn((1, 6, 16), dtype=torch.float16) for _ in train_b],
+        [h_val.to(torch.float16)],
+    )
+    calls = {"n": 0}
+    real_loss = tp_mod.chunked_skewed_fkl
+    real_cap = tp_mod.cap_batches_for_oom
+
+    def _loss(*a: Any, **kw: Any) -> torch.Tensor:
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise torch.cuda.OutOfMemoryError("simulated")
+        return real_loss(*a, **kw)
+
+    monkeypatch.setattr(tp_mod, "chunked_skewed_fkl", _loss)
+    monkeypatch.setattr(
+        tp_mod, "cap_batches_for_oom", lambda b, **kw: real_cap(b, **{**kw, "max_seq_len": 4})
+    )
+    res = run_trait_trunk_polish(
+        ckpt,
+        ckpt,
+        bits=3.5,
+        train_batches=train_b,
+        val_batches=val_b,
+        steps=1,
+        grad_accum=2,
+        micro_batch_size=2,
+        checkpoint_stride=2,
+        teacher_cache_path=cache_path,
+        device="cpu",
+        multi_gpu=False,
+        parity_max_rel_err=100.0,
+        parity_min_cos_sim=-1.0,
+        exl3_hidden_fn=lambda _d, _b, _dev: ([h_val.clone()], None),
+        disable_onq=True,
+    )
+    prefix = "[pack-llama] stage5 OOM ladder: "
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith(prefix)]
+    assert lines == [
+        f"{prefix}step=1 mbs 2->1 (ckpt_stride=2 mbs=1 lm_head=cpu max_row_len=6)",
+        f"{prefix}step=1 ckpt_stride 2->1 (ckpt_stride=1 mbs=1 lm_head=cpu max_row_len=6)",
+        f"{prefix}step=1 row cap 4096 on 2 rows (ckpt_stride=1 mbs=1 lm_head=cpu max_row_len=4)",
+    ]
+    assert res["oom_ladder"] == [
+        "step=1 mbs 2->1",
+        "step=1 ckpt_stride 2->1",
+        "step=1 row cap 4096 on 2 rows",
+    ]
+    assert (res["final_mbs"], res["final_ckpt_stride"], res["final_max_row_len"]) == (1, 1, 4)
+    assert res["final_row_len_hist"] == {"4": 2}
+    assert res["lm_head_device"] == "cpu"
+
+
 def test_stage5_gdn_dense_long_context_guard(tmp_path: Path) -> None:
     gdn_dir = tmp_path / "gdn_dense"
     gdn_dir.mkdir()

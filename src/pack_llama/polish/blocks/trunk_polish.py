@@ -30,7 +30,9 @@ from ..loss_stream import (
     check_onq_rollback_gate,
     greedy_loop_rate_from_hidden,
     load_cal_token_weights,
+    log_oom_ladder_step,
     onq_loss_from_hidden,
+    oom_ladder_receipt,
     resolve_auto_polish_row_weights,
     resolve_onq_fraction,
     weighted_chunked_skewed_fkl,
@@ -513,6 +515,16 @@ def run_trait_trunk_polish(
     ema_grads: dict[str, torch.Tensor] = {}
     ema_start = max(0, total_steps - 8)
     ema_decay = 0.8
+    oom_ladder: list[str] = []
+
+    def _oom_receipt() -> dict[str, Any]:
+        return oom_ladder_receipt(
+            oom_ladder,
+            ckpt_stride=cur_stride,
+            mbs=cur_mbs,
+            lm_head_w=lm_head_w,
+            batches=train_batches,
+        )
 
     for step in range(total_steps):
         step_indices = [train_order[(cursor + j) % n_train] for j in range(accum)]
@@ -629,9 +641,12 @@ def run_trait_trunk_polish(
                     torch.cuda.empty_cache()
                 if cur_mbs > 1 or cur_stride > 1:
                     if cur_mbs > 1:
+                        oom_ladder.append(f"step={step + 1} mbs {cur_mbs}->{cur_mbs // 2}")
                         cur_mbs = max(1, cur_mbs // 2)
                     else:
+                        oom_ladder.append(f"step={step + 1} ckpt_stride {cur_stride}->1")
                         cur_stride = 1
+                    log_oom_ladder_step(_oom_receipt())
                     print(
                         f"[qwen4-polish] OOM at step={step + 1}; retrying with "
                         f"mbs={cur_mbs} ckpt_stride={cur_stride}",
@@ -649,6 +664,8 @@ def run_trait_trunk_polish(
                     eff_token_weights = capped_tw
                     if capped_th is not None:
                         teacher_train = capped_th
+                    oom_ladder.append(f"step={step + 1} row cap 4096 on {n_cap} rows")
+                    log_oom_ladder_step(_oom_receipt())
                     continue
                 raise
         cursor += accum
@@ -846,4 +863,5 @@ def run_trait_trunk_polish(
         "loop_rate_after": loop_rate_after,
         "auto_polish_mix_weights": auto_polish_mix_weights,
         "used_token_weights": eff_token_weights is not None,
+        **_oom_receipt(),
     }

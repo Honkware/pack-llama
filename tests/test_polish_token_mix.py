@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
+import types
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from pack_llama.polish import (
     run_trait_trunk_polish,
     weighted_chunked_skewed_fkl,
 )
+from pack_llama.polish import trunk_engine as engine_mod
 
 POLISH_DIR = Path(__file__).resolve().parents[1] / "src" / "pack_llama" / "polish"
 
@@ -379,6 +382,133 @@ def test_loop_detection_and_oom_row_capping() -> None:
         assert w.shape[0] == b.shape[-1]
         assert t.shape[1] == b.shape[-1]
     assert logs and "50/40/10" in logs[0]
+
+
+class _CudaHeadStub(torch.Tensor):
+    """CPU tensor that claims CUDA residency until moved with .cpu()."""
+
+    is_cuda = True  # type: ignore[assignment]
+
+    def cpu(self, *_a: Any, **_kw: Any) -> torch.Tensor:
+        return self.as_subclass(torch.Tensor)
+
+
+class _TinyTrunk(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+        self.emb = torch.nn.Embedding(16, 4)
+        self.svh = torch.nn.Parameter(torch.full((4,), 0.9))
+
+    def gradient_checkpointing_enable(self, **_kw: Any) -> None:
+        return None
+
+    def forward(self, input_ids: torch.Tensor, **_kw: Any) -> Any:
+        return types.SimpleNamespace(hidden_states=[self.emb(input_ids) * self.svh])
+
+
+@pytest.mark.parametrize("n_oom", [0, 4])
+def test_stage5_oom_ladder_is_logged_and_recorded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    n_oom: int,
+) -> None:
+    torch.manual_seed(3)
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    save_file({"proj.svh": torch.ones(4)}, str(tmp_path / "model.safetensors"))
+    monkeypatch.setenv("PACK_LLAMA_STAGE5_CKPT_STRIDE", "2")
+    monkeypatch.delenv("PACK_LLAMA_STAGE5_MBS", raising=False)
+
+    trunk = _TinyTrunk()
+    train = [torch.randint(0, 16, (1, n)) for n in (3000, 3000, 1200)]
+    val = [torch.randint(0, 16, (1, 8))]
+    with torch.no_grad():
+        prep = {
+            "train_batches": train,
+            "eff_token_weights_in": None,
+            "eff_row_pool_labels": None,
+            "teacher_train": [trunk.emb(b) for b in train],
+            "teacher_val": [trunk.emb(b) for b in val],
+            "lm_head_w": torch.randn(16, 4).as_subclass(_CudaHeadStub),
+            "eff_out_mult": 1.0,
+            "eff_softcap": 0.0,
+            "teacher": trunk,
+            "reused_quant_skeleton": False,
+        }
+    monkeypatch.setattr(engine_mod, "prepare_teacher_and_cache", lambda **_kw: prep)
+    trainable = [("proj.svh", trunk.svh, lambda: trunk.svh, torch.float32, True, 3.0, None)]
+    monkeypatch.setattr(engine_mod, "apply_exl3_decoder_surgery", lambda **_kw: (trainable, 0))
+
+    calls = {"n": 0}
+    real_build = engine_mod.build_bucket_micro_batch
+
+    def _build(*a: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] <= n_oom:
+            raise torch.cuda.OutOfMemoryError("simulated")
+        return real_build(*a, **kw)
+
+    monkeypatch.setattr(engine_mod, "build_bucket_micro_batch", _build)
+    res = run_exl3_torch_polish(
+        tmp_path,
+        tmp_path,
+        bits=3.0,
+        train_batches=train,
+        val_batches=val,
+        steps=2,
+        grad_accum=3,
+        micro_batch_size=2,
+        ulp_snap=False,
+        disable_onq=True,
+        device="cpu",
+    )
+    assert res["applied"] is True
+    assert res["steps"] == 2
+    prefix = "[pack-llama] stage5 OOM ladder: "
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith(prefix)]
+    receipt_keys = (
+        "oom_ladder",
+        "final_mbs",
+        "final_ckpt_stride",
+        "final_max_row_len",
+        "final_row_len_hist",
+        "lm_head_device",
+        "oom_capped_rows",
+    )
+    receipt = json.loads(json.dumps({k: res[k] for k in receipt_keys}))
+    if n_oom == 0:
+        assert lines == []
+        assert receipt == {
+            "oom_ladder": [],
+            "final_mbs": 2,
+            "final_ckpt_stride": 2,
+            "final_max_row_len": 3000,
+            "final_row_len_hist": {"1200": 1, "3000": 2},
+            "lm_head_device": "cpu",
+            "oom_capped_rows": 0,
+        }
+        return
+    assert lines == [
+        f"{prefix}step=1 ckpt_stride 2->1 (ckpt_stride=1 mbs=2 lm_head=cpu max_row_len=3000)",
+        f"{prefix}step=1 mbs 2->1 (ckpt_stride=1 mbs=1 lm_head=cpu max_row_len=3000)",
+        f"{prefix}step=1 lm_head to cpu (ckpt_stride=1 mbs=1 lm_head=cpu max_row_len=3000)",
+        f"{prefix}step=1 row cap 1500 on 2 rows (ckpt_stride=1 mbs=1 lm_head=cpu max_row_len=1500)",
+    ]
+    assert receipt == {
+        "oom_ladder": [
+            "step=1 ckpt_stride 2->1",
+            "step=1 mbs 2->1",
+            "step=1 lm_head to cpu",
+            "step=1 row cap 1500 on 2 rows",
+        ],
+        "final_mbs": 1,
+        "final_ckpt_stride": 1,
+        "final_max_row_len": 1500,
+        "final_row_len_hist": {"1200": 1, "1500": 2},
+        "lm_head_device": "cpu",
+        "oom_capped_rows": 2,
+    }
 
 
 def test_phase4_polish_entrypoints_preserve_kwargs_and_exports() -> None:

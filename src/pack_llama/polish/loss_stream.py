@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -583,6 +584,37 @@ def cap_batches_for_oom(
         f"(50/40/10 schedule, max_seq_len={cap})"
     )
     return out_batches, out_weights, out_teacher, len(long_indices)
+
+
+def oom_ladder_receipt(
+    ladder: Sequence[str],
+    *,
+    ckpt_stride: int,
+    mbs: int,
+    lm_head_w: torch.Tensor | None,
+    batches: Sequence[torch.Tensor],
+) -> dict[str, Any]:
+    """JSON-serializable Stage-5 batching state after the OOM ladder steps in ``ladder``."""
+    row_lens = Counter(int(b.shape[-1]) for b in batches)
+    return {
+        "oom_ladder": list(ladder),
+        "final_mbs": int(mbs),
+        "final_ckpt_stride": int(ckpt_stride),
+        "final_max_row_len": max(row_lens, default=0),
+        "final_row_len_hist": {str(n): row_lens[n] for n in sorted(row_lens)},
+        "lm_head_device": str(lm_head_w.device) if lm_head_w is not None else "none",
+    }
+
+
+def log_oom_ladder_step(receipt: dict[str, Any]) -> None:
+    """Report the latest ladder step and the resulting state on stderr."""
+    print(
+        f"[pack-llama] stage5 OOM ladder: {receipt['oom_ladder'][-1]} "
+        f"(ckpt_stride={receipt['final_ckpt_stride']} mbs={receipt['final_mbs']} "
+        f"lm_head={receipt['lm_head_device']} max_row_len={receipt['final_max_row_len']})",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def align_token_weights_for_batch(

@@ -24,6 +24,8 @@ from .loss_stream import (
     check_onq_rollback_gate,
     greedy_loop_rate_from_hidden,
     load_cal_token_weights,
+    log_oom_ladder_step,
+    oom_ladder_receipt,
     resolve_auto_polish_row_weights,
     resolve_onq_fraction,
     weighted_chunked_skewed_fkl,
@@ -393,7 +395,6 @@ def run_exl3_torch_polish(
 
         cur_ckpt_stride = int(gc_guard_info.get("ckpt_stride", 1) or 1)
         if not use_stream and _should_keep_lm_head_on_gpu(lm_head_w, dev):
-            assert lm_head_w is not None
             lm_head_w = lm_head_w.to(dev)
 
         def _embed_for_stream(batch: torch.Tensor) -> tuple[torch.Tensor, Any]:
@@ -699,6 +700,18 @@ def run_exl3_torch_polish(
             return base_loss * float(weight_sum)
 
         oom_capped_rows = 0
+        oom_ladder: list[str] = []
+
+        def _oom_receipt() -> dict[str, Any]:
+            assert lm_head_w is not None
+            return oom_ladder_receipt(
+                oom_ladder,
+                ckpt_stride=cur_ckpt_stride,
+                mbs=mbs,
+                lm_head_w=lm_head_w,
+                batches=train_batches,
+            )
+
         for step in range(total_steps):
             while True:
                 opt.zero_grad(set_to_none=True)
@@ -801,18 +814,24 @@ def run_exl3_torch_polish(
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     if not use_stream and cur_ckpt_stride > 1:
+                        oom_ladder.append(f"step={step + 1} ckpt_stride {cur_ckpt_stride}->1")
                         cur_ckpt_stride = 1
                         set_decoder_ckpt_stride(teacher, 1)
+                        log_oom_ladder_step(_oom_receipt())
                         batch_cursor = saved_cursor
                         continue
                     if mbs > 1:
+                        oom_ladder.append(f"step={step + 1} mbs {mbs}->{mbs // 2}")
                         mbs = max(1, mbs // 2)
+                        log_oom_ladder_step(_oom_receipt())
                         batch_cursor = saved_cursor
                         continue
                     if lm_head_w is not None and lm_head_w.is_cuda:
                         lm_head_w = lm_head_w.cpu()
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
+                        oom_ladder.append(f"step={step + 1} lm_head to cpu")
+                        log_oom_ladder_step(_oom_receipt())
                         batch_cursor = saved_cursor
                         continue
                     cur_max_seq = max((int(b.shape[-1]) for b in train_batches), default=0)
@@ -829,6 +848,8 @@ def run_exl3_torch_polish(
                         if capped_th is not None:
                             teacher_train = capped_th
                         oom_capped_rows += n_cap
+                        oom_ladder.append(f"step={step + 1} row cap {cap_target} on {n_cap} rows")
+                        log_oom_ladder_step(_oom_receipt())
                         batch_cursor = saved_cursor
                         continue
                     raise
@@ -1081,6 +1102,7 @@ def run_exl3_torch_polish(
                     _layer_any: Any = _layer_ref
                     _layer_any.gradient_checkpointing = _orig_gc
         clear_autograd_scratch_caches()
+    oom_receipt = _oom_receipt()
     teacher = None
     lm_head_w = None
     gc.collect()
@@ -1123,4 +1145,5 @@ def run_exl3_torch_polish(
         "auto_polish_mix_weights": auto_polish_mix_weights,
         "used_token_weights": eff_token_weights is not None,
         "oom_capped_rows": oom_capped_rows,
+        **oom_receipt,
     }

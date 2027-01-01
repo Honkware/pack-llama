@@ -372,8 +372,9 @@ def test_cmd_polish_and_yaqa_forward_phase4_kwargs_with_guard(
     _ = capsys.readouterr()
 
 
+@pytest.mark.parametrize("polish_mode", ["fast", "auto"])
 def test_orchestrator_records_phase4_and_forwards_to_stage5(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, polish_mode: str
 ) -> None:
     from safetensors.torch import save_file
 
@@ -400,10 +401,20 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(
     cal_file.write_bytes(b"0")
 
     captured: dict[str, Any] = {}
+    oom_receipt = {
+        "oom_ladder": ["step=1 mbs 2->1"],
+        "oom_capped_rows": 0,
+        "final_mbs": 1,
+        "final_ckpt_stride": 1,
+        "final_max_row_len": 4096,
+        "final_row_len_hist": {"4096": 3},
+        "lm_head_device": "cpu",
+    }
 
     def _fake_polish(out_d: Path, ref_d: Path, **kwargs: Any) -> dict[str, Any]:
         captured.update(kwargs)
-        return {"applied": True, "accepted": True, "reason": "ok"}
+        accepted = polish_mode == "fast"
+        return {"applied": True, "accepted": accepted, "reason": "ok", **oom_receipt}
 
     class _FakeParser:
         def parse_args(self, argv: list[str]) -> SimpleNamespace:
@@ -431,6 +442,12 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(
 
     monkeypatch.setattr("pack_llama.polish.engine.run_exl3_torch_polish", _fake_polish)
     monkeypatch.setattr("pack_llama.polish.run_exl3_torch_polish", _fake_polish)
+    monkeypatch.setattr(
+        "pack_llama.polish.run_exl3_block_ridge_polish",
+        lambda *a, **kw: {"applied": True, "accepted": True, "reason": "ridge_ok"},
+    )
+    split = [torch.zeros(1, 8, dtype=torch.long)] * 2
+    monkeypatch.setattr(orch_mod, "_load_cal_split_rows", lambda *a, **kw: (split, split))
     monkeypatch.setattr(
         orch_mod,
         "_load_polish_bundle",
@@ -474,7 +491,7 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(
         out_dir=out_dir,
         target_bpw=3.0,
         cal_data=cal_file,
-        polish_mode="fast",
+        polish_mode=polish_mode,
         auto_polish_mix=False,
         feed_cold_experts=False,
         polish_onpolicy_frac=0.3,
@@ -491,3 +508,8 @@ def test_orchestrator_records_phase4_and_forwards_to_stage5(
     assert run_yaml["polish"]["auto_polish_mix"] is False
     assert run_yaml["polish"]["onpolicy_frac"] == pytest.approx(0.3)
     assert run_yaml["polish"]["disable_onq"] is True
+
+    # A rejected Stage-5 run keeps its receipt when the ridge fallback replaces the result.
+    qcfg = json.loads((out_dir / "quantization_config.json").read_text(encoding="utf-8"))
+    assert qcfg["pack_llama_stage5_oom"] == oom_receipt
+    assert qcfg["pack_llama_polish_reason"] == ("ok" if polish_mode == "fast" else "ridge_ok")
