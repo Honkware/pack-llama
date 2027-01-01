@@ -6,6 +6,7 @@ import importlib
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -48,6 +49,7 @@ class Exl3HookConfig:
     hout_max_2d_dim: int = 4096
     enable_hz_weighted_hin: bool = False
     hz_hin_beta: float = 0.5
+    hz_hessians_dir: Path | None = None
 
 
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
@@ -186,8 +188,12 @@ def _load_hin_hz_for_quant_args(
     quant_args: dict[str, Any] | None,
     k_dim: int,
     device: torch.device,
+    default_dir: Path | None = None,
 ) -> torch.Tensor | None:
-    """Resolve `hin_hz` from `quant_args` directly or from `{hessians_dir}/{key}.safetensors`."""
+    """Resolve `hin_hz` from `quant_args` directly or from `{hessians_dir}/{key}.safetensors`.
+
+    Stock exllamav3 quant_args carry `key` only, so `default_dir` names the shard directory.
+    """
     if not isinstance(quant_args, dict):
         return None
     direct = quant_args.get("H_in_hz")
@@ -199,12 +205,10 @@ def _load_hin_hz_for_quant_args(
         ):
             return direct.detach().to(device=device)
         return None
-    hess_dir = quant_args.get("hessians_dir") or quant_args.get("hessians")
+    hess_dir = quant_args.get("hessians_dir") or quant_args.get("hessians") or default_dir
     key = quant_args.get("key") or quant_args.get("name") or quant_args.get("layer_name")
     if not hess_dir or not key:
         return None
-    from pathlib import Path
-
     from safetensors import safe_open
 
     cand = Path(str(hess_dir)) / f"{key}.safetensors"

@@ -403,3 +403,37 @@ def test_blend_yaqa_hessian_dirs_convex_endpoints_trace_deadmask_and_sha256(tmp_
         blend_yaqa_hessian_dirs([(dir_a, -0.1), (dir_b, 1.1)], tmp_path / "bad1")
     with pytest.raises(ValueError, match="sum to 1.0"):
         blend_yaqa_hessian_dirs([(dir_a, 0.3), (dir_b, 0.3)], tmp_path / "bad2")
+
+
+def test_hz_blend_resolves_shard_from_hook_config_dir(tmp_path: Path) -> None:
+    """Stock exllamav3 quant_args carry `key` but no Hessian dir; the hook config supplies it."""
+    torch.manual_seed(43)
+    a = torch.randn((16, 16), dtype=torch.float32)
+    b = torch.randn((16, 16), dtype=torch.float32)
+    h_std = a @ a.T + 0.2 * torch.eye(16)
+    h_hz_packed = pack_sym_gpu(3.0 * (b @ b.T + 0.1 * torch.eye(16)))
+    save_file({"hin_hz": h_hz_packed}, str(tmp_path / "model.layers.0.proj.safetensors"))
+
+    seen_h: list[torch.Tensor] = []
+    mock_mod = types.SimpleNamespace(
+        scaled_ldl=lambda H, su, qa: (seen_h.append(H.detach().clone()), H)[1],
+    )
+    install_exl3_hooks(
+        Exl3HookConfig(
+            enable_hz_weighted_hin=True,
+            hz_hin_beta=0.5,
+            hz_hessians_dir=tmp_path,
+            cache_scaled_ldl=False,
+        ),
+        target_module=mock_mod,
+    )
+    try:
+        su = torch.ones((16, 1), dtype=torch.float32)
+        mock_mod.scaled_ldl(h_std, su, {"key": "model.layers.0.proj"})
+        assert torch.allclose(
+            seen_h[-1], blend_hin_trace_matched(h_std, h_hz_packed, beta=0.5), atol=1e-5
+        )
+        mock_mod.scaled_ldl(h_std, su, {"key": "model.layers.9.absent"})
+        assert torch.equal(seen_h[-1], h_std)
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)

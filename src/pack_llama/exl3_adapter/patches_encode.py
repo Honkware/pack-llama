@@ -180,7 +180,12 @@ def install_exl3_hooks(
                         _TLS.H_out = quant_args.get("H_out")
                         _TLS.x_max_abs = quant_args.get("x_max_abs")
                     _TLS.H_in_hz = (
-                        _load_hin_hz_for_quant_args(quant_args, int(weight.shape[0]), weight.device)
+                        _load_hin_hz_for_quant_args(
+                            quant_args,
+                            int(weight.shape[0]),
+                            weight.device,
+                            active_cfg.hz_hessians_dir,
+                        )
                         if active_cfg.enable_hz_weighted_hin
                         else None
                     )
@@ -1060,6 +1065,7 @@ def install_exl3_hooks(
                                     qa_hz if isinstance(qa_hz, dict) else None,
                                     int(h_arg.shape[0]),
                                     h_arg.device,
+                                    active_cfg.hz_hessians_dir,
                                 )
                             if h_hz is None:
                                 h_hz = getattr(_TLS, "H_in_hz", None)

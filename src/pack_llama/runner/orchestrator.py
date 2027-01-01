@@ -723,6 +723,7 @@ def run_quant_job(
                 hout_pr_target=cfg.hout_pr_target, hout_rho_max=cfg.hout_rho_max,
                 hout_diag_cap=cfg.hout_diag_cap,
                 enable_hz_weighted_hin=cfg.hz_weighted_hin, hz_hin_beta=cfg.hz_hin_beta,
+                hz_hessians_dir=cfg.hessians_dir or eff_hessians_dir,
             )
             eff_sigma_reg_out_floor = (
                 min(float(cfg.sigma_reg_out_floor), float(cfg.hessians_reg))
