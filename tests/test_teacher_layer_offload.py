@@ -76,7 +76,13 @@ class _Teacher:
         self.models.append(weakref.ref(model))
         return model if on_cpu else model.to(self.dev)
 
-    def prepare(self, *, cache: Path | None = None, use_stream: bool = False) -> dict[str, Any]:
+    def prepare(
+        self,
+        *,
+        cache: Path | None = None,
+        use_stream: bool = False,
+        auto_teacher: str | None = None,
+    ) -> dict[str, Any]:
         return prepare_teacher_and_cache(
             root=self.root,
             ref_path=self.ref,
@@ -91,6 +97,7 @@ class _Teacher:
             final_logit_softcapping=None,
             teacher_cache_path=cache,
             use_stream=use_stream,
+            auto_teacher=auto_teacher,
             dev=self.dev,
             load_dt=torch.bfloat16,
             load_hf_model=self._load,
@@ -232,6 +239,36 @@ def test_resident_oom_retries_once_after_releasing_the_teacher(
     assert (got["teacher_mode"], got["teacher_oom_retry"]) == ("layer_offload", True)
     assert capsys.readouterr().err.count(RETRY_LINE) == 1
     _assert_same_cache(want, got)
+
+
+def test_preflight_selected_layer_offload_never_calls_the_streamed_collector(
+    teacher: _Teacher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _streamed(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("streamed collector called")
+
+    monkeypatch.setattr(surg_mod, "_collect_streamed_teacher_pre_head", _streamed)
+    want = teacher.prepare()
+    cache = tmp_path / "teacher.safetensors"
+    got = teacher.prepare(cache=cache, use_stream=True, auto_teacher="layer_offload")
+    assert (got["teacher_mode"], got["teacher_oom_retry"]) == ("layer_offload", False)
+    assert teacher.loads == [False, True]
+    _assert_same_cache(want, got)
+    # Unlike the environment override, the automatic choice reuses a cache file.
+    again = teacher.prepare(cache=cache, use_stream=True, auto_teacher="layer_offload")
+    assert again["teacher_mode"] == "disk_cache"
+
+    monkeypatch.setenv("PACK_LLAMA_STAGE5_TEACHER", "resident")
+    forced = teacher.prepare(use_stream=True, auto_teacher="layer_offload")
+    assert forced["teacher_mode"] == "resident"
+
+    monkeypatch.delenv("PACK_LLAMA_STAGE5_TEACHER")
+    monkeypatch.setattr("pack_llama.yaqa.dma._detect_available_ram_bytes", lambda: 1)
+    teacher.loads.clear()
+    with pytest.raises(PolishOutOfMemoryError, match="of host RAM") as err:
+        teacher.prepare(use_stream=True, auto_teacher="layer_offload")
+    assert (err.value.teacher_mode, err.value.oom_retry) == ("layer_offload", False)
+    assert teacher.loads == []
 
 
 def test_layer_offload_oom_after_retry_is_a_tagged_failure(teacher: _Teacher) -> None:

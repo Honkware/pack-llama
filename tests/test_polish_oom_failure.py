@@ -114,15 +114,15 @@ def _raise(exc: Exception) -> Any:
 
 
 @pytest.mark.parametrize("polish_mode", ["auto", "full"])
-@pytest.mark.parametrize("teacher_mode", ["resident", "streamed"])
+@pytest.mark.parametrize("teacher_fits", [True, False])
 def test_teacher_cache_oom_fails_quant_and_gate(
     quant: _Quant,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     polish_mode: str,
-    teacher_mode: str,
+    teacher_fits: bool,
 ) -> None:
-    quant.gpu_only_fits = teacher_mode == "resident"
+    quant.gpu_only_fits = teacher_fits
     hf_loads: list[bool] = []
 
     def _load_hf(*_a: Any, on_cpu: bool, **_kw: Any) -> Any:
@@ -130,18 +130,17 @@ def test_teacher_cache_oom_fails_quant_and_gate(
         raise torch.cuda.OutOfMemoryError("CUDA out of memory: simulated")
 
     monkeypatch.setattr(engine_mod, "load_hf_causal_or_vlm_model", _load_hf)
-    # CUDA extensions report allocator failures as a bare RuntimeError.
     monkeypatch.setattr(
         surg_mod,
         "_collect_streamed_teacher_pre_head",
-        _raise(RuntimeError("CUDA out of memory: simulated")),
+        _raise(AssertionError("quant must not use the exllamav3 teacher")),
     )
 
     with pytest.raises(RuntimeError, match="stage5 polish ran out of memory in teacher_cache"):
         quant.run(polish_mode)
 
     assert quant.ridge_calls == 0
-    assert hf_loads == ([False, True] if teacher_mode == "resident" else [])
+    assert hf_loads == ([False, True] if teacher_fits else [True])
     qcfg = quant.qcfg()
     receipt = qcfg["pack_llama_stage5"]
     receipt.pop("cuda_memory_gib", None)
@@ -149,9 +148,9 @@ def test_teacher_cache_oom_fails_quant_and_gate(
         "requested": True,
         "status": "failed",
         "phase": "teacher_cache",
-        "teacher_mode": "layer_offload" if teacher_mode == "resident" else "streamed",
-        "teacher_oom_retry": teacher_mode == "resident",
-        "exception_type": "OutOfMemoryError" if teacher_mode == "resident" else "RuntimeError",
+        "teacher_mode": "layer_offload",
+        "teacher_oom_retry": teacher_fits,
+        "exception_type": "OutOfMemoryError",
         "exception_message": "CUDA out of memory: simulated",
     }
     assert qcfg["bits"] == 3.0
@@ -166,6 +165,47 @@ def test_teacher_cache_oom_fails_quant_and_gate(
         "stage5 polish was requested but did not complete "
         "(status=failed): CUDA out of memory: simulated"
     ]
+
+
+def test_explicit_stream_layers_oom_is_tagged_streamed(
+    quant: _Quant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    quant._convert(None, None)
+    # CUDA extensions report allocator failures as a bare RuntimeError.
+    monkeypatch.setattr(
+        surg_mod,
+        "_collect_streamed_teacher_pre_head",
+        _raise(RuntimeError("CUDA out of memory: simulated")),
+    )
+    rows = [torch.zeros(1, 8, dtype=torch.long)]
+    with pytest.raises(PolishOutOfMemoryError) as err:
+        run_exl3_torch_polish(
+            quant.out_dir,
+            quant.in_dir,
+            bits=3.0,
+            train_batches=rows,
+            val_batches=rows,
+            stream_layers=True,
+            device="cpu",
+        )
+    assert (err.value.phase, err.value.teacher_mode) == ("teacher_cache", "streamed")
+
+
+@pytest.mark.parametrize("teacher_fits", [True, False])
+def test_quant_keeps_student_streaming_but_picks_the_hf_teacher(
+    quant: _Quant, monkeypatch: pytest.MonkeyPatch, teacher_fits: bool
+) -> None:
+    quant.gpu_only_fits = teacher_fits
+    seen: dict[str, Any] = {}
+
+    def _prepare(**kw: Any) -> dict[str, Any]:
+        seen.update(kw)
+        return {"error": "stop after teacher selection"}
+
+    monkeypatch.setattr(engine_mod, "prepare_teacher_and_cache", _prepare)
+    quant.run("full")
+    assert seen["use_stream"] is (not teacher_fits)
+    assert seen["auto_teacher"] == (None if teacher_fits else "layer_offload")
 
 
 def test_acceptance_rejection_still_uses_ridge_and_passes_gate(

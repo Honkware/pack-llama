@@ -944,6 +944,7 @@ def run_quant_job(
                     "ulp_snap": cfg.polish_ulp_snap,
                     "use_compressed_exl3": True,
                     "stream_layers": want_stream,
+                    "auto_teacher": "layer_offload" if want_stream else None,
                     "device": primary_dev,
                 }
                 phase4_kwargs: dict[str, Any] = {

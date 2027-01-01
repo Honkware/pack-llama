@@ -102,8 +102,13 @@ def prepare_teacher_and_cache(
     load_hf_model: Callable[..., Any],
     get_pre_head: Callable[..., torch.Tensor],
     general_val_batches: list[torch.Tensor] | None = None,
+    auto_teacher: str | None = None,
 ) -> dict[str, Any]:
-    """Load or collect Pass-1 teacher pre-head states and build the student skeleton."""
+    """Load or collect Pass-1 teacher pre-head states and build the student skeleton.
+
+    auto_teacher is the HF teacher mode picked by a preflight check. It replaces the exllamav3
+    teacher that use_stream alone selects, and PACK_LLAMA_STAGE5_TEACHER overrides it.
+    """
     # Pass 1: Collect teacher pre-lm_head hidden states and lm_head weight.
     # Budget Pass-1 teacher collection to the rows actually needed by `steps` so 64-128 step runs
     # do not compute BF16 hidden states for unused tail rows, while allowing prefix reuse across rungs.
@@ -221,8 +226,9 @@ def prepare_teacher_and_cache(
     else:
         teacher_mode = "streamed" if use_stream else "resident"
     teacher_oom_retry = False
-    if teacher_train is None and (forced_mode or not use_stream):
-        modes = (forced_mode,) if forced_mode else ("resident", "layer_offload")
+    selected_mode = forced_mode or auto_teacher
+    if teacher_train is None and (selected_mode or not use_stream):
+        modes = (selected_mode,) if selected_mode else ("resident", "layer_offload")
         collected = None
         for teacher_mode in modes:
             try:

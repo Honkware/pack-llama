@@ -108,6 +108,7 @@ def run_exl3_torch_polish(
     token_tile_size: int = 512,
     use_compressed_exl3: bool = True,
     stream_layers: bool = False,
+    auto_teacher: str | None = None,
     slice_cols: int | None = None,
     teacher_cache_path: Path | str | None = None,
     output_multiplier: float | None = None,
@@ -275,11 +276,12 @@ def run_exl3_torch_polish(
             load_hf_model=_load_hf_model,
             get_pre_head=_get_pre_head,
             general_val_batches=general_val_batches,
+            auto_teacher=auto_teacher,
         )
     except RuntimeError as exc:
         if isinstance(exc, PolishOutOfMemoryError) or find_out_of_memory(exc) is None:
             raise
-        mode_tag = "streamed" if use_stream else "resident"
+        mode_tag = auto_teacher or ("streamed" if use_stream else "resident")
         raise PolishOutOfMemoryError("teacher_cache", mode_tag, exc) from exc
     if "error" in _prep:
         return {"applied": False, "accepted": False, "reason": _prep["error"]}
