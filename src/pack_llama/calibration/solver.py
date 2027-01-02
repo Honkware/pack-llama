@@ -572,11 +572,45 @@ def solve_optimal_cal_mix(
     return opt_dict, diag
 
 
+def _project_bounded_simplex(w: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Project weights onto {lo_i <= x_i <= hi_i, sum(x) = 1} preserving relative ratios."""
+    lo_eff = lo.astype(np.float64, copy=True)
+    hi_eff = np.maximum(hi.astype(np.float64, copy=True), lo_eff)
+    lo_sum = float(lo_eff.sum())
+    if lo_sum > 1.0:
+        lo_eff = lo_eff / lo_sum
+    hi_sum = float(hi_eff.sum())
+    if hi_sum < 1.0 and hi_sum > 1e-18:
+        return hi_eff / hi_sum
+    out = np.clip(w.astype(np.float64, copy=True), lo_eff, hi_eff)
+    for _ in range(24):
+        diff = 1.0 - float(out.sum())
+        if abs(diff) <= 1e-12:
+            break
+        if diff > 0.0:
+            free = out < (hi_eff - 1e-12)
+            if not np.any(free):
+                break
+            room = np.where(free, hi_eff - out, 0.0)
+            weights = np.where(free, np.maximum(out, 1e-12), 0.0)
+            add = weights / max(float(weights.sum()), 1e-18) * diff
+            out = np.minimum(out + np.minimum(add, room), hi_eff)
+        else:
+            free = out > (lo_eff + 1e-12)
+            if not np.any(free):
+                break
+            room = np.where(free, out - lo_eff, 0.0)
+            weights = np.where(free, np.maximum(out, 1e-12), 0.0)
+            sub = weights / max(float(weights.sum()), 1e-18) * (-diff)
+            out = np.maximum(out - np.minimum(sub, room), lo_eff)
+    return out
+
+
 def solve_polish_cal_mix(
     pool_kl_gaps: dict[str, float],
     prior_weights: dict[str, float],
     *,
-    eta: float = 0.8,
+    eta: float = 0.5,
     min_anchor_weight: float = 0.25,
     anchor_keys: Sequence[str] = (
         "anchor",
@@ -588,8 +622,10 @@ def solve_polish_cal_mix(
         "web_prose",
     ),
     wiki_cap: float = 0.08,
+    max_pool_weight: float = 0.35,
+    min_pool_ratio: float = 0.5,
 ) -> dict[str, float]:
-    """Compute fragility-tilted Group-DRO weights for Stage-5 KL polish (distinct from YAQA)."""
+    """Compute bounded fragility-tilted Group-DRO weights for Stage-5 KL polish."""
     keys = sorted(prior_weights.keys())
     if not keys:
         raise ValueError("prior_weights must be non-empty")
@@ -601,22 +637,26 @@ def solve_polish_cal_mix(
 
     gaps = np.array([max(float(pool_kl_gaps.get(k, 0.0)), 0.0) for k in keys], dtype=np.float64)
     med_gap = float(np.median(gaps[gaps > 0])) if np.any(gaps > 0) else 1.0
-    tilt = np.exp(np.clip(float(eta) * (gaps / max(med_gap, 1e-12)), -4.0, 4.0))
+    tilt = np.exp(np.clip(float(eta) * (gaps / max(med_gap, 1e-12)), -1.2, 1.2))
     w = priors * tilt
     w /= max(float(w.sum()), 1e-18)
 
-    # Enforce wiki cap strictly.
+    # Build per-pool bounds: strict wiki_cap, non-wiki cap max(max_pool_weight, prior_i),
+    # and floor min_pool_ratio * prior_i so no single pool can starve or monopolize Stage-5.
+    lo = np.zeros(len(keys), dtype=np.float64)
+    hi = np.ones(len(keys), dtype=np.float64)
+    eff_max_w = max(0.0, float(max_pool_weight))
+    eff_min_r = max(0.0, min(1.0, float(min_pool_ratio)))
     for i, k in enumerate(keys):
-        if k == "wiki" and w[i] > wiki_cap:
-            excess = w[i] - wiki_cap
-            w[i] = wiki_cap
-            others = [j for j in range(len(keys)) if j != i and w[j] > 0]
-            if others:
-                s_oth = float(sum(w[j] for j in others))
-                for j in others:
-                    w[j] += excess * (w[j] / s_oth)
+        if k == "wiki":
+            lo[i] = 0.0
+            hi[i] = min(1.0, max(0.0, float(wiki_cap)))
+        else:
+            hi[i] = min(1.0, max(eff_max_w, float(priors[i])))
+            lo[i] = min(hi[i], eff_min_r * float(priors[i]))
+    w = _project_bounded_simplex(w, lo, hi)
 
-    # Enforce minimum anchor share so Stage-5 polish cannot collapse onto a narrow chat style.
+    # Enforce minimum anchor share while respecting per-pool caps/floors and wiki_cap.
     anc_set = set(anchor_keys)
     anc_idx = [i for i, k in enumerate(keys) if k in anc_set and k != "wiki"]
     non_idx = [i for i, k in enumerate(keys) if k not in anc_set and k != "wiki"]
@@ -624,14 +664,32 @@ def solve_polish_cal_mix(
         cur_anc = float(sum(w[i] for i in anc_idx))
         if cur_anc < min_anchor_weight:
             need = min_anchor_weight - cur_anc
-            cur_non = float(sum(w[i] for i in non_idx))
-            if cur_non > need + 1e-12:
-                scale_non = (cur_non - need) / cur_non
-                for i in non_idx:
-                    w[i] *= scale_non
-                s_anc = max(cur_anc, 1e-12)
-                for i in anc_idx:
-                    w[i] += need * ((w[i] / s_anc) if cur_anc > 1e-12 else (1.0 / len(anc_idx)))
-    w = np.maximum(w, 0.0)
-    w /= max(float(w.sum()), 1e-18)
+            avail_non = sum(max(0.0, float(w[i] - lo[i])) for i in non_idx)
+            room_anc = sum(max(0.0, float(hi[i] - w[i])) for i in anc_idx)
+            transfer = min(need, avail_non, room_anc)
+            if transfer > 1e-12:
+                for _ in range(12):
+                    rem = transfer
+                    if rem <= 1e-12:
+                        break
+                    donors = [i for i in non_idx if w[i] > lo[i] + 1e-12]
+                    if not donors:
+                        break
+                    d_sum = max(float(sum(w[i] - lo[i] for i in donors)), 1e-18)
+                    taken = 0.0
+                    for i in donors:
+                        delta = min(float(w[i] - lo[i]), rem * float(w[i] - lo[i]) / d_sum)
+                        w[i] -= delta
+                        taken += delta
+                    rec_pool = [i for i in anc_idx if w[i] < hi[i] - 1e-12]
+                    if not rec_pool:
+                        break
+                    r_sum = max(float(sum(hi[i] - w[i] for i in rec_pool)), 1e-18)
+                    for i in rec_pool:
+                        w[i] += min(float(hi[i] - w[i]), taken * float(hi[i] - w[i]) / r_sum)
+                    transfer -= taken
+                    if taken <= 1e-12:
+                        break
+
+    w = _project_bounded_simplex(np.maximum(w, 0.0), lo, hi)
     return {keys[i]: round(float(w[i]), 6) for i in range(len(keys))}

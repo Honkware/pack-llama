@@ -16,10 +16,13 @@ from pack_llama.polish.alpha_blend import (
 def test_resolve_bitrate_polish_hparams_monotone() -> None:
     h25 = resolve_bitrate_polish_hparams(2.5)
     h30 = resolve_bitrate_polish_hparams(3.0)
+    h35 = resolve_bitrate_polish_hparams(3.5)
     h40 = resolve_bitrate_polish_hparams(4.0)
-    assert h25["lr"] > h30["lr"] > h40["lr"]
-    assert h25["steps"] > h30["steps"] > h40["steps"]
-    assert h25["l2_anchor"] < h30["l2_anchor"] < h40["l2_anchor"]
+    assert h25["lr"] > h30["lr"] > h35["lr"] > h40["lr"]
+    assert h25["steps"] > h30["steps"] > h35["steps"] > h40["steps"]
+    assert h25["l2_anchor"] < h30["l2_anchor"] < h35["l2_anchor"] < h40["l2_anchor"]
+    assert h40["lr"] <= 1.5e-4
+    assert h40["eval_every"] <= 6
     assert h40["max_general_regress"] == pytest.approx(0.0)
     assert h30["max_general_regress"] > 0.0
 

@@ -2162,3 +2162,30 @@ def test_compile_recipe_dense_chaotic_early_layers_and_head_floor(tmp_path: Path
     hb_30 = float(next(ln.split(":")[1] for ln in yml_30.splitlines() if ln.startswith("head_bits:")))
     assert hb_30 >= 5.0
 
+
+def test_cmd_bench_gate_writes_out_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    import pack_llama.cli.commands as cli_cmds
+    import pack_llama.runner.prep as prep_mod
+
+    gate_out = tmp_path / "nested" / "gate_4.0bpw.json"
+    monkeypatch.setattr(
+        prep_mod,
+        "run_verify",
+        lambda *_a, **_kw: {"passed": True, "checks": {"contract": True}},
+    )
+    args = argparse.Namespace(
+        gate=True,
+        model_dir=tmp_path,
+        base_config=None,
+        report_json=None,
+        skip_provenance=False,
+        out_json=str(gate_out),
+    )
+    rc = cli_cmds.cmd_bench(args)
+    assert rc == 0
+    assert gate_out.is_file()
+    payload = json.loads(gate_out.read_text(encoding="utf-8"))
+    assert payload["passed"] is True
+

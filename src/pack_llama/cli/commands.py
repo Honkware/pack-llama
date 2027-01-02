@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -639,6 +640,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
             report=report_data,
             require_provenance=not bool(args.skip_provenance),
         )
+        if args.out_json:
+            out_p = Path(args.out_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
+            tmp_p.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_p, out_p)
         _print_json(res)
         return 0 if res.get("passed", res.get("ok", True)) else 1
 

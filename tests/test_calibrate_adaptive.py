@@ -375,6 +375,36 @@ def test_solve_optimal_cal_mix_eb_moe_risk_and_polish_mix_bounds() -> None:
     assert pw["agent_tool"] > pw["math_think"]
 
 
+def test_solve_polish_cal_mix_caps_spiky_agent_tool_pool() -> None:
+    from pack_llama.calibration import solve_polish_cal_mix
+
+    priors = {
+        "agent_tool": 25 / 185,
+        "code": 29 / 185,
+        "long_ctx": 16 / 185,
+        "math_think": 21 / 185,
+        "multilingual": 16 / 185,
+        "on_policy": 13 / 185,
+        "unbound_boundary": 1 / 185,
+        "web_prose": 64 / 185,
+    }
+    gaps = {
+        "agent_tool": 0.050,
+        "code": 0.008,
+        "long_ctx": 0.010,
+        "math_think": 0.007,
+        "multilingual": 0.010,
+        "on_policy": 0.006,
+        "unbound_boundary": 0.015,
+        "web_prose": 0.009,
+    }
+    pw = solve_polish_cal_mix(gaps, priors)
+    assert abs(sum(pw.values()) - 1.0) < 1e-4
+    assert pw["agent_tool"] <= 0.35 + 1e-6
+    assert pw["on_policy"] >= 0.5 * priors["on_policy"] - 1e-6
+    assert pw["web_prose"] + pw["code"] + pw["multilingual"] >= 0.25 - 1e-6
+
+
 def test_cal_prompts_creative_rp_and_surface_audit() -> None:
     from pack_llama.calibration.prompts import (
         audit_prompt_surface_diversity,
