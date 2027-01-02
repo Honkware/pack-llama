@@ -259,13 +259,14 @@ def measure_shaped_noise_sensitivities(
                     and int(y_b.shape[0]) == sum(row_bsz)
                     and bool(torch.isfinite(y_b).all().item())
                 ):
+                    y_src = y_b.detach() if keep_on_dev else y_b.detach().cpu()
                     out_b: list[Any] = []
                     pos = 0
                     for rb in row_bsz:
-                        sl = y_b[pos : pos + rb]
-                        out_b.append(_to_store_state(sl.contiguous(), keep_on_dev=keep_on_dev))
+                        sl = y_src[pos : pos + rb]
+                        out_b.append(sl if sl.is_contiguous() else sl.contiguous())
                         pos += rb
-                    del y_b
+                    del y_b, y_src
                     return out_b
             except Exception:
                 if step_idx >= 0:
@@ -560,7 +561,7 @@ def measure_shaped_noise_sensitivities(
     ) -> float:
         tot_kl = 0.0
         tot_tok = 0
-        chunk_tok = 128
+        chunk_tok = 256
         w_q_dev = w_q_in_out if w_q_in_out.device == dev else w_q_in_out.to(dev)
         w_r_dev = w_ref_in_out if w_ref_in_out.device == dev else w_ref_in_out.to(dev)
         d_in = int(w_q_dev.shape[0])
@@ -672,58 +673,62 @@ def measure_shaped_noise_sensitivities(
 
         # Helper to propagate a wave of perturbed branch states from start_step..logit_idx -> mean KL.
         # Keeps branch states on GPU when VRAM allows and streams chunked KL directly at logit_idx.
+        def _score_logit_kl(
+            states_bi: list[Any], params_bi: list[dict[str, Any]], mod: Any, inst: Any, si: int, dev: torch.device
+        ) -> float:
+            fw_spec = _head_fast_spec(mod) if use_fast_head_kl else None
+            if fw_spec is not None:
+                w_head, pre_sc, sc_val = fw_spec
+                return _branch_kl_from_hidden(
+                    states_bi, w_head, w_head, pre_scale=pre_sc, softcap=sc_val, dev=dev
+                )
+            logits_bi = _run_rows(
+                mod, inst, states_bi, params_bi, eval_seqs, step_idx=si, keep_on_dev=False
+            )
+            kl_v = _branch_kl_from_logits(logits_bi, dev=dev)
+            del logits_bi
+            return kl_v
+
         def _eval_wave_kls(
             start_step: int, branch_states: list[list[Any]], dev: torch.device
         ) -> list[float]:
             cur = branch_states
             b_params: list[list[dict[str, Any]]] = [[{} for _ in eval_seqs] for _ in cur]
             handle = _get_worker_handle(dev)
+            h_res: set[int] = handle["resident_steps"]
             m_steps = handle["steps"]
             kls: list[float] = [0.0 for _ in cur]
+            state_reserve = int(2.5 * 1024**3)
             with torch.no_grad():
                 for si in range(start_step, logit_idx + 1):
+                    # Fully resident tail: run branch-by-branch on GPU to eliminate D2H/H2D bounce.
+                    if si < logit_idx and all(j in h_res for j in range(si, logit_idx + 1)):
+                        h_mod, h_inst = _unpack_step(m_steps[logit_idx])
+                        for bi in range(len(cur)):
+                            b_cur, cur[bi] = cur[bi], []
+                            for sj in range(si, logit_idx):
+                                mod, inst = _unpack_step(m_steps[sj])
+                                keep_b = _gpu_has_headroom(dev, state_reserve)
+                                b_cur = _run_rows(
+                                    mod, inst, b_cur, b_params[bi], eval_seqs,
+                                    step_idx=sj, keep_on_dev=keep_b,
+                                )
+                            kls[bi] = _score_logit_kl(b_cur, b_params[bi], h_mod, h_inst, logit_idx, dev)
+                            del b_cur
+                        break
                     mod, inst = _unpack_step(m_steps[si])
                     _ensure_loaded_on(handle, si, mod)
                     try:
                         if si == logit_idx:
-                            fw_spec = _head_fast_spec(mod) if use_fast_head_kl else None
-                            if fw_spec is not None:
-                                w_head, pre_sc, sc_val = fw_spec
-                                for bi in range(len(cur)):
-                                    kls[bi] = _branch_kl_from_hidden(
-                                        cur[bi],
-                                        w_head,
-                                        w_head,
-                                        pre_scale=pre_sc,
-                                        softcap=sc_val,
-                                        dev=dev,
-                                    )
-                                    cur[bi] = []
-                            else:
-                                for bi in range(len(cur)):
-                                    logits_bi = _run_rows(
-                                        mod,
-                                        inst,
-                                        cur[bi],
-                                        b_params[bi],
-                                        eval_seqs,
-                                        step_idx=si,
-                                        keep_on_dev=False,
-                                    )
-                                    kls[bi] = _branch_kl_from_logits(logits_bi, dev=dev)
-                                    cur[bi] = []
-                                    del logits_bi
+                            for bi in range(len(cur)):
+                                kls[bi] = _score_logit_kl(cur[bi], b_params[bi], mod, inst, si, dev)
+                                cur[bi] = []
                         else:
                             keep_gpu = _gpu_has_headroom(dev)
                             for bi in range(len(cur)):
                                 cur[bi] = _run_rows(
-                                    mod,
-                                    inst,
-                                    cur[bi],
-                                    b_params[bi],
-                                    eval_seqs,
-                                    step_idx=si,
-                                    keep_on_dev=keep_gpu,
+                                    mod, inst, cur[bi], b_params[bi], eval_seqs,
+                                    step_idx=si, keep_on_dev=keep_gpu,
                                 )
                     finally:
                         _release_if_transient_on(handle, si, mod)
