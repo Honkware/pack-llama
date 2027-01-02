@@ -538,6 +538,11 @@ def student_head_tiled_skewed_fkl_backward(
 
         hs_leaf = hs_det[t0:t1].clone().detach().requires_grad_(True)
         z_s_raw = student_lm_head(hs_leaf)
+        if z_s_raw.shape[-1] != z_t.shape[-1]:
+            # EXL3 pads lm_head.out_features to a 128-multiple; slice before grad so dummy rows stay inert.
+            v_eff = min(int(z_s_raw.shape[-1]), int(z_t.shape[-1]))
+            z_s_raw = z_s_raw[..., :v_eff]
+            z_t = z_t[..., :v_eff]
         with torch.no_grad():
             z_s_f32 = z_s_raw.detach().to(torch.float32)
             z_s, jac_s = _apply_logit_scaling(
@@ -630,6 +635,10 @@ def eval_student_head_kl_per_token(
             z_t_raw = zero_sync_matmul_fp32(
                 ht[t0:t1], w_t, trans_b=not w_transposed, use_cuda_kernel=use_cuda_kernel
             )
+            if z_s_raw.shape[-1] != z_t_raw.shape[-1]:
+                v_eff = min(int(z_s_raw.shape[-1]), int(z_t_raw.shape[-1]))
+                z_s_raw = z_s_raw[..., :v_eff]
+                z_t_raw = z_t_raw[..., :v_eff]
             z_s, _ = _apply_logit_scaling(
                 z_s_raw, out_mult=out_mult, softcap=softcap, inv_t=1.0, need_jac=False
             )

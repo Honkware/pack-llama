@@ -184,6 +184,48 @@ def test_student_head_tiled_skewed_fkl_backward_and_eval_parity() -> None:
     assert torch.allclose(kl_eval, kl_ref, atol=1e-5, rtol=1e-5)
 
 
+def test_student_head_padded_vocab_matches_unpadded_ref() -> None:
+    torch.manual_seed(23)
+    n_tok, d_model, vocab, padded_vocab = 16, 12, 44, 64
+    hs = torch.randn((n_tok, d_model), dtype=torch.float32) * 0.4
+    ht = torch.randn((n_tok, d_model), dtype=torch.float32) * 0.4
+    w_t = torch.randn((vocab, d_model), dtype=torch.float32) * 0.3
+
+    w_pad = torch.cat(
+        [w_t, torch.randn((padded_vocab - vocab, d_model), dtype=torch.float32) * 5.0], dim=0
+    )
+    svh_unpad = torch.ones((vocab,), dtype=torch.float32) * 1.03
+    svh_pad = torch.cat(
+        [svh_unpad, torch.ones((padded_vocab - vocab,), dtype=torch.float32) * 1.7], dim=0
+    )
+    suh = torch.ones((d_model,), dtype=torch.float32) * 0.97
+
+    head_unpad = _ScaledFrozenLinear(w_t.clone(), svh_unpad.clone(), suh.clone(), train_suh=True)
+    head_pad = _ScaledFrozenLinear(w_pad.clone(), svh_pad.clone(), suh.clone(), train_suh=True)
+
+    loss_u, grad_hu = student_head_tiled_skewed_fkl_backward(
+        hs.clone().requires_grad_(True), ht, head_unpad, w_t, token_tile=8, use_cuda_kernel=False
+    )
+    loss_p, grad_hp = student_head_tiled_skewed_fkl_backward(
+        hs.clone().requires_grad_(True), ht, head_pad, w_t, token_tile=8, use_cuda_kernel=False
+    )
+    assert torch.allclose(loss_p, loss_u, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(grad_hp, grad_hu, atol=1e-5, rtol=1e-5)
+    assert head_unpad.svh_delta.grad is not None and head_pad.svh_delta.grad is not None
+    assert torch.allclose(
+        head_pad.svh_delta.grad[:vocab], head_unpad.svh_delta.grad, atol=1e-5, rtol=1e-5
+    )
+    assert torch.all(head_pad.svh_delta.grad[vocab:] == 0.0)
+
+    kl_u = eval_student_head_kl_per_token(
+        hs, ht, head_unpad, w_t, token_tile=8, use_cuda_kernel=False
+    )
+    kl_p = eval_student_head_kl_per_token(
+        hs, ht, head_pad, w_t, token_tile=8, use_cuda_kernel=False
+    )
+    assert torch.allclose(kl_p, kl_u, atol=1e-5, rtol=1e-5)
+
+
 def test_fisher_ulp_snap_and_coupled_su_ulp_cd() -> None:
     # 1. 2nd-order Fisher protects high-curvature coordinate vs flat-curvature descent flip.
     # FP16 midpoint between 1.0 and 1.0009765625 is 1.00048828125; 1.00040 is closer to 1.0.
