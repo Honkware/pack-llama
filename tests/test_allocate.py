@@ -1732,3 +1732,126 @@ def test_compile_recipe_dense_unlocks_2bpw_and_out_scales_yaqa(tmp_path: Path) -
     argv_never = build_convert_argv(cfg_never, topo)
     assert argv_never[argv_never.index("--out_scales") + 1] == "never"
 
+
+def test_measure_shaped_noise_robust_kl_trims_chaotic_spike(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """robust_kl=True drops a chaotic outlier row and top-1% tokens while preserving alpha=2.0."""
+    import math
+    import sys
+    import types
+
+    import torch
+
+    from pack_llama.allocate.shaped_ldlq import measure_shaped_noise_sensitivities
+
+    torch.manual_seed(42)
+    d = 16
+    vocab = 32
+    w_lin = torch.eye(d, dtype=torch.float32) * 0.5
+    w_head = torch.randn((d, vocab), dtype=torch.float32) * 0.3
+
+    class _FakeLinear:
+        def __init__(self, key: str, weight: torch.Tensor) -> None:
+            self.key = key
+            self.qmap = f"qmap.{key}" if key != "lm_head" else None
+            self.qbits_key = "bits" if key != "lm_head" else "head_bits"
+            self.inner = types.SimpleNamespace(weight=weight.clone(), bias=None)
+            self.modules: list[object] = []
+            self.caps: dict[str, object] = {}
+            self.post_scale = 1.0
+            self.pre_scale = 1.0
+            self.softcap = 0.0
+
+        def load(self, dev: object) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, object]) -> torch.Tensor:
+            return x.float() @ self.inner.weight.float()
+
+    l0 = _FakeLinear("model.layers.0.mlp.down_proj", w_lin)
+    head = _FakeLinear("lm_head", w_head)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.fwd_modules = [(l0, 0), (head, 1)]
+            self.logit_layer_idx = 1
+
+        @classmethod
+        def from_config(cls, cfg: object) -> _FakeModel:
+            return cls()
+
+    class _FakeConfig:
+        stc = None
+
+        @classmethod
+        def from_directory(cls, path: str) -> _FakeConfig:
+            return cls()
+
+    fake_exl3 = types.ModuleType("exllamav3")
+    fake_exl3.Config = _FakeConfig  # type: ignore[attr-defined]
+    fake_exl3.Model = _FakeModel  # type: ignore[attr-defined]
+    fake_mods = types.ModuleType("exllamav3.modules")
+    fake_mods.Linear = _FakeLinear  # type: ignore[attr-defined]
+    fake_mods.Attention = ()  # type: ignore[attr-defined]
+    fake_mods.SlidingAttention = ()  # type: ignore[attr-defined]
+    fake_mods.GatedDeltaNet = ()  # type: ignore[attr-defined]
+    fake_mods.GatedMLP = ()  # type: ignore[attr-defined]
+    fake_mods.BlockSparseMLP = ()  # type: ignore[attr-defined]
+    fake_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
+    fake_q.finalize_capture_H = lambda h_data, qargs, _f: (True, None, None, None, None)  # type: ignore[attr-defined]
+    fake_q.get_hadamard_dt = lambda k, dev, dt, sc: torch.eye(k, device=dev, dtype=dt)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+    monkeypatch.setitem(
+        sys.modules, "exllamav3.modules.quant", types.ModuleType("exllamav3.modules.quant")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3.modules.quant.exl3_lib",
+        types.ModuleType("exllamav3.modules.quant.exl3_lib"),
+    )
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", fake_q)
+
+    # 10 rows x 128 tokens: 9 clean rows, 1 row with massive outlier activation along a direction
+    # where the noise flips the argmax logit (true chaotic bifurcation spike).
+    eval_rows = [torch.randn((1, 128, d), dtype=torch.float32) * 0.5 for _ in range(9)]
+    spike_row = torch.randn((1, 128, d), dtype=torch.float32) * 0.5
+    spike_row[:, 0, :] = 0.0
+    spike_row[:, 0, 0] = 50.0
+    eval_rows.append(spike_row)
+    # Give w_head a contrasting logit pair so perturbing dim 0 flips softmax from class 0 to class 1.
+    w_head_sp = w_head.clone()
+    w_head_sp[0, :] = 0.0
+    w_head_sp[0, 0] = 1.0
+    w_head_sp[0, 1] = 1.0
+    head.inner.weight.copy_(w_head_sp)
+    # Make spike_row token 0 trigger ~10-nat KL under weight perturbation via slight rotation.
+    w_lin_sp = torch.eye(d, dtype=torch.float32) * 0.5
+    w_lin_sp[0, 0] = 2.0
+    l0.inner.weight.copy_(w_lin_sp)
+    # Also spike a second row slightly differently so top-1% trim + 20% row trim are both exercised.
+    eval_rows[8][:, :3, :] *= 0.0
+    eval_rows[8][:, :3, 0] = 50.0
+
+    p_raw = measure_shaped_noise_sensitivities(
+        tmp_path, eval_rows, devices="0", rfn_hi=0.1, rfn_lo=0.05, robust_kl=False
+    )
+    p_rob = measure_shaped_noise_sensitivities(
+        tmp_path, eval_rows, devices="0", rfn_hi=0.1, rfn_lo=0.05, robust_kl=True
+    )
+    raw_k0 = p_raw["results"][0]["levels"][0]["kld"]
+    rob_k0 = p_rob["results"][0]["levels"][0]["kld"]
+    rob_k1 = p_rob["results"][0]["levels"][1]["kld"]
+    assert rob_k0 < raw_k0 * 0.25, f"expected outlier trimming: rob={rob_k0}, raw={raw_k0}"
+    alpha_rob = math.log2(rob_k0 / rob_k1)
+    assert 1.85 <= alpha_rob <= 2.15, f"expected quadratic alpha ~ 2.0, got {alpha_rob:.3f}"
+
+

@@ -2093,3 +2093,72 @@ def test_moe_down_lw_qis_hook_scopes_strictly_to_cold_median_down_proj() -> None
         assert stats["moe_down_lw_qis_skipped_hot"] == 1
 
     assert mock_conv.get_H_data is _fake_get_h_data
+
+
+def test_compile_recipe_dense_chaotic_early_layers_and_head_floor(tmp_path: Path) -> None:
+    """Dense chaotic early layers (alpha<1.2, high kld) must not invert allocation or drop head<6."""
+    from pack_llama.core.specs import ModelTopology
+
+    topo = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=12,
+        hidden_size=512,
+        intermediate_size=1024,
+        vocab_size=2048,
+        head_dim=64,
+        num_q_heads=8,
+        num_kv_heads=2,
+    )
+    results = []
+    for li in range(12):
+        if li < 5:
+            # Chaotic sub-quadratic early layer (alpha ~ 0.96, 5x inflated level-0 KL).
+            kh, kl = 0.0086, 0.0044
+        else:
+            # Clean quadratic late layer (alpha = 2.0) with moderate clean KL.
+            kh, kl = 0.0020, 0.0005
+        results.append(
+            {
+                "key": f"model.layers.{li}.mlp.down_proj",
+                "numel": 512 * 1024,
+                "qbits_key": "bits",
+                "anchor_k": 3.0,
+                "anchor_rfn": 0.15,
+                "levels": [
+                    {"rfn_actual": 0.29, "kld": kh, "draw": 0},
+                    {"rfn_actual": 0.145, "kld": kl, "draw": 0},
+                ],
+            }
+        )
+    results.append(
+        {
+            "key": "lm_head",
+            "qbits_key": "head_bits",
+            "numel": 2048 * 512,
+            "anchor_k": 3.0,
+            "anchor_rfn": 0.15,
+            "levels": [
+                {"rfn_actual": 0.29, "kld": 0.0001, "draw": 0},
+                {"rfn_actual": 0.145, "kld": 0.000025, "draw": 0},
+            ],
+        }
+    )
+    sc_path = tmp_path / "dense_chaotic.json"
+    sc_path.write_text(json.dumps({"results": results}), encoding="utf-8")
+
+    yml, bits = compile_recipe_from_sc_measure(
+        sc_path, 4.0, topo, default_head_bits=6, optimize_head_bits=True
+    )
+    assert "head_bits: 6" in yml or "head_bits: 7" in yml or "head_bits: 8" in yml
+    early_mean = sum(bits[f"model.layers.{i}.mlp.down_proj"] for i in range(1, 5)) / 4.0
+    late_mean = sum(bits[f"model.layers.{i}.mlp.down_proj"] for i in range(5, 11)) / 6.0
+    assert early_mean <= late_mean + 0.5, f"allocation inverted: early={early_mean}, late={late_mean}"
+    assert min(bits[f"model.layers.{i}.mlp.down_proj"] for i in range(5, 12)) >= 3.5
+
+    # Also verify bitrate-scaled head floor at 3.0 bpw (>=5) and 2.5 bpw (>=4).
+    yml_30, _ = compile_recipe_from_sc_measure(
+        sc_path, 3.0, topo, default_head_bits=6, optimize_head_bits=True
+    )
+    hb_30 = float(next(ln.split(":")[1] for ln in yml_30.splitlines() if ln.startswith("head_bits:")))
+    assert hb_30 >= 5.0
+

@@ -285,21 +285,22 @@ def compile_recipe_from_sc_measure(
         if members:
             members_by_key[key] = members
 
-        # Decompose kl(r) = b_0 + c * r^alpha with non-negative routing-chaos floor b_0 >= 0
-        # on MoE models only (dense models have no routing chaos; finite-difference subtraction
-        # would distort clean sub-quadratic layers).
+        # Decompose kl(r) = b_0 + c * r^alpha with non-negative floor b_0 >= 0.
+        # Apply on MoE (floor_frac > 0.15) or dense layers showing chaotic sub-quadratic slope.
         use_diff = False
-        if topo.is_moe and pair is not None:
+        dense_chaotic = (not topo.is_moe) and raw_a is not None and raw_a < 1.35
+        if (topo.is_moe or dense_chaotic) and pair is not None:
             r_lo, kl_lo, r_hi, kl_hi = pair
             rh_a = r_hi**median_alpha
             rl_a = r_lo**median_alpha
             denom_a = rh_a - rl_a
+            min_frac = 0.15 if topo.is_moe else 0.25
             if denom_a > 0.0:
                 b_0 = max(0.0, (rh_a * kl_lo - rl_a * kl_hi) / denom_a)
                 s_diff = max(0.0, (kl_hi - kl_lo) / denom_a)
                 floor_est = max(0.0, kl_lo - s_diff * rl_a)
                 floor_frac = floor_est / max(kl_lo, 1e-18)
-                if b_0 > 0.0 and floor_frac > 0.15:
+                if b_0 > 0.0 and floor_frac > min_frac:
                     use_diff = True
                     alpha_t = median_alpha
                     sens = max(1e-18, s_diff) if kl_hi > kl_lo else max(1e-18, 0.1 * (kl_hi / rh_a))
@@ -345,7 +346,13 @@ def compile_recipe_from_sc_measure(
             allowed: tuple[float, ...] = (pinned,)
         elif is_head:
             if optimize_head_bits and not (topo.is_moe and float(target_bpw) >= 3.0):
-                allowed = (4.0, 5.0, 6.0, 7.0, 8.0)
+                tb_h = float(target_bpw)
+                if tb_h >= 3.75:
+                    allowed = (6.0, 7.0, 8.0)
+                elif tb_h >= 2.75:
+                    allowed = (5.0, 6.0, 7.0, 8.0)
+                else:
+                    allowed = (4.0, 5.0, 6.0, 7.0, 8.0)
             else:
                 pinned = float(default_head_bits)
                 allowed = (pinned,)
@@ -411,14 +418,19 @@ def compile_recipe_from_sc_measure(
             huber_delta = 0.85
         else:
             huber_delta = 2.5
-        for idx_r, li_b, ls, _ in entries_b:
+        for idx_r, li_b, ls, raw_a_b in entries_b:
             key_b = str(staged[idx_r]["key"])
             is_moe_expert_b = ".experts" in key_b and "shared_expert" not in key_b
             if not is_moe_expert_b and (
                 li_b == 0 or (last_layer_idx > 0 and li_b >= last_layer_idx)
             ):
                 continue
-            clipped_ls = max(ref_med - huber_delta, min(ref_med + huber_delta, ls))
+            hi_delta = (
+                0.5
+                if (not topo.is_moe and raw_a_b is not None and math.isfinite(raw_a_b) and raw_a_b < 1.2)
+                else huber_delta
+            )
+            clipped_ls = max(ref_med - huber_delta, min(ref_med + hi_delta, ls))
             staged[idx_r]["sens"] = math.exp(clipped_ls)
 
     groups: list[TensorGroupSens] = []

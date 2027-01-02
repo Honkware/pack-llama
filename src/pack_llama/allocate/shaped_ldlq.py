@@ -142,6 +142,7 @@ def measure_shaped_noise_sensitivities(
     had_k: int = 128,
     max_wave_gb: float = 6.0,
     hessians_dir: Path | str | None = None,
+    robust_kl: bool = True,
 ) -> dict[str, Any]:
     """Measure probe-free 2-point per-tensor-group LDLQ-shaped noise KL sensitivities.
 
@@ -550,6 +551,26 @@ def measure_shaped_noise_sensitivities(
     def _release_if_transient_primary(step_idx: int, mod: Any) -> None:
         _release_if_transient_on(primary_handle, step_idx, mod)
 
+    def _row_trimmed_mean(tok_kls: list[torch.Tensor]) -> float:
+        flat = torch.cat(tok_kls)
+        n_tok = int(flat.numel())
+        if n_tok == 0:
+            return 0.0
+        if robust_kl and n_tok >= 64:
+            drop = max(1, n_tok // 100)
+            flat = torch.sort(flat).values[: n_tok - drop]
+        return float(flat.mean().item())
+
+    def _aggregate_row_kls(row_kls: list[float]) -> float:
+        n = len(row_kls)
+        if n == 0:
+            return 0.0
+        if robust_kl and n >= 5:
+            k = max(1, n // 5)
+            vals = sorted(row_kls)[k : n - k]
+            return sum(vals) / len(vals)
+        return sum(row_kls) / n
+
     def _branch_kl_from_hidden(
         h_list: list[Any],
         w_q_in_out: torch.Tensor,
@@ -559,20 +580,19 @@ def measure_shaped_noise_sensitivities(
         softcap: float = 0.0,
         dev: torch.device = primary_dev,
     ) -> float:
-        tot_kl = 0.0
-        tot_tok = 0
+        row_kls: list[float] = []
         chunk_tok = 256
         w_q_dev = w_q_in_out if w_q_in_out.device == dev else w_q_in_out.to(dev)
         w_r_dev = w_ref_in_out if w_ref_in_out.device == dev else w_ref_in_out.to(dev)
         d_in = int(w_q_dev.shape[0])
         for r in range(len(eval_seqs)):
-            hq = h_list[r]
-            ht = teacher_h[r]
+            hq, ht = h_list[r], teacher_h[r]
             if not torch.is_tensor(hq) or not torch.is_tensor(ht):
                 continue
             hq_f = hq.detach().reshape(-1, hq.shape[-1])
             ht_f = ht.detach().reshape(-1, ht.shape[-1])
             n_tok = min(int(hq_f.shape[0]), int(ht_f.shape[0]))
+            tok_chunks: list[torch.Tensor] = []
             for t0 in range(0, n_tok, chunk_tok):
                 t1 = min(t0 + chunk_tok, n_tok)
                 xq = hq_f[t0:t1].to(device=dev, dtype=w_q_dev.dtype)
@@ -584,44 +604,37 @@ def measure_shaped_noise_sensitivities(
                 zq = (xq @ w_q_dev).float()
                 zr = (xr @ w_r_dev).float()
                 if pre_scale != 1.0:
-                    zq = zq * pre_scale
-                    zr = zr * pre_scale
+                    zq, zr = zq * pre_scale, zr * pre_scale
                 if softcap != 0.0:
-                    zq = softcap * torch.tanh(zq / softcap)
-                    zr = softcap * torch.tanh(zr / softcap)
-                log_p = F.log_softmax(zr, dim=-1)
-                log_q = F.log_softmax(zq, dim=-1)
-                p = log_p.exp()
-                kl_chunk = (p * (log_p - log_q)).sum(dim=-1)
-                tot_kl += float(kl_chunk.sum().item())
-                tot_tok += int(kl_chunk.numel())
-                del xq, xr, zq, zr, log_p, log_q, p, kl_chunk
-        return tot_kl / max(tot_tok, 1)
+                    zq, zr = softcap * torch.tanh(zq / softcap), softcap * torch.tanh(zr / softcap)
+                log_p, log_q = F.log_softmax(zr, dim=-1), F.log_softmax(zq, dim=-1)
+                tok_chunks.append((log_p.exp() * (log_p - log_q)).sum(dim=-1).cpu())
+                del xq, xr, zq, zr, log_p, log_q
+            if tok_chunks:
+                row_kls.append(_row_trimmed_mean(tok_chunks))
+        return _aggregate_row_kls(row_kls)
 
     def _branch_kl_from_logits(logits_list: list[Any], dev: torch.device = primary_dev) -> float:
-        tot_kl = 0.0
-        tot_tok = 0
+        row_kls: list[float] = []
         chunk_tok = 128
         for r in range(len(eval_seqs)):
-            ls = logits_list[r]
-            lt = teacher_logits[r]
+            ls, lt = logits_list[r], teacher_logits[r]
             if not torch.is_tensor(ls) or not torch.is_tensor(lt):
                 continue
             ls_f = ls.detach().reshape(-1, ls.shape[-1])
             lt_f = lt.detach().reshape(-1, lt.shape[-1])
             n_tok = min(int(ls_f.shape[0]), int(lt_f.shape[0]))
+            tok_chunks: list[torch.Tensor] = []
             for t0 in range(0, n_tok, chunk_tok):
                 t1 = min(t0 + chunk_tok, n_tok)
                 zq = ls_f[t0:t1].to(device=dev, dtype=torch.float32)
                 zr = lt_f[t0:t1].to(device=dev, dtype=torch.float32)
-                log_p = F.log_softmax(zr, dim=-1)
-                log_q = F.log_softmax(zq, dim=-1)
-                p = log_p.exp()
-                kl_chunk = (p * (log_p - log_q)).sum(dim=-1)
-                tot_kl += float(kl_chunk.sum().item())
-                tot_tok += int(kl_chunk.numel())
-                del zq, zr, log_p, log_q, p, kl_chunk
-        return tot_kl / max(tot_tok, 1)
+                log_p, log_q = F.log_softmax(zr, dim=-1), F.log_softmax(zq, dim=-1)
+                tok_chunks.append((log_p.exp() * (log_p - log_q)).sum(dim=-1).cpu())
+                del zq, zr, log_p, log_q
+            if tok_chunks:
+                row_kls.append(_row_trimmed_mean(tok_chunks))
+        return _aggregate_row_kls(row_kls)
 
     has_sep_cal = cal_batches is not None
     eval_params: list[dict[str, Any]] = [{} for _ in eval_seqs]

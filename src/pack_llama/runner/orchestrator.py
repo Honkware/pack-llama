@@ -309,12 +309,16 @@ def run_quant_job(
                     all_s_rows = _fn__load_auto_cal_rows(
                         cfg.in_dir,
                         cfg.cal_data,
-                        max_rows=58,
+                        max_rows=64,
                         max_cols=cal_seqlen_eff,
                         exclude_random_tail=True,
                         shuffle_seed=2026,
                     )
-                    if len(all_s_rows) >= 14:
+                    if len(all_s_rows) >= 24:
+                        cap_l = min(cal_seqlen_eff, 2048)
+                        eval_batches_s = [r[:, :min(int(r.shape[-1]), cap_l)].contiguous() for r in all_s_rows[:16]]
+                        cal_batches_s = all_s_rows[16:]
+                    elif len(all_s_rows) >= 14:
                         eval_batches_s = all_s_rows[:10]
                         cal_batches_s = all_s_rows[10:]
                     else:
