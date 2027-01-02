@@ -142,6 +142,42 @@ def test_prepare_polish_from_snapshot_immutability_and_sha256(tmp_path: Path) ->
     assert data["stage"] == "encode" and data["ts"].endswith("Z")
 
 
+def test_patch_tensors_in_place_breaks_hardlink_preserving_snapshot(tmp_path: Path) -> None:
+    import os
+
+    from safetensors.torch import load_file
+
+    from pack_llama.core.contract import patch_tensors_in_place_batched
+
+    snap = tmp_path / "snap_cow"
+    out_dir = tmp_path / "polish_cow"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text('{"model_type": "llama"}\n', encoding="utf-8")
+    shard = snap / "model.safetensors"
+    orig_w = torch.ones((8, 8), dtype=torch.float16)
+    save_file({"w": orig_w}, str(shard))
+    orig_sha = _sha256_file(shard)
+    (snap / "SHA256.json").write_text(
+        json.dumps({"files": {"model.safetensors": orig_sha}}), encoding="utf-8"
+    )
+
+    info = prepare_polish_from_snapshot(snap, out_dir)
+    assert info["hardlinked"] == 1
+    out_shard = out_dir / "model.safetensors"
+    assert os.stat(out_shard).st_nlink > 1
+
+    new_w = torch.full((8, 8), 3.0, dtype=torch.float16)
+    patch_tensors_in_place_batched(out_shard, {"w": new_w})
+
+    assert torch.equal(load_file(str(out_shard))["w"], new_w)
+    assert torch.equal(load_file(str(shard))["w"], orig_w)
+    assert _sha256_file(shard) == orig_sha
+    assert os.stat(out_shard).st_nlink == 1
+    # Re-staging from snapshot must still pass SHA256 verification.
+    info2 = prepare_polish_from_snapshot(snap, tmp_path / "polish_cow_2")
+    assert info2["sha256_verified"] == 1
+
+
 def test_stop_after_encode_to_polish_from_handoff(tmp_path: Path, monkeypatch) -> None:
     in_dir = tmp_path / "base_hf"
     _make_tiny_base_model(in_dir)

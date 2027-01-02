@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -109,6 +110,20 @@ def _pwrite_all(fd: int, data: bytes, offset: int, key: str) -> None:
         written_total += n
 
 
+def _break_hardlink_if_shared(path: Path) -> None:
+    """Copy-on-write break hardlinks (st_nlink > 1) so immutable snapshots stay untouched."""
+    if os.stat(path).st_nlink <= 1:
+        return
+    tmp = path.with_name(f".{path.name}.cow.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(path, tmp)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
 def patch_tensor_in_place(
     shard_path: Path | str,
     key: str,
@@ -145,6 +160,7 @@ def patch_tensor_in_place(
             f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}"
         )
 
+    _break_hardlink_if_shared(path)
     fd = os.open(path, os.O_RDWR)
     try:
         _pwrite_all(fd, raw, base + start, key)
@@ -191,6 +207,7 @@ def patch_tensors_in_place_batched(
             )
         prepared.append((key, base + start, raw))
 
+    _break_hardlink_if_shared(path)
     fd = os.open(path, os.O_RDWR)
     try:
         for key, offset, raw in prepared:
