@@ -361,6 +361,84 @@ def attach_kernel_hooks(
     return handle
 
 
+_RTC_SHIM_LOCK = threading.RLock()
+_ACTIVE_RTC_SHIMS: dict[int, tuple[Any, Any]] = {}
+
+
+def _is_rocm_rtc_mod(mod: Any) -> bool:
+    fn = getattr(mod, "is_rocm", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _with_default_device(opts: Any) -> tuple[str, ...]:
+    lst = list(opts) if opts else []
+    if "-default-device" not in lst and "--device-as-default-execution-space" not in lst:
+        lst.append("-default-device")
+    return tuple(lst)
+
+
+def install_nvrtc_default_device_shim(*, rtc_module: Any = None) -> bool:
+    """Wrap `exllamav3.util.rtc.compile_image` to pass `-default-device` for quantize_tiles.cuh.
+
+    Stock exllamav3 v1.8.0 defines a generic lambda inside `rtc_kernels/quantize_tiles.cuh`
+    without passing `-default-device`, which CUDA 12.8 NVRTC rejects. This in-process shim
+    leaves the stock checkout untouched and is safely reversible.
+    """
+    rtc_mod = rtc_module
+    if rtc_mod is None:
+        try:
+            import exllamav3.util.rtc as _exl3_rtc
+
+            rtc_mod = _exl3_rtc
+        except ImportError:
+            return False
+    if not hasattr(rtc_mod, "compile_image"):
+        return False
+
+    mod_id = id(rtc_mod)
+    with _RTC_SHIM_LOCK:
+        if mod_id in _ACTIVE_RTC_SHIMS:
+            return True
+        orig_compile_image = rtc_mod.compile_image
+
+        def _wrapped_compile_image(source: Any, *args: Any, **kwargs: Any) -> Any:
+            if not _is_rocm_rtc_mod(rtc_mod):
+                name = str(kwargs.get("name", ""))
+                if name.endswith("quantize_tiles.cuh"):
+                    kwargs["options"] = _with_default_device(kwargs.get("options"))
+                    return orig_compile_image(source, *args, **kwargs)
+                try:
+                    return orig_compile_image(source, *args, **kwargs)
+                except RuntimeError as exc:
+                    if "-default-device" in str(exc):
+                        kwargs["options"] = _with_default_device(kwargs.get("options"))
+                        return orig_compile_image(source, *args, **kwargs)
+                    raise
+            return orig_compile_image(source, *args, **kwargs)
+
+        rtc_mod.compile_image = _wrapped_compile_image
+        _ACTIVE_RTC_SHIMS[mod_id] = (rtc_mod, orig_compile_image)
+        return True
+
+
+def remove_nvrtc_default_device_shim(*, rtc_module: Any = None) -> bool:
+    """Restore original `exllamav3.util.rtc.compile_image` installed by the shim."""
+    with _RTC_SHIM_LOCK:
+        if rtc_module is not None:
+            entry = _ACTIVE_RTC_SHIMS.pop(id(rtc_module), None)
+            if entry is None:
+                return False
+            mod, orig = entry
+            mod.compile_image = orig
+            return True
+        if not _ACTIVE_RTC_SHIMS:
+            return False
+        for mod, orig in list(_ACTIVE_RTC_SHIMS.values()):
+            mod.compile_image = orig
+        _ACTIVE_RTC_SHIMS.clear()
+        return True
+
+
 __all__ = [
     "DISABLE_KERNEL_HOOKS_ENV",
     "ENV_FASTKRON",
@@ -372,5 +450,7 @@ __all__ = [
     "attach_kernel_hooks",
     "curvature_weight_context",
     "install_kernel_hooks",
+    "install_nvrtc_default_device_shim",
     "remove_kernel_hooks",
+    "remove_nvrtc_default_device_shim",
 ]

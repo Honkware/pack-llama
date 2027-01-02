@@ -39,6 +39,10 @@ from ..encode.scales import (
 from ..ldlq.ext_kernels import PATCH_MARKER
 from ..ldlq.hessian import apply_gdn_diag_damping
 from .contract_check import env_disabled
+from .patches_kernels import (
+    install_nvrtc_default_device_shim,
+    remove_nvrtc_default_device_shim,
+)
 
 
 def _extract_hout_diag_for_sf(
@@ -1152,6 +1156,7 @@ def install_exl3_hooks(
                 setattr(mod, chol_name, _make_chol_wrapper(orig_chol, chol_cache, chol_name))
                 hooked["cholesky_cache"] = True
 
+        hooked["nvrtc_default_device"] = install_nvrtc_default_device_shim()
         return hooked
 
 
@@ -1166,6 +1171,8 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
                 setattr(entry["module"], name, orig_fn)
             if "cholesky_cache" in entry:
                 entry["cholesky_cache"].clear()
+            if not _ACTIVE_HOOKS:
+                remove_nvrtc_default_device_shim()
             return True
 
         if not _ACTIVE_HOOKS:
@@ -1176,6 +1183,7 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
             if "cholesky_cache" in entry:
                 entry["cholesky_cache"].clear()
         _ACTIVE_HOOKS.clear()
+        remove_nvrtc_default_device_shim()
         return True
 
 

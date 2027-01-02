@@ -81,3 +81,55 @@ def test_hook_stack_close_returns_errors_and_is_idempotent() -> None:
 
     assert stack.close() == []
     assert calls == 1
+
+
+def test_nvrtc_default_device_shim_lifecycle_and_rocm() -> None:
+    from types import SimpleNamespace
+
+    from pack_llama.exl3_adapter.patches_kernels import (
+        install_nvrtc_default_device_shim,
+        remove_nvrtc_default_device_shim,
+    )
+
+    seen: list[tuple[str, tuple[str, ...]]] = []
+
+    def _compile_image(source: str, *, name: str = "", options: tuple[str, ...] = ()) -> bytes:
+        opts = tuple(options)
+        seen.append((name, opts))
+        if name == "needs_flag.cuh" and "-default-device" not in opts:
+            raise RuntimeError("Consider using -default-device flag")
+        if name == "other_fail.cuh":
+            raise RuntimeError("syntax error unrelated")
+        return b"cubin"
+
+    rtc = SimpleNamespace(compile_image=_compile_image, is_rocm=lambda: False)
+    assert install_nvrtc_default_device_shim(rtc_module=rtc) is True
+    assert install_nvrtc_default_device_shim(rtc_module=rtc) is True
+
+    # Proactive append for quantize_tiles.cuh without duplicating when already present
+    assert rtc.compile_image("src", name="quantize_tiles.cuh", options=("-O3",)) == b"cubin"
+    assert seen[-1] == ("quantize_tiles.cuh", ("-O3", "-default-device"))
+    assert rtc.compile_image("src", name="quantize_tiles.cuh", options=("-default-device",)) == b"cubin"
+    assert seen[-1] == ("quantize_tiles.cuh", ("-default-device",))
+
+    # Unrelated kernel untouched on success; retries once only when error mentions -default-device
+    assert rtc.compile_image("src", name="other.cuh", options=("-O2",)) == b"cubin"
+    assert seen[-1] == ("other.cuh", ("-O2",))
+    assert rtc.compile_image("src", name="needs_flag.cuh", options=()) == b"cubin"
+    assert seen[-2:] == [("needs_flag.cuh", ()), ("needs_flag.cuh", ("-default-device",))]
+    with pytest.raises(RuntimeError, match="unrelated"):
+        rtc.compile_image("src", name="other_fail.cuh", options=())
+
+    # Clean restore
+    assert remove_nvrtc_default_device_shim(rtc_module=rtc) is True
+    assert remove_nvrtc_default_device_shim(rtc_module=rtc) is False
+    assert rtc.compile_image is _compile_image
+
+    # ROCm untouched
+    seen.clear()
+    rtc_rocm = SimpleNamespace(compile_image=_compile_image, is_rocm=lambda: True)
+    assert install_nvrtc_default_device_shim(rtc_module=rtc_rocm) is True
+    assert rtc_rocm.compile_image("src", name="quantize_tiles.cuh", options=("-O3",)) == b"cubin"
+    assert seen[-1] == ("quantize_tiles.cuh", ("-O3",))
+    assert remove_nvrtc_default_device_shim(rtc_module=rtc_rocm) is True
+    assert rtc_rocm.compile_image is _compile_image
